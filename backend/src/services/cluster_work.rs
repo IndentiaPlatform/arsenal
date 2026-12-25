@@ -1,0 +1,796 @@
+//! Cluster-wide background-work claim primitives.
+//!
+//! Multiple backend replicas share one Postgres database. Any background job
+//! that (a) selects work because it is due/pending/stale and (b) performs a
+//! non-idempotent side effect (peer HTTP, SMTP, storage delete, archive write)
+//! must claim that work durably in Postgres *before* the side effect, or every
+//! replica performs it once per tick.
+//!
+//! This module holds the shared vocabulary for those claims:
+//!
+//! * [`WorkerIdentity`] — stable per-process owner id, for diagnostics.
+//! * [`Claimed<T>`] — a row payload plus proof of ownership (`claim_token`).
+//!   Side-effecting workers should accept `Claimed<Row>`, not a bare id, so
+//!   an unclaimed call site does not typecheck.
+//! * [`SchedulerLease`] / [`try_acquire_scheduler_lease`] — a durable lease
+//!   for singleton periodic jobs, backed by the `scheduler_leases` table
+//!   (migration 147).
+//!
+//! Coordination patterns (declare one when adding recurring work):
+//!
+//! | Pattern            | Use for                                            |
+//! |--------------------|----------------------------------------------------|
+//! | `RowClaimedQueue`  | Independent rows drained concurrently across replicas (claim CTE with `FOR UPDATE SKIP LOCKED`). |
+//! | `SingletonLease`   | Exactly one replica runs a coarse periodic job ([`try_acquire_scheduler_lease`]). |
+//! | `DueRun`           | A schedule produces one durable run per due time (unique `(schedule_id, scheduled_for)` row). |
+//! | `StateMachineLease`| A request/finalizer owns a row through states (`state` + `state_token`, like OCI upload completion). |
+//! | `IdempotentDbOnly` | Duplicate execution is acceptable; side effects are DB-only/idempotent. |
+//!
+//! Row-level claim SQL stays per-table (typed, reviewable) rather than
+//! string-built here; see `sync_worker::claim_pending_sync_tasks` for the
+//! reference `RowClaimedQueue` implementation. The random `claim_token` is
+//! the correctness guard everywhere; `owner_id`/`claimed_by` is diagnostic.
+//!
+//! The cross-replica *advisory lock* seam (in-flight, auto-released on
+//! connection death, no durable state) lives in
+//! [`crate::services::cluster_lock`]; leases here are durable and survive the
+//! claiming process, which is what queue-like retryable work needs.
+
+use arsenal_store::StorePool;
+use chrono::{DateTime, Utc};
+use std::future::Future;
+use std::ops::Deref;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::error::{AppError, Result};
+
+// ---------------------------------------------------------------------------
+// WorkerIdentity
+// ---------------------------------------------------------------------------
+
+/// Stable identity for this backend process, recorded as `claimed_by` /
+/// `owner_id` on claims.
+///
+/// The identity is diagnostic ("which pod grabbed this row?") and enables
+/// cheap lease self-renewal; it is deliberately NOT the correctness guard.
+/// Two processes can never share an identity because it includes a random
+/// per-boot uuid, but even a spoofed identity cannot steal work: finalize /
+/// release paths match on the random `claim_token`.
+pub struct WorkerIdentity {
+    id: String,
+}
+
+impl WorkerIdentity {
+    /// The process-wide identity: `<host>:<pid>:<boot-uuid>`.
+    ///
+    /// `<host>` prefers `POD_NAME` (set by the Helm chart's downward API),
+    /// then `HOSTNAME`, then a literal fallback.
+    pub fn for_process() -> &'static WorkerIdentity {
+        static IDENTITY: OnceLock<WorkerIdentity> = OnceLock::new();
+        IDENTITY.get_or_init(|| WorkerIdentity {
+            id: Self::compose(
+                std::env::var("POD_NAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .ok()
+                    .as_deref(),
+                std::process::id(),
+                Uuid::new_v4(),
+            ),
+        })
+    }
+
+    /// Pure composition helper, split out so unit tests can pin the format
+    /// without touching process globals.
+    fn compose(host: Option<&str>, pid: u32, boot: Uuid) -> String {
+        let host = match host {
+            Some(h) if !h.is_empty() => h,
+            _ => "unknown-host",
+        };
+        format!("{host}:{pid}:{boot}")
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claimed<T>
+// ---------------------------------------------------------------------------
+
+/// A work row this process owns, carrying the proof of ownership.
+///
+/// Constructed only by table-specific claim statements (`UPDATE ... RETURNING`
+/// over `FOR UPDATE SKIP LOCKED` candidates, or `INSERT ... ON CONFLICT ...
+/// RETURNING`). Workers that perform external side effects should take
+/// `Claimed<Row>` instead of a row/id so unclaimed call sites fail to compile.
+///
+/// Every success/failure finalizer for a claimed row must predicate on the
+/// token (`... AND claim_token = $n AND status = 'in_progress'`) so a worker
+/// whose claim expired and was re-claimed elsewhere cannot clobber the new
+/// owner's state.
+#[derive(Debug)]
+pub struct Claimed<T> {
+    row: T,
+    claim_token: Uuid,
+    claimed_by: String,
+    claim_expires_at: DateTime<Utc>,
+}
+
+impl<T> Claimed<T> {
+    /// Wrap a row returned by a claim statement. Callers must pass the token
+    /// RETURNED by that statement, never a token they minted separately.
+    pub fn from_claim_row(
+        row: T,
+        claim_token: Uuid,
+        claimed_by: String,
+        claim_expires_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            row,
+            claim_token,
+            claimed_by,
+            claim_expires_at,
+        }
+    }
+
+    /// The random per-claim token; bind this in every finalizer predicate.
+    pub fn claim_token(&self) -> Uuid {
+        self.claim_token
+    }
+
+    /// Diagnostic owner identity recorded on the claim.
+    pub fn claimed_by(&self) -> &str {
+        &self.claimed_by
+    }
+
+    /// When the claim lapses and the row becomes reclaimable by other
+    /// replicas. Long-running workers should extend this before it passes.
+    pub fn claim_expires_at(&self) -> DateTime<Utc> {
+        self.claim_expires_at
+    }
+
+    pub fn into_row(self) -> T {
+        self.row
+    }
+}
+
+impl<T> Deref for Claimed<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.row
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Durable claim renewal
+// ---------------------------------------------------------------------------
+
+/// Background heartbeat for a durable claim.
+///
+/// Dropping the guard aborts the heartbeat. It does not release the claim;
+/// the owning service must still finalize through its token-guarded path.
+#[derive(Debug)]
+pub struct RenewalGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn renewal_interval(ttl_secs: f64) -> Duration {
+    let ttl_secs = if ttl_secs.is_finite() && ttl_secs > 0.0 {
+        ttl_secs
+    } else {
+        1.0
+    };
+    Duration::from_secs_f64((ttl_secs / 3.0).clamp(5.0, 300.0))
+}
+
+/// Spawn a best-effort token-guarded heartbeat for a durable claim.
+///
+/// `Ok(false)` means ownership was lost and stops the loop. Transient errors
+/// are logged and retried; the original TTL remains the failover boundary if
+/// the database stays unavailable.
+pub fn spawn_renewal_loop<F, Fut>(label: impl Into<String>, ttl_secs: f64, renew: F) -> RenewalGuard
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<bool, String>> + Send + 'static,
+{
+    spawn_renewal_loop_with_cancellation(label, ttl_secs, renew).0
+}
+
+/// Like [`spawn_renewal_loop`], but also hands back a [`CancellationToken`]
+/// that is cancelled the moment a renewal attempt reports ownership loss
+/// (`Ok(false)`).
+///
+/// Renewal loss means another replica may already have legitimately reclaimed
+/// the work, so a long-running worker performing external side effects
+/// (archive writes, peer HTTP, SMTP) must observe this token between chunks
+/// and abort rather than finish the side effect a second owner is about to
+/// redo (#3084). Transient renewal errors do NOT cancel the token — the claim
+/// is still held until its TTL lapses — and dropping the [`RenewalGuard`]
+/// only stops the heartbeat, it never cancels the token.
+pub fn spawn_renewal_loop_with_cancellation<F, Fut>(
+    label: impl Into<String>,
+    ttl_secs: f64,
+    mut renew: F,
+) -> (RenewalGuard, CancellationToken)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<bool, String>> + Send + 'static,
+{
+    let label = label.into();
+    let every = renewal_interval(ttl_secs);
+    let token = CancellationToken::new();
+    let on_loss = token.clone();
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(every);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            match renew().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(claim = %label, "claim renewal stopped because ownership was lost");
+                    on_loss.cancel();
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(claim = %label, error = %e, "claim renewal failed; will retry");
+                }
+            }
+        }
+    });
+
+    (RenewalGuard { handle }, token)
+}
+
+/// Execute a token-guarded claim-extension statement for one claimed row.
+///
+/// `sql` stays per-table (typed, reviewable — see the module docs) and must
+/// bind `$1 = row id`, `$2 = claim token`, `$3 = TTL seconds`, extending the
+/// row's claim expiry only while the row is still owned (token + status
+/// predicate). Returns whether the claim is still held; `Ok(false)` means the
+/// row was reclaimed elsewhere and the caller must stop side effects.
+pub async fn renew_row_claim(
+    db: &StorePool,
+    sql: &str,
+    row_id: Uuid,
+    claim_token: Uuid,
+    ttl_secs: f64,
+) -> Result<bool> {
+    let result = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
+        .bind(row_id)
+        .bind(claim_token)
+        .bind(ttl_secs)
+        .execute(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// [`spawn_renewal_loop_with_cancellation`] over [`renew_row_claim`]: keep the
+/// claim on `row_id` (held under `claim_token`) alive with the per-table
+/// extension statement `sql`, and cancel the returned token when it is lost.
+pub fn spawn_row_claim_renewal(
+    db: StorePool,
+    label: impl Into<String>,
+    sql: &'static str,
+    row_id: Uuid,
+    claim_token: Uuid,
+    ttl_secs: f64,
+) -> (RenewalGuard, CancellationToken) {
+    spawn_renewal_loop_with_cancellation(label, ttl_secs, move || {
+        let db = db.clone();
+        async move {
+            renew_row_claim(&db, sql, row_id, claim_token, ttl_secs)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Singleton scheduler leases
+// ---------------------------------------------------------------------------
+
+/// A held (or renewed) singleton job lease from `scheduler_leases`.
+///
+/// Unlike [`crate::services::cluster_lock::ClusterLease`] this is durable
+/// state: it survives the claiming process and expires by wall clock, so a
+/// crashed holder blocks the job for at most `ttl_secs`. Dropping the struct
+/// releases nothing — call [`release`](Self::release) on the happy path or
+/// let the TTL lapse.
+#[derive(Debug)]
+pub struct SchedulerLease {
+    job_name: String,
+    claim_token: Uuid,
+    lease_expires_at: DateTime<Utc>,
+}
+
+impl SchedulerLease {
+    pub fn lease_expires_at(&self) -> DateTime<Utc> {
+        self.lease_expires_at
+    }
+
+    /// Keep this scheduler lease alive until the returned guard is dropped.
+    ///
+    /// This is for singleton jobs whose side effects may run longer than one
+    /// fixed TTL (large lifecycle cycles, curation syncs, bootstrap
+    /// reindexes). The guard aborts the heartbeat on drop; the caller still
+    /// releases (or lets the TTL lapse) through its own path.
+    ///
+    /// A caller that uses this variant deliberately ignores lease-loss
+    /// cancellation; prefer [`Self::spawn_renewal_with_cancellation`] and
+    /// document at the call site why ignoring the token is acceptable
+    /// (#3502).
+    pub fn spawn_renewal(&self, db: StorePool, ttl_secs: f64) -> RenewalGuard {
+        self.spawn_renewal_with_cancellation(db, ttl_secs).0
+    }
+
+    /// Like [`Self::spawn_renewal`], but also hands back the lease-loss
+    /// [`CancellationToken`] from
+    /// [`spawn_renewal_loop_with_cancellation`]: it is cancelled the moment a
+    /// heartbeat reports the lease was lost (`Ok(false)`), meaning another
+    /// replica may already own the job and be doing the same work. The
+    /// long-running worker must observe the token between items and abort
+    /// rather than finish a cycle a second owner is redoing (#3084, #3502).
+    pub fn spawn_renewal_with_cancellation(
+        &self,
+        db: StorePool,
+        ttl_secs: f64,
+    ) -> (RenewalGuard, CancellationToken) {
+        let job_name = self.job_name.clone();
+        let claim_token = self.claim_token;
+        spawn_renewal_loop_with_cancellation(
+            format!("scheduler lease {job_name}"),
+            ttl_secs,
+            move || {
+                let db = db.clone();
+                let job_name = job_name.clone();
+                async move {
+                    renew_scheduler_lease_by_token(&db, &job_name, claim_token, ttl_secs)
+                        .await
+                        .map(|expires| expires.is_some())
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+    }
+
+    /// Extend the lease by `ttl_secs` from now. Returns `false` (and stops
+    /// being the holder) if the lease was lost — expired and re-claimed by
+    /// another replica — in which case the caller should stop side effects.
+    pub async fn renew(&mut self, db: &StorePool, ttl_secs: f64) -> Result<bool> {
+        let renewed =
+            renew_scheduler_lease_by_token(db, &self.job_name, self.claim_token, ttl_secs).await?;
+
+        match renewed {
+            Some(expires) => {
+                self.lease_expires_at = expires;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Release the lease early so another replica can claim the job without
+    /// waiting out the TTL. Token-guarded: releasing a lease that was already
+    /// lost is a no-op.
+    pub async fn release(self, db: &StorePool) {
+        let result = arsenal_store::query(
+            r#"
+            UPDATE scheduler_leases
+            SET lease_expires_at = NOW(), updated_at = NOW()
+            WHERE job_name = $1
+              AND claim_token = $2
+            "#,
+        )
+        .bind(&self.job_name)
+        .bind(self.claim_token)
+        .execute(db)
+        .await;
+        if let Err(e) = result {
+            // Harmless: the lease still lapses at its TTL.
+            tracing::debug!(job = %self.job_name, error = %e, "scheduler lease release failed");
+        }
+    }
+}
+
+async fn renew_scheduler_lease_by_token(
+    db: &StorePool,
+    job_name: &str,
+    claim_token: Uuid,
+    ttl_secs: f64,
+) -> Result<Option<DateTime<Utc>>> {
+    arsenal_store::query_scalar(
+        r#"
+        UPDATE scheduler_leases
+        SET lease_expires_at = NOW() + make_interval(secs => $3),
+            updated_at = NOW()
+        WHERE job_name = $1
+          AND claim_token = $2
+        RETURNING lease_expires_at
+        "#,
+    )
+    .bind(job_name)
+    .bind(claim_token)
+    .bind(ttl_secs)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// Try to claim the named singleton job lease for `ttl_secs`.
+///
+/// Returns `Ok(Some(lease))` when this process is the holder — either the
+/// lease was absent/expired, or this same `owner_id` already held it (renewal,
+/// which keeps a periodic job pinned to its current healthy holder). Returns
+/// `Ok(None)` when another live owner holds it; the caller should skip the
+/// tick, not error.
+pub async fn try_acquire_scheduler_lease(
+    db: &StorePool,
+    job_name: &str,
+    owner_id: &str,
+    ttl_secs: f64,
+) -> Result<Option<SchedulerLease>> {
+    let row: Option<(Uuid, DateTime<Utc>)> = arsenal_store::query_as(
+        r#"
+        INSERT INTO scheduler_leases (job_name, owner_id, claim_token, lease_expires_at)
+        VALUES ($1, $2, gen_random_uuid(), NOW() + make_interval(secs => $3))
+        ON CONFLICT (job_name) DO UPDATE
+        SET owner_id = EXCLUDED.owner_id,
+            claim_token = EXCLUDED.claim_token,
+            lease_expires_at = EXCLUDED.lease_expires_at,
+            updated_at = NOW()
+        WHERE scheduler_leases.lease_expires_at <= NOW()
+           OR scheduler_leases.owner_id = EXCLUDED.owner_id
+        RETURNING claim_token, lease_expires_at
+        "#,
+    )
+    .bind(job_name)
+    .bind(owner_id)
+    .bind(ttl_secs)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(row.map(|(claim_token, lease_expires_at)| SchedulerLease {
+        job_name: job_name.to_string(),
+        claim_token,
+        lease_expires_at,
+    }))
+}
+
+/// Convenience wrapper: claim with the process identity, mapping infra errors
+/// to "not the holder" with a warning. Periodic jobs should degrade to
+/// skipping a tick when the lease table is unreachable, not crash the loop.
+pub async fn try_acquire_scheduler_lease_quiet(
+    db: &StorePool,
+    job_name: &str,
+    ttl_secs: f64,
+) -> Option<SchedulerLease> {
+    match try_acquire_scheduler_lease(
+        db,
+        job_name,
+        WorkerIdentity::for_process().as_str(),
+        ttl_secs,
+    )
+    .await
+    {
+        Ok(lease) => lease,
+        Err(e) => {
+            tracing::warn!(job = %job_name, error = %e, "scheduler lease acquire failed; skipping tick");
+            None
+        }
+    }
+}
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_identity_compose_includes_host_pid_and_boot() {
+        let boot = Uuid::new_v4();
+        let id = WorkerIdentity::compose(Some("pod-a"), 42, boot);
+        assert_eq!(id, format!("pod-a:42:{boot}"));
+    }
+
+    #[test]
+    fn worker_identity_compose_falls_back_without_host() {
+        let boot = Uuid::new_v4();
+        assert!(WorkerIdentity::compose(None, 1, boot).starts_with("unknown-host:1:"));
+        assert!(WorkerIdentity::compose(Some(""), 1, boot).starts_with("unknown-host:1:"));
+    }
+
+    #[test]
+    fn worker_identity_for_process_is_stable() {
+        let a = WorkerIdentity::for_process().as_str().to_string();
+        let b = WorkerIdentity::for_process().as_str().to_string();
+        assert_eq!(a, b, "identity must be stable for the process lifetime");
+    }
+
+    #[test]
+    fn renewal_interval_is_bounded() {
+        assert_eq!(renewal_interval(0.0), Duration::from_secs(5));
+        assert_eq!(renewal_interval(f64::NAN), Duration::from_secs(5));
+        assert_eq!(renewal_interval(f64::INFINITY), Duration::from_secs(5));
+        assert_eq!(renewal_interval(90.0), Duration::from_secs(30));
+        assert_eq!(renewal_interval(6.0 * 3600.0), Duration::from_secs(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_loop_retries_errors_and_stops_after_ownership_loss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let guard = spawn_renewal_loop("test claim", 15.0, move || {
+            let attempt = observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => Err("temporary database error".to_string()),
+                    1 => Ok(true),
+                    _ => Ok(false),
+                }
+            }
+        });
+
+        // Let the spawned task create its delayed interval before advancing
+        // paused time. The first immediate tick is intentionally consumed by
+        // spawn_renewal_loop, so renewal begins one interval later.
+        tokio::task::yield_now().await;
+        for expected in 1..=3 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        }
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "ownership loss must terminate the renewal task"
+        );
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ownership_loss_cancels_the_cancellation_token() {
+        let (guard, cancel) = spawn_renewal_loop_with_cancellation(
+            "lost claim",
+            15.0,
+            move || async move { Ok(false) },
+        );
+
+        assert!(
+            !cancel.is_cancelled(),
+            "token must start uncancelled while the claim is held"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            cancel.is_cancelled(),
+            "renewal reporting Ok(false) must cancel the in-flight work token"
+        );
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_renewal_errors_do_not_cancel_the_token() {
+        let (guard, cancel) =
+            spawn_renewal_loop_with_cancellation("flaky claim", 15.0, move || async move {
+                Err("temporary database error".to_string())
+            });
+
+        tokio::task::yield_now().await;
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !cancel.is_cancelled(),
+            "transient errors leave the claim held until its TTL; work must continue"
+        );
+
+        // Dropping the guard stops the heartbeat but must not cancel work.
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(
+            !cancel.is_cancelled(),
+            "dropping the guard aborts the heartbeat, never the worker"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_renewal_guard_aborts_before_the_next_heartbeat() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let guard = spawn_renewal_loop("aborted claim", 15.0, move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { Ok(true) }
+        });
+
+        tokio::task::yield_now().await;
+        drop(guard);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn claimed_exposes_row_and_proof() {
+        let expires = Utc::now() + chrono::Duration::seconds(60);
+        let token = Uuid::new_v4();
+        let claimed = Claimed::from_claim_row(7_i64, token, "w1".to_string(), expires);
+        assert_eq!(*claimed, 7);
+        assert_eq!(claimed.claim_token(), token);
+        assert_eq!(claimed.claimed_by(), "w1");
+        assert_eq!(claimed.claim_expires_at(), expires);
+        assert_eq!(claimed.into_row(), 7);
+    }
+
+    /// Tier-2 (needs INDENTIADB_URL): full lease lifecycle — claim, contend,
+    /// self-renew, token-guarded renew-after-loss, release, reclaim.
+    #[tokio::test]
+    async fn scheduler_lease_lifecycle() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let job = format!("test-lease-{}", Uuid::new_v4());
+
+        // First claimant wins.
+        let lease = try_acquire_scheduler_lease(&pool, &job, "owner-a", 60.0)
+            .await
+            .expect("query ok")
+            .expect("first claim wins");
+
+        // A different owner is refused while the lease is live.
+        assert!(
+            try_acquire_scheduler_lease(&pool, &job, "owner-b", 60.0)
+                .await
+                .expect("query ok")
+                .is_none(),
+            "live lease must not be claimable by another owner"
+        );
+
+        // The same owner re-claims (renewal path for periodic ticks).
+        let renewed = try_acquire_scheduler_lease(&pool, &job, "owner-a", 60.0)
+            .await
+            .expect("query ok")
+            .expect("same owner must be able to renew");
+
+        // The original lease object lost its token to the renewal above:
+        // token-guarded renew must now report the loss.
+        let mut stale = lease;
+        assert!(
+            !stale.renew(&pool, 60.0).await.expect("query ok"),
+            "renew with a superseded token must fail"
+        );
+
+        // Release frees the job for a different owner immediately.
+        renewed.release(&pool).await;
+        let taken_over = try_acquire_scheduler_lease(&pool, &job, "owner-b", 60.0)
+            .await
+            .expect("query ok");
+        assert!(
+            taken_over.is_some(),
+            "released lease must be claimable by another owner"
+        );
+
+        // Cleanup.
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+            .bind(&job)
+            .execute(&pool)
+            .await;
+    }
+
+    /// Tier-2: an expired lease is reclaimed in place by a new owner.
+    #[tokio::test]
+    async fn scheduler_lease_expired_is_reclaimable() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let job = format!("test-lease-{}", Uuid::new_v4());
+
+        // Claim with a TTL that is already in the past.
+        let _expired = try_acquire_scheduler_lease(&pool, &job, "owner-a", -1.0)
+            .await
+            .expect("query ok")
+            .expect("claim");
+
+        let reclaimed = try_acquire_scheduler_lease(&pool, &job, "owner-b", 60.0)
+            .await
+            .expect("query ok");
+        assert!(
+            reclaimed.is_some(),
+            "expired lease must be reclaimable by a new owner"
+        );
+
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+            .bind(&job)
+            .execute(&pool)
+            .await;
+    }
+
+    /// #3502: a `SchedulerLease` heartbeat that discovers the lease was
+    /// stolen (another replica reclaimed the job) must fire the lease-loss
+    /// token so the guarded worker can stop its side effects. Before the
+    /// fix, `SchedulerLease::spawn_renewal` discarded the token, so no
+    /// consumer could observe the loss.
+    ///
+    /// Real-time (not `start_paused`): the renewal closure performs real
+    /// database I/O, and the pre-steal negative control below depends on a
+    /// renewal actually succeeding against the row. TTL 15s puts the
+    /// heartbeat at its 5s floor, so the test runs ~6s + one poll window.
+    #[tokio::test]
+    async fn scheduler_lease_stolen_mid_work_cancels_the_loss_token() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let job = format!("test-lease-loss-{}", Uuid::new_v4());
+
+        let lease = try_acquire_scheduler_lease(&pool, &job, "owner-a", 15.0)
+            .await
+            .expect("query ok")
+            .expect("claim");
+        let (guard, lost) = lease.spawn_renewal_with_cancellation(pool.clone(), 15.0);
+
+        // Negative control: while the lease is still ours, a successful
+        // renewal (first heartbeat at ~5s) must NOT cancel the token.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            !lost.is_cancelled(),
+            "a held lease that renews successfully must leave the loss token alive"
+        );
+
+        // Another replica takes the job: overwrite the claim token, exactly
+        // what an expired-and-reclaimed row looks like to the old holder.
+        arsenal_store::query(
+            "UPDATE scheduler_leases SET claim_token = gen_random_uuid() WHERE job_name = $1",
+        )
+        .bind(&job)
+        .execute(&pool)
+        .await
+        .expect("steal lease");
+
+        // The next heartbeat (<=5s away, plus DB latency slack) must observe
+        // Ok(false) and cancel the token.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !lost.is_cancelled() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            lost.is_cancelled(),
+            "losing the scheduler lease to another replica must cancel the loss token"
+        );
+        drop(guard);
+
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+            .bind(&job)
+            .execute(&pool)
+            .await;
+    }
+}

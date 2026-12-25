@@ -1,0 +1,35 @@
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "arsenal.fullname" . }}-data
+  labels:
+    {{- include "arsenal.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
+  {{- if .Values.persistence.storageClassName }}
+  storageClassName: {{ .Values.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+{{- end }}
+---
+{{- if and .Values.database.embedded.enabled .Values.database.embedded.persistence.enabled (not .Values.database.embedded.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "arsenal.fullname" . }}-indentiadb
+  labels:
+    {{- include "arsenal.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.database.embedded.persistence.accessModes | nindent 4 }}
+  {{- if .Values.database.embedded.persistence.storageClassName }}
+  storageClassName: {{ .Values.database.embedded.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.database.embedded.persistence.size | quote }}
+{{- end }}

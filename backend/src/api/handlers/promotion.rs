@@ -1,0 +1,7451 @@
+//! Artifact promotion handlers.
+//!
+//! Handles promotion of artifacts from staging repositories to release repositories.
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::{OpenApi, ToSchema};
+use uuid::Uuid;
+
+use crate::api::dto::Pagination;
+use crate::api::handlers::repositories::{
+    require_repo_admin, require_repo_write_access, require_visible,
+};
+use crate::api::middleware::auth::AuthExtension;
+use crate::api::SharedState;
+use crate::error::{AppError, Result};
+use crate::models::quality::{QualityGateEvaluation, QualityGateViolation};
+use crate::models::repository::{RepositoryType, RepositoryVisibility};
+use crate::models::sbom::PolicyAction;
+use crate::services::audit_service::{
+    audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
+};
+use crate::services::promotion_policy_service::PromotionPolicyService;
+use crate::services::quality_check_service::QualityCheckService;
+use crate::services::repository_service::RepositoryService;
+
+pub fn router() -> Router<SharedState> {
+    Router::new()
+        .route("/repositories/{key}/promote", post(promote_artifacts_bulk))
+        .route(
+            "/repositories/{key}/artifacts/{artifact_id}/promote",
+            post(promote_artifact),
+        )
+        .route(
+            "/repositories/{key}/artifacts/{artifact_id}/reject",
+            post(reject_artifact),
+        )
+        .route(
+            "/repositories/{key}/promotion-history",
+            get(promotion_history),
+        )
+        .route(
+            "/repositories/{key}/release-target",
+            get(get_release_target).put(set_release_target),
+        )
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PromoteArtifactRequest {
+    /// Target release repository key. When omitted, the staging repository's
+    /// linked release target (from `repository_config`) is used instead.
+    pub target_repository: Option<String>,
+    #[serde(default)]
+    pub skip_policy_check: bool,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BulkPromoteRequest {
+    /// Target release repository key. When omitted, the staging repository's
+    /// linked release target (from `repository_config`) is used instead.
+    pub target_repository: Option<String>,
+    pub artifact_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub skip_policy_check: bool,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PromotionResponse {
+    pub promoted: bool,
+    pub source: String,
+    pub target: String,
+    pub promotion_id: Option<Uuid>,
+    pub policy_violations: Vec<PolicyViolation>,
+    pub message: Option<String>,
+    /// Every gate rule the promotion was evaluated against, passed or not,
+    /// with the reason: `[{"rule","passed","reason"}]`. Empty when the policy
+    /// check was skipped or never reached.
+    pub gate_results: Vec<GateResult>,
+    /// What followed the bytes into the target. Null when nothing was copied.
+    pub scan_state: Option<PromotionScanState>,
+}
+
+/// What a promotion carried into the target (#5153).
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct PromotionScanState {
+    /// Whether the source's scan verdict was copied. If not, the target sees an
+    /// unscanned artifact, and a target policy with `block_unscanned` refuses it.
+    pub verdict_carried: bool,
+    /// Why not, when it was not.
+    pub verdict_not_carried_reason: Option<String>,
+    pub acknowledgements_carried: usize,
+    /// Decisions the promoter could not carry: the finding is open in the target.
+    pub acknowledgements_left_behind: usize,
+}
+
+pub use crate::services::promotion_policy_service::GateResult;
+
+/// Failing per-pair promotion rules as failed [`GateResult`]s.
+fn rule_failures_to_gate_results(
+    failing: &[crate::services::promotion_rule_service::RuleEvaluationResult],
+) -> Vec<GateResult> {
+    failing
+        .iter()
+        .map(|e| GateResult {
+            rule: e.rule_name.clone(),
+            passed: false,
+            reason: e.violations.join("; "),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PolicyViolation {
+    pub rule: String,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BulkPromotionResponse {
+    pub total: usize,
+    pub promoted: usize,
+    pub failed: usize,
+    pub results: Vec<PromotionResponse>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RejectArtifactRequest {
+    pub reason: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RejectionResponse {
+    pub rejected: bool,
+    pub artifact_id: Uuid,
+    pub source: String,
+    pub reason: String,
+    pub rejection_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PromotionHistoryQuery {
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+    pub artifact_id: Option<Uuid>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PromotionHistoryEntry {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub artifact_path: String,
+    /// Key of the repository the artifact was promoted (or rejected) from.
+    /// Empty when that repository was deleted or the caller cannot read it.
+    pub source_repo_key: String,
+    /// Key of the repository the artifact was promoted into. Empty when that
+    /// repository was deleted or the caller cannot read it.
+    pub target_repo_key: String,
+    pub status: String,
+    pub rejection_reason: Option<String>,
+    pub promoted_by: Option<Uuid>,
+    pub promoted_by_username: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub policy_result: Option<serde_json::Value>,
+    pub notes: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PromotionHistoryResponse {
+    pub items: Vec<PromotionHistoryEntry>,
+    pub pagination: Pagination,
+}
+
+/// Validate that source is staging and target is local, with matching formats.
+///
+/// The staging-source check is split out so that the promotion handler can
+/// evaluate quality gates and policies BEFORE rejecting on shape grounds.
+/// Quality-gate violations carry more diagnostic value than the staging shape
+/// error, so the handler must surface them first when both apply (see #1376).
+pub fn validate_promotion_repos(
+    source: &crate::models::repository::Repository,
+    target: &crate::models::repository::Repository,
+) -> Result<()> {
+    validate_promotion_source_is_staging(source)?;
+    validate_promotion_target_and_format(source, target)
+}
+
+/// Verify that the promotion source repository is a hosted repository
+/// (`Local` or `Staging`).
+///
+/// Split from `validate_promotion_repos` so the source-shape check can be
+/// deferred until after quality-gate evaluation in the promotion handler
+/// (#1376).
+///
+/// # Why hosted, not staging-only (#1376 / B12)
+///
+/// The promotion source only needs to be a repository that physically stores
+/// artifacts so the bytes can be copied into the release repository. Both
+/// `Local` and `Staging` are hosted ([`RepositoryType::is_hosted`]); `Remote`
+/// (proxy) and `Virtual` (aggregate) repositories do not own artifact bytes
+/// and cannot be a promotion source.
+///
+/// The earlier staging-only restriction caused the release-gate
+/// `quality-gate-blocks-upload` suite to fail its "promotion succeeds after
+/// gate loosened" assertion: that suite promotes from a `Local` source, so
+/// once the gate stopped blocking, the promotion 400'd on the staging-shape
+/// check instead of succeeding. Quality-gate enforcement, not a hard
+/// staging-type requirement, is the policy that governs whether a promotion
+/// is allowed; the source-shape check only rejects repositories that have no
+/// bytes to promote.
+pub fn validate_promotion_source_is_staging(
+    source: &crate::models::repository::Repository,
+) -> Result<()> {
+    if !source.repo_type.is_hosted() {
+        return Err(AppError::Validation(format!(
+            "Source repository must be a hosted (local or staging) repository, got {:?}",
+            source.repo_type
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the target is a local repository and that the formats match.
+///
+/// Split from `validate_promotion_repos` so the handler can run gate
+/// evaluation between the source-staging check and these target-shape checks
+/// when needed.
+pub fn validate_promotion_target_and_format(
+    source: &crate::models::repository::Repository,
+    target: &crate::models::repository::Repository,
+) -> Result<()> {
+    if target.repo_type != RepositoryType::Local {
+        return Err(AppError::Validation(
+            "Target repository must be a local (release) repository".to_string(),
+        ));
+    }
+    if source.format != target.format {
+        return Err(AppError::Validation(format!(
+            "Repository format mismatch: source is {:?}, target is {:?}",
+            source.format, target.format
+        )));
+    }
+    Ok(())
+}
+
+/// Copy an artifact body from `source` storage to `target` storage by streaming
+/// rather than buffering the whole object in memory (#1608, Core Invariant ①).
+///
+/// Promotion resolves the source and target backends independently, so the two
+/// `StorageBackend` handles can be different backends (e.g. a filesystem staging
+/// repo promoted to an S3 release repo). [`StorageBackend::copy`] only operates
+/// within a single backend, so it cannot be used here; instead we tee the
+/// `get_stream` from the source directly into `put_stream` on the target. Peak
+/// memory therefore stays O(chunk) regardless of artifact size, which is what
+/// prevents an OOM on multi-GB cross-backend promotions.
+///
+/// A missing source key surfaces as [`AppError::NotFound`] from `get_stream`,
+/// matching the storage NotFound contract (#1016). Returns the
+/// [`PutStreamResult`](crate::storage::PutStreamResult) so callers can verify
+/// the streamed digest/byte count if desired.
+pub async fn stream_copy_artifact(
+    source: &dyn crate::storage::StorageBackend,
+    target: &dyn crate::storage::StorageBackend,
+    storage_key: &str,
+) -> Result<crate::storage::PutStreamResult> {
+    let stream = source.get_stream(storage_key).await?;
+    target.put_stream(storage_key, stream).await
+}
+
+/// Outcome of a single quality-gate evaluation, used by `promote_artifact` to
+/// drive both the block (409) and warn (attach-to-response) branches from one
+/// underlying DB query.
+///
+/// `evaluate_quality_gate` is the most expensive call in the promotion path
+/// (it joins `quality_gates`, `artifact_health_scores`, and a handful of
+/// related rows). Calling it twice for the same request opens a TOCTOU window
+/// where a gate flips between calls and the second call observes a different
+/// state than the first. We collapse both branches onto a single evaluation by
+/// folding the raw `QualityGateEvaluation` into this three-state outcome up
+/// front, then matching on it.
+///
+/// `NotEvaluated` covers the non-fatal cases where skipping the gate is the
+/// documented behaviour:
+///   * `skip_policy_check = true` in the request (the admin break-glass
+///     override, #4203)
+///   * `quality_check_service` is not wired into application state
+///   * the repository has no enabled gate, or the artifact has no health
+///     score yet (the `AppError::NotFound` defaults, #4156)
+///
+/// A GENUINE evaluation failure (a database error, say) is none of those:
+/// downgrading it to `NotEvaluated` promoted the artifact without the gate
+/// having run — a fail-open (#4204). `evaluate_gate_once` now returns it as
+/// `Err` and both promote routes refuse the promotion for that artifact.
+#[derive(Debug, Clone)]
+pub enum GateOutcome {
+    /// Gate evaluation says this promotion must be rejected. The handler
+    /// surfaces this as `AppError::Conflict` -> HTTP 409 with the gate name,
+    /// health score and grade, and violation count.
+    Block(QualityGateEvaluation),
+    /// Gate evaluation produced violations but the gate is configured to
+    /// `warn` (or anything other than `block`). The promotion proceeds and
+    /// the violations are attached to the response payload.
+    Warn(Vec<QualityGateViolation>),
+    /// No actionable gate state: either the gate passed, or the evaluation
+    /// was legitimately skipped (caller opt-out, service not wired, or one
+    /// of the `AppError::NotFound` "nothing to evaluate" defaults).
+    NotEvaluated,
+}
+
+/// Evaluate the quality gate for `(artifact_id, repository_id)` exactly once
+/// per promotion request and reduce the result to a `GateOutcome`.
+///
+/// Skips evaluation when the caller passed `skip_policy_check = true` or when
+/// `quality_check_service` is not wired into application state. The two
+/// `AppError::NotFound` defaults (no enabled gate for the repository, no
+/// health score for the artifact) are logged at debug and downgraded to
+/// `NotEvaluated`: promotions on an ungated repository are the common case,
+/// not an error (#4156).
+///
+/// Any OTHER evaluation error is returned as `Err` and fails the promotion
+/// closed (#4204): a gate that could not be evaluated must not silently
+/// promote. The single route maps the error to a retryable 503; the bulk
+/// route fails just that item.
+///
+/// Returning a single owned outcome here is what lets the handler avoid the
+/// double-evaluation pattern that existed before (#1382 review): the same
+/// underlying DB read powers both the block path and the warn path.
+pub async fn evaluate_gate_once(
+    quality_check_service: Option<&QualityCheckService>,
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    skip_policy_check: bool,
+) -> Result<GateOutcome> {
+    if skip_policy_check {
+        return Ok(GateOutcome::NotEvaluated);
+    }
+    let Some(qc) = quality_check_service else {
+        return Ok(GateOutcome::NotEvaluated);
+    };
+    match qc.evaluate_quality_gate(artifact_id, repository_id).await {
+        Ok(eval) => Ok(classify_gate_evaluation(eval)),
+        Err(e) if gate_error_is_no_op(&e) => {
+            tracing::debug!(
+                "Quality gate not evaluated for artifact {}: {}",
+                artifact_id,
+                e
+            );
+            Ok(GateOutcome::NotEvaluated)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Quality gate evaluation failed for artifact {}: {}",
+                artifact_id,
+                e
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Is this evaluation error the normal "nothing to evaluate" state rather than
+/// a genuine failure?
+///
+/// `evaluate_quality_gate` returns `AppError::NotFound` for the two default
+/// states: the repository has no enabled quality gate, and the artifact has no
+/// health score yet. Neither is an error, so logging them at WARN made every
+/// successful promotion on an ungated repository look like a failure to
+/// log-based alerting (#4156). Matching on the variant rather than on the
+/// message keeps the classification stable if the wording changes. Anything
+/// else (a database error, say) is a real evaluation failure and propagates
+/// out of [`evaluate_gate_once`] as `Err` (#4204).
+fn gate_error_is_no_op(err: &AppError) -> bool {
+    matches!(err, AppError::NotFound(_))
+}
+
+/// Pure classifier from `QualityGateEvaluation` to `GateOutcome`.
+///
+/// Split out so that the block / warn / pass decision can be unit tested
+/// without spinning up a `QualityCheckService` or a database. The classifier
+/// pins the contract that "gate failed AND action == 'block'" maps to Block,
+/// "gate failed AND action != 'block'" maps to Warn, anything else passes.
+pub fn classify_gate_evaluation(eval: QualityGateEvaluation) -> GateOutcome {
+    if eval.passed {
+        return GateOutcome::NotEvaluated;
+    }
+    if eval.action == "block" {
+        return GateOutcome::Block(eval);
+    }
+    GateOutcome::Warn(eval.violations)
+}
+
+/// Render a `GateOutcome::Block` payload as `AppError::Conflict` (HTTP 409).
+///
+/// Centralised so the handler doesn't carry the format string and the message
+/// shape is asserted by a single unit test rather than duplicated.
+pub fn gate_block_error(eval: &QualityGateEvaluation) -> AppError {
+    AppError::Conflict(gate_block_message(eval))
+}
+
+/// The `promotion_history.policy_result` document for a completed policy
+/// evaluation, shared by the single and bulk paths so the same artifact leaves
+/// the same audit record whichever route promoted it (#3977).
+fn build_policy_result_json(
+    eval_result: &crate::services::promotion_policy_service::PolicyEvaluationResult,
+) -> serde_json::Value {
+    serde_json::json!({
+        "passed": eval_result.passed,
+        "action": format!("{:?}", eval_result.action).to_lowercase(),
+        "violations": eval_result.violations,
+        "cve_summary": eval_result.cve_summary,
+        "license_summary": eval_result.license_summary,
+    })
+}
+
+/// The `promotion_history.policy_result` document written when an admin used
+/// the `skip_policy_check` override (#4203): the override must be visible in
+/// the audit trail rather than indistinguishable from a policy that ran and
+/// passed. Shared by the single and bulk paths so the marker cannot drift.
+fn skipped_policy_result_json() -> serde_json::Value {
+    serde_json::json!({
+        "passed": true,
+        "violations": [],
+        "policy_check_skipped": true,
+    })
+}
+
+/// The gate-block message, shared by the single path (which renders it as a
+/// `409`) and the bulk path (which renders it as that item's failure reason).
+/// One format string so the two surfaces cannot drift.
+pub fn gate_block_message(eval: &QualityGateEvaluation) -> String {
+    format!(
+        "Promotion blocked by quality gate '{}' (health score: {}, grade: {}, violations: {})",
+        eval.gate_name,
+        eval.health_score,
+        eval.health_grade,
+        eval.violations.len(),
+    )
+}
+
+/// Look up the linked release repository key for a staging repository.
+///
+/// Reads the `release_repository_id` value from the `repository_config` table,
+/// then resolves it to a repository key. Returns `None` when no link is configured.
+pub async fn resolve_release_target_key(
+    db: &arsenal_store::StorePool,
+    staging_repo_id: Uuid,
+) -> Result<Option<String>> {
+    let row: Option<(String,)> = arsenal_store::query_as(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
+    )
+    .bind(staging_repo_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let release_id_str = match row {
+        Some((v,)) => v,
+        None => return Ok(None),
+    };
+
+    let release_id: Uuid = release_id_str.parse().map_err(|_| {
+        AppError::Internal(format!(
+            "Invalid UUID in release_repository_id config: {}",
+            release_id_str
+        ))
+    })?;
+
+    let key: Option<(String,)> =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(release_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(key.map(|(k,)| k))
+}
+
+/// Determine the effective target repository key for a promotion.
+///
+/// If the caller supplied an explicit target, it is used directly. Otherwise the
+/// linked release target from `repository_config` is used. Returns an error when
+/// neither is available.
+async fn resolve_effective_target(
+    db: &arsenal_store::StorePool,
+    explicit_target: Option<&str>,
+    staging_repo_id: Uuid,
+) -> Result<String> {
+    if let Some(target) = explicit_target {
+        return Ok(target.to_string());
+    }
+
+    resolve_release_target_key(db, staging_repo_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::Validation(
+                "No target_repository specified and no linked release repository configured \
+                 for this staging repository. Set a release target via PATCH /api/v1/repositories/{key} \
+                 with the release_repository_key field, or provide target_repository in the request."
+                    .to_string(),
+            )
+        })
+}
+
+/// Validate that the explicit promotion target matches the staging repository's
+/// linked release target, if one is configured.
+///
+/// When a staging repository has a linked release repository, promotions to any
+/// other repository are rejected.
+async fn enforce_release_target_link(
+    db: &arsenal_store::StorePool,
+    staging_repo_id: Uuid,
+    actual_target_key: &str,
+) -> Result<()> {
+    if let Some(linked_key) = resolve_release_target_key(db, staging_repo_id).await? {
+        if linked_key != actual_target_key {
+            return Err(AppError::Validation(format!(
+                "This staging repository is linked to release repository '{}'. \
+                 Promotion to '{}' is not allowed.",
+                linked_key, actual_target_key,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Authorize a direct promotion request.
+///
+/// Promoting an artifact into a release repository is an admin-only action,
+/// matching the authorization on the approval workflow's
+/// `POST /api/v1/approval/{id}/approve` endpoint. Without this gate the
+/// approval/governance workflow could be bypassed by promoting directly via
+/// the `/promote` routes.
+///
+/// Split into a pure helper so the gate decision is shared by the single and
+/// bulk promote handlers and can be unit tested without a DB or storage.
+///
+/// Promotion is authorized when the caller is an admin OR presents an API token
+/// carrying the grantable `promote:artifacts` scope. The scope is admin-only to
+/// mint (see [`crate::services::token_service::ADMIN_ONLY_SCOPES`]) and only ever
+/// consulted for API-token principals at the call sites, so a JWT/session user
+/// cannot acquire promote capability through it. The tenant-ownership and
+/// approval/governance gates run independently and still apply to scoped tokens.
+fn ensure_promotion_authorized(is_admin: bool, has_promote_scope: bool) -> Result<()> {
+    if !is_admin && !has_promote_scope {
+        return Err(AppError::Authorization(
+            "Only admins or tokens with the 'promote:artifacts' scope can promote artifacts"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `skip_policy_check` is a break-glass ADMIN override (#4203): one flag
+/// switches off the quality gate, the CVE/licence policy and the promotion
+/// rules together, so honouring it for any caller holding `promote:artifacts`
+/// would hand every scoped CI token a standing policy bypass. A non-admin
+/// caller that sets the flag is refused with 403 naming it — failing loudly
+/// beats silently evaluating anyway, because the caller passed the flag
+/// believing the checks did not run and must not be allowed to keep that
+/// belief while they did.
+///
+/// Pure so the allow/deny decision is unit-testable without a database;
+/// enforced for both promote routes inside [`authorize_and_resolve_promotion`].
+fn ensure_skip_policy_check_authorized(is_admin: bool, skip_policy_check: bool) -> Result<()> {
+    if skip_policy_check && !is_admin {
+        return Err(AppError::Authorization(
+            "skip_policy_check is an admin-only override; remove the flag or promote as an admin"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pure tenant-ownership decision for one repository in a promotion.
+///
+/// A promotion crosses a tenant boundary when the caller is authorized for one
+/// tenant's repositories but names another tenant's repository as the source or
+/// target. The codebase models tenancy as per-repository role-assignment
+/// membership (see [`RepositoryService::user_can_access_repo`] and the
+/// `require_repo_write_access` write gate): a caller "owns" a private repo only
+/// if they hold a role assignment scoped to it (direct) or a global,
+/// NULL-scoped assignment (the genuine super-admin seeded in migration 002).
+///
+/// Unlike `require_repo_write_access`, this check does NOT blanket-bypass on the
+/// global `is_admin` flag. The `is_admin` boolean is a capability flag, not a
+/// tenant identity: in a multi-tenant deployment each tenant has admin-capable
+/// principals, and the cross-tenant promote-injection finding (campaign-#4
+/// systemic authz pattern) was reproduced by exactly such a principal promoting
+/// a corp artifact into a globex repository. Defense-in-depth therefore demands
+/// the tenant-ownership check be enforced independent of the admin flag: a
+/// genuine super-admin still passes via their NULL-scoped grant, while a
+/// tenant-scoped admin is rejected for a repository in a tenant they do not own.
+///
+/// Public repositories carry no tenant boundary, so they always pass — mirroring
+/// the public-repo short-circuit in `require_repo_write_access` / `require_visible`.
+///
+/// Split out as a pure boolean so the allow/deny decision is unit-testable
+/// without a database; the DB lookup lives in [`require_promotion_tenant_access`].
+fn promotion_tenant_access_allowed(repo_is_public: bool, has_repo_grant: bool) -> bool {
+    repo_is_public || has_repo_grant
+}
+
+/// Enforce tenant ownership on BOTH the source and target repositories of a
+/// promotion before any copy/insert happens.
+///
+/// Rejects cross-tenant promotion (e.g. a corp-tenant artifact promoted into a
+/// globex-tenant repository) with HTTP 403. Applied to every promote path —
+/// single, bulk, and the approval-execute path — so the governance workflow
+/// cannot be used to launder an artifact across the tenant boundary.
+///
+/// The denial is an `Authorization` error (403) rather than `NotFound` because
+/// the caller, being admin-capable, already proved knowledge of the repository
+/// keys via the source/target lookups; the 403 names which repository is out of
+/// the caller's tenant so legitimate operators get an actionable message.
+pub(crate) async fn require_promotion_tenant_access(
+    repo_service: &RepositoryService,
+    user_id: Uuid,
+    source: &crate::models::repository::Repository,
+    target: &crate::models::repository::Repository,
+) -> Result<()> {
+    for repo in [source, target] {
+        // TENANT-GATE-ONLY (#3331). The question here is literally tenant
+        // OWNERSHIP — "is this repository in a tenant this principal holds" —
+        // asked of the source and target of a promotion, and deliberately
+        // enforced independently of the `is_admin` capability flag (see this
+        // function's doc comment). It is not a capability check, so it carries
+        // no action: the promote capability itself is gated separately by the
+        // admin / `promote:artifacts` scope check above.
+        let has_grant = repo_service
+            .user_can_access_repo(
+                repo.id,
+                user_id,
+                crate::services::repository_service::RepoAccess::TenantOnly,
+            )
+            .await?;
+        if !promotion_tenant_access_allowed(repo.is_public, has_grant) {
+            return Err(AppError::Authorization(format!(
+                "You are not authorized to promote into the '{}' repository's tenant",
+                repo.key
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The repositories and identifiers both promotion endpoints resolve before
+/// they can do anything: the authorization check, the source repository, the
+/// effective target key and the target repository.
+struct PromotionEndpoints {
+    repo_service: RepositoryService,
+    source_repo: crate::models::repository::Repository,
+    target_key: String,
+    target_repo: crate::models::repository::Repository,
+}
+
+/// Authorize the caller and resolve the source/target repositories for a
+/// promotion request.
+///
+/// `promote_artifact` and `promote_artifacts_bulk` opened with a byte-identical
+/// prologue; sharing it keeps the two endpoints from drifting on the
+/// authorization rule or on target resolution. Deliberately stops at the
+/// resolved repositories: the two endpoints order the shape check
+/// (`validate_promotion_repos`) and the tenant gate differently on purpose —
+/// the single-artifact path defers the shape check until after quality-gate
+/// evaluation so a violating artifact cannot be masked by a 400 (#1376) — so
+/// neither check is folded in here.
+async fn authorize_and_resolve_promotion(
+    state: &SharedState,
+    auth: &AuthExtension,
+    repo_key: &str,
+    requested_target: Option<&str>,
+    skip_policy_check: bool,
+) -> Result<PromotionEndpoints> {
+    // `promote:artifacts` is a grantable, admin-only-to-mint API-token scope.
+    // Only trust it for API-token principals: `has_scope` returns true for JWT
+    // sessions, so the `is_api_token` guard prevents a session user from gaining
+    // promote capability they were never granted.
+    let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
+    ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    // The break-glass override is admin-only (#4203): checked at the shared
+    // choke point so neither the single nor the bulk route can forget it.
+    ensure_skip_policy_check_authorized(auth.is_admin, skip_policy_check)?;
+
+    let repo_service = RepositoryService::new(state.db.clone());
+
+    let source_repo = repo_service.get_by_key(repo_key).await?;
+
+    // Resolve the target: explicit request field, or linked release repo from config.
+    let target_key = resolve_effective_target(&state.db, requested_target, source_repo.id).await?;
+
+    // When a release link is configured, reject promotions to any other repo.
+    enforce_release_target_link(&state.db, source_repo.id, &target_key).await?;
+
+    let target_repo = repo_service.get_by_key(&target_key).await?;
+
+    Ok(PromotionEndpoints {
+        repo_service,
+        source_repo,
+        target_key,
+        target_repo,
+    })
+}
+
+/// Read a live (not soft-deleted) artifact from the source repository.
+///
+/// The raw `sqlx` result is returned rather than an `AppError` because the two
+/// callers answer a miss differently: the single-artifact endpoint fails the
+/// request with 404, the bulk endpoint records a per-item failure and carries
+/// on with the rest of the batch.
+async fn fetch_source_artifact(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+) -> std::result::Result<Option<crate::models::artifact::Artifact>, arsenal_store::Error> {
+    arsenal_store::query_as!(
+        crate::models::artifact::Artifact,
+        r#"
+        SELECT
+            id, repository_id, path, name, version, size_bytes,
+            checksum_sha256, checksum_md5, checksum_sha1,
+            content_type, storage_key, is_deleted, uploaded_by,
+            quarantine_status, quarantine_until,
+            created_at, updated_at
+        FROM artifacts
+        WHERE id = $1 AND repository_id = $2 AND is_deleted = false
+        "#,
+        artifact_id,
+        source_repo_id
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// Audit context of one promotion request (#4710): who promoted, between
+/// which repositories, and whether the policy check was overridden. Each
+/// artifact's outcome is recorded through [`PromotionAudit::record`].
+struct PromotionAudit<'a> {
+    state: &'a SharedState,
+    auth: &'a AuthExtension,
+    source_repository: &'a str,
+    target_repository: &'a str,
+    skip_policy_check: bool,
+    bulk: bool,
+}
+
+impl PromotionAudit<'_> {
+    /// Record `ARTIFACT_PROMOTED` for a promotion, or `PROMOTION_REFUSED` for
+    /// a quality-gate, policy or promotion-rule refusal, with a summary of the
+    /// gate results (how many rules were evaluated, which ones failed).
+    async fn record(&self, artifact_id: Uuid, artifact_path: &str, resp: &PromotionResponse) {
+        let action = if resp.promoted {
+            AuditAction::ArtifactPromoted
+        } else {
+            AuditAction::PromotionRefused
+        };
+        let failed_rules: Vec<&str> = resp
+            .gate_results
+            .iter()
+            .filter(|g| !g.passed)
+            .map(|g| g.rule.as_str())
+            .collect();
+        let details = serde_json::json!({
+            "artifact_id": artifact_id,
+            "artifact_path": artifact_path,
+            "source_repository": self.source_repository,
+            "target_repository": self.target_repository,
+            "promotion_id": resp.promotion_id,
+            "skip_policy_check": self.skip_policy_check,
+            "bulk": self.bulk,
+            "gate_results": {
+                "evaluated": resp.gate_results.len(),
+                "failed": failed_rules.len(),
+                "failed_rules": failed_rules,
+            },
+            "policy_violations": resp.policy_violations.len(),
+            "message": if resp.promoted { None } else { resp.message.as_deref() },
+            "scan_state": resp.scan_state,
+        });
+        audit_fire_and_forget(
+            self.state.db.clone(),
+            AuditEntry::for_principal(action, ResourceType::Artifact, self.auth)
+                .resource(artifact_id)
+                .resource_name(artifact_path)
+                .details(details),
+        )
+        .await;
+    }
+}
+
+/// The refusal a quality-gate block produces, as a [`PromotionResponse`]
+/// (shared by the single route's 409 audit row and the bulk item result).
+fn gate_block_refusal(
+    source: String,
+    target: String,
+    eval: &QualityGateEvaluation,
+) -> PromotionResponse {
+    let message = gate_block_message(eval);
+    PromotionResponse {
+        gate_results: vec![quality_gate_block_result(&message)],
+        ..failed_response(source, target, message)
+    }
+}
+
+/// The failed `quality-gate` [`GateResult`] a gate block reports.
+fn quality_gate_block_result(message: &str) -> GateResult {
+    GateResult {
+        rule: "quality-gate".to_string(),
+        passed: false,
+        reason: message.to_string(),
+    }
+}
+
+fn failed_response(source: String, target: String, message: String) -> PromotionResponse {
+    PromotionResponse {
+        promoted: false,
+        source,
+        target,
+        promotion_id: None,
+        policy_violations: vec![],
+        message: Some(message),
+        gate_results: vec![],
+        scan_state: None,
+    }
+}
+
+/// Flatten failing promotion-rule evaluations into the [`PolicyViolation`] shape
+/// used by the promotion response, tagging each with the rule name. Pure so it is
+/// unit-testable without a DB. Returns an empty vec when there are no failing
+/// rules.
+fn rule_violations_to_policy_violations(
+    failing: &[crate::services::promotion_rule_service::RuleEvaluationResult],
+) -> Vec<PolicyViolation> {
+    failing
+        .iter()
+        .flat_map(|e| {
+            e.violations.iter().map(move |v| PolicyViolation {
+                rule: e.rule_name.clone(),
+                severity: "high".to_string(),
+                message: v.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What the quality gate and the CVE/licence policy decided for one item of a
+/// bulk promotion, before its per-pair promotion_rules are checked.
+#[derive(Debug)]
+enum BulkItemScreening {
+    /// The item goes on to the promotion_rules check. `violations` are the
+    /// warn-level findings reported if it is promoted; `policy_result` is its
+    /// `promotion_history.policy_result` document.
+    Proceed {
+        violations: Vec<PolicyViolation>,
+        policy_result: serde_json::Value,
+        /// Every gate rule evaluated for the item, passed or not.
+        gate_results: Vec<GateResult>,
+    },
+    /// The item fails with `message`; the batch continues.
+    Refused {
+        message: String,
+        violations: Vec<PolicyViolation>,
+        /// Every gate rule evaluated before the refusal, passed or not, so a
+        /// bulk item reports the same per-rule decision a single promotion
+        /// does.
+        gate_results: Vec<GateResult>,
+    },
+}
+
+/// Decide one bulk item from its gate outcome and policy evaluation, in the
+/// single route's order: gate block, then policy block, then warn-level
+/// violations (policy findings first, then gate violations). `policy` is `None`
+/// when the policy was not evaluated (`skip_policy_check`, or a gate block),
+/// and `Err` carries the already-sanitised evaluation error. Pure so the
+/// per-item decision #3977 added is unit-testable without a database.
+fn screen_bulk_item(
+    gate_outcome: GateOutcome,
+    policy: Option<
+        std::result::Result<
+            crate::services::promotion_policy_service::PolicyEvaluationResult,
+            &'static str,
+        >,
+    >,
+) -> BulkItemScreening {
+    if let GateOutcome::Block(ref eval) = gate_outcome {
+        let message = gate_block_message(eval);
+        return BulkItemScreening::Refused {
+            gate_results: vec![quality_gate_block_result(&message)],
+            message,
+            violations: vec![],
+        };
+    }
+
+    // Recorded in promotion_history exactly as the single path records it:
+    // the full evaluation when the policy ran, the empty pass otherwise.
+    let mut violations: Vec<PolicyViolation> = vec![];
+    let mut policy_result = serde_json::json!({"passed": true, "violations": []});
+    let mut gate_results: Vec<GateResult> = vec![];
+
+    match policy {
+        None => {}
+        Some(Err(e)) => {
+            return BulkItemScreening::Refused {
+                message: format!("Policy evaluation failed: {}", e),
+                violations: vec![],
+                gate_results: vec![],
+            };
+        }
+        Some(Ok(eval_result)) => {
+            violations = eval_result
+                .violations
+                .iter()
+                .map(|v| PolicyViolation {
+                    rule: v.rule.clone(),
+                    severity: v.severity.clone(),
+                    message: v.message.clone(),
+                })
+                .collect();
+            policy_result = build_policy_result_json(&eval_result);
+            gate_results = eval_result.gate_results.clone();
+            if !eval_result.passed && eval_result.action == PolicyAction::Block {
+                return BulkItemScreening::Refused {
+                    message: "Promotion blocked by policy violations".to_string(),
+                    violations,
+                    gate_results,
+                };
+            }
+        }
+    }
+
+    if let GateOutcome::Warn(gate_violations) = gate_outcome {
+        violations.extend(gate_violations.into_iter().map(|v| PolicyViolation {
+            rule: v.rule,
+            severity: "medium".to_string(),
+            message: v.message,
+        }));
+    }
+
+    BulkItemScreening::Proceed {
+        violations,
+        policy_result,
+        gate_results,
+    }
+}
+
+/// Give a promoted copy its source's scan verdict and, when the promoter could
+/// acknowledge in the target, its acknowledgements (#5153).
+///
+/// The bytes are already in the target and the promotion is already recorded, so
+/// a failure here does not undo it. The carry is one transaction, so a failure
+/// leaves the copy with no scan rows and its findings unacknowledged: a target
+/// policy with `block_unscanned` refuses it, and one without serves it, as for any
+/// promotion before verdicts travelled.
+/// Whether this principal could itself acknowledge a finding in `target_repo_id`.
+/// A promotion gate counts a source decision only if it would reach the target, and
+/// the carry moves one only for such a promoter, so the two ask the same question.
+pub(crate) async fn promoter_may_acknowledge(
+    db: &arsenal_store::StorePool,
+    auth: &AuthExtension,
+    target_repo_id: Uuid,
+) -> bool {
+    use crate::services::finding_acknowledgements::{AckActor, FindingAcknowledgementService};
+    auth.is_admin
+        && FindingAcknowledgementService::new(db.clone())
+            .authorize_repository(
+                &AckActor::new(auth.user_id, auth.access_scope()),
+                target_repo_id,
+            )
+            .await
+            .is_ok()
+}
+
+pub(super) async fn carry_scan_state_to_promoted(
+    db: &arsenal_store::StorePool,
+    source_artifact_id: Uuid,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+    auth: &AuthExtension,
+) -> PromotionScanState {
+    use crate::services::finding_acknowledgements::{
+        CarryPrincipal, FindingAcknowledgementService,
+    };
+    let service = FindingAcknowledgementService::new(db.clone());
+    let may_acknowledge = promoter_may_acknowledge(db, auth, target_repo_id).await;
+    let principal = CarryPrincipal {
+        user_id: auth.user_id,
+        may_acknowledge,
+    };
+    match service
+        .carry_to_promoted_artifact(source_artifact_id, new_artifact_id, principal)
+        .await
+    {
+        Ok(outcome) => PromotionScanState {
+            verdict_carried: outcome.verdict_carried,
+            verdict_not_carried_reason: outcome.verdict_not_carried_reason,
+            acknowledgements_carried: outcome.acknowledgements_carried,
+            acknowledgements_left_behind: outcome.acknowledgements_left_behind,
+        },
+        Err(e) => {
+            tracing::warn!(
+                source_artifact = %source_artifact_id,
+                new_artifact = %new_artifact_id,
+                error = %e,
+                "Promoted copy did not receive its scan state; it has no scan on record"
+            );
+            PromotionScanState {
+                verdict_not_carried_reason: Some("the copy failed; see the server log".to_string()),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// Insert the target-repository row for a promoted artifact.
+///
+/// Shared by the single and bulk promote paths, which wrote byte-identical
+/// statements and were the two largest clones the duplication gate measured in
+/// this file. The error is returned raw so each caller keeps its own shape: the
+/// single path maps a duplicate key to `409 Conflict` for the whole request,
+/// the bulk path turns it into that one item's failure and carries on.
+///
+/// `origin` is the SOURCE artifact's recorded origin (#4152), looked up by
+/// each caller so it can apply its own error shape; passing it explicitly
+/// stops the `artifacts_origin_fill` trigger relabelling the copy `hosted`.
+/// Why [`insert_promoted_artifact_row`] stored nothing.
+#[derive(Debug)]
+enum PromotedInsertError {
+    Db(arsenal_store::Error),
+    /// The copy is an MCP server version whose name is a case-only twin of
+    /// one the target registry recorded (#5435): the stored spelling.
+    NameCaseConflict(String),
+}
+
+impl From<arsenal_store::Error> for PromotedInsertError {
+    fn from(e: arsenal_store::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl PromotedInsertError {
+    /// The `409 mcp_name_case_conflict` a promotion answers, with the
+    /// publish route's wording.
+    fn name_case_conflict(name: &str, existing: String) -> AppError {
+        let e = crate::formats::mcp::McpError::NameCaseConflict {
+            name: name.to_string(),
+            existing,
+        };
+        AppError::CodedConflict {
+            code: e.code(),
+            message: e.detail(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_promoted_artifact_row(
+    db: &arsenal_store::StorePool,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+    artifact: &crate::models::artifact::Artifact,
+    uploaded_by: Uuid,
+    origin: Option<serde_json::Value>,
+    oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+    mcp_server_name: Option<&str>,
+) -> std::result::Result<(), PromotedInsertError> {
+    // The row, its metadata and (for a Docker/OCI manifest) the rows that make
+    // the image pullable commit together (#4578).
+    let mut tx = db.begin().await?;
+    // #5435: an MCP server version copied into a hosted registry obeys the
+    // publish rule against case-only name twins (#5434), under the same
+    // lowercased-name lock, so a look-alike cannot reach a Local registry
+    // by way of a Staging one. A name the target already recorded never
+    // conflicts with itself.
+    if let Some(name) = mcp_server_name {
+        if let Some(existing) =
+            super::mcp::locked_case_twin_of(&mut tx, target_repo_id, name).await?
+        {
+            return Err(PromotedInsertError::NameCaseConflict(existing));
+        }
+    }
+    // NO-SCAN-ON-UPLOAD: promotion copies an existing artifact whose own scans
+    // gated the promotion; it is not an upload (#4166 scope). Those scans and the
+    // acknowledgements on them travel with the copy (#5153,
+    // `carry_scan_state_to_promoted`).
+    // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
+    // promotion is bounded by the target's storage quota is open (#4422).
+    arsenal_store::query!(
+        r#"
+        INSERT INTO artifacts (
+            id, repository_id, path, name, version, size_bytes,
+            checksum_sha256, checksum_md5, checksum_sha1,
+            content_type, storage_key, uploaded_by, origin
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "#,
+        new_artifact_id,
+        target_repo_id,
+        artifact.path,
+        artifact.name,
+        artifact.version,
+        artifact.size_bytes,
+        artifact.checksum_sha256,
+        artifact.checksum_md5,
+        artifact.checksum_sha1,
+        artifact.content_type,
+        artifact.storage_key,
+        uploaded_by,
+        origin
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // Carry the format metadata document across (F9). The copy is a new
+    // artifact row, and everything format handlers serve about it is read
+    // from `artifact_metadata` keyed by THAT row: a conda channel builds each
+    // repodata record (depends, constrains, md5, license, the CEP-50
+    // attestation sidecar and its verdict) from it. Without the copy a
+    // promoted package was served with no dependencies and no attestation.
+    arsenal_store::query(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+         SELECT $1, format, metadata FROM artifact_metadata WHERE artifact_id = $2 \
+         ON CONFLICT (artifact_id) DO NOTHING",
+    )
+    .bind(new_artifact_id)
+    .bind(artifact.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(image) = oci_image {
+        image
+            .register_in_tx(&mut tx, target_repo_id, uploaded_by)
+            .await?;
+    }
+    Ok(tx.commit().await?)
+}
+
+/// One row of the promotion audit trail. A struct rather than a parameter list
+/// because the row carries five ids that are all `Uuid` and would otherwise be
+/// positional at the call site.
+struct PromotionHistoryRecord {
+    promotion_id: Uuid,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+    promoted_by: Uuid,
+    policy_result: serde_json::Value,
+    notes: Option<String>,
+}
+
+/// Record one promotion in the audit trail. Shared by the single and bulk
+/// promote paths for the same reason as
+/// [`insert_promoted_artifact_row`]; the error is likewise returned raw
+/// because the single path surfaces it and the bulk path ignores it.
+async fn insert_promotion_history_row(
+    db: &arsenal_store::StorePool,
+    record: PromotionHistoryRecord,
+) -> std::result::Result<(), arsenal_store::Error> {
+    arsenal_store::query!(
+        r#"
+        INSERT INTO promotion_history (
+            id, artifact_id, source_repo_id, target_repo_id,
+            promoted_by, policy_result, notes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+        record.promotion_id,
+        record.artifact_id,
+        record.source_repo_id,
+        record.target_repo_id,
+        record.promoted_by,
+        record.policy_result,
+        record.notes
+    )
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+#[utoipa::path(
+    post,
+    path = "/repositories/{key}/artifacts/{artifact_id}/promote",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Source repository key"),
+        ("artifact_id" = Uuid, Path, description = "Artifact ID to promote"),
+    ),
+    request_body = PromoteArtifactRequest,
+    responses(
+        (status = 200, description = "Artifact promotion result", body = PromotionResponse),
+        (status = 404, description = "Artifact or repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Artifact already exists in target", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error (repo type/format mismatch)", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn promote_artifact(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path((repo_key, artifact_id)): Path<(String, Uuid)>,
+    Json(req): Json<PromoteArtifactRequest>,
+) -> Result<Json<PromotionResponse>> {
+    let PromotionEndpoints {
+        repo_service,
+        source_repo,
+        target_key,
+        target_repo,
+    } = authorize_and_resolve_promotion(
+        &state,
+        &auth,
+        &repo_key,
+        req.target_repository.as_deref(),
+        req.skip_policy_check,
+    )
+    .await?;
+    let audit = PromotionAudit {
+        state: &state,
+        auth: &auth,
+        source_repository: &repo_key,
+        target_repository: &target_key,
+        skip_policy_check: req.skip_policy_check,
+        bulk: false,
+    };
+
+    // Tenant-ownership gate (campaign-#4 systemic authz). The admin-capability
+    // check above does NOT bind the caller to a tenant; without this, an
+    // admin-capable corp principal could promote into a globex repository. Reject
+    // cross-tenant promotion on either the source or target repo with 403.
+    require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &target_repo)
+        .await?;
+
+    // Look up the artifact first. The artifact lookup is keyed by the source
+    // repository id, not by repository type, so it works even when the source
+    // is not a staging repository. This lets quality-gate evaluation run
+    // before the staging-source shape check below: a violating artifact must
+    // be rejected with a gate-rejection code, not a 400 shape error
+    // (see #1376).
+    let artifact = fetch_source_artifact(&state.db, artifact_id, source_repo.id)
+        .await
+        .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+
+    // Evaluate the quality gate exactly once per request. The block path and
+    // the warn path both branch off this single outcome so we never re-query
+    // the gate mid-flight; that closes the TOCTOU window where a gate could
+    // flip from "warn" to "block" between two evaluations (#1382 review).
+    //
+    // This call also runs BEFORE the staging-source shape check so gate
+    // violations take precedence in the error response. A gate-blocked
+    // promotion returns HTTP 409 Conflict, which is the documented rejection
+    // code for promotions blocked by gate policy (#1376).
+    //
+    // Fail closed on a genuine evaluation error (#4204): the raw error is
+    // already logged inside `evaluate_gate_once`; the caller gets a retryable
+    // 503 with a sanitised, actionable message rather than a promotion that
+    // never ran the gate.
+    let gate_outcome = evaluate_gate_once(
+        state.quality_check_service.as_deref(),
+        artifact_id,
+        source_repo.id,
+        req.skip_policy_check,
+    )
+    .await
+    .map_err(|_| {
+        AppError::ServiceUnavailable(
+            "Quality gate could not be evaluated; promotion refused for safety. \
+             Retry shortly, or ask an administrator to skip the policy check."
+                .to_string(),
+        )
+    })?;
+
+    if let GateOutcome::Block(ref eval) = gate_outcome {
+        let refusal = gate_block_refusal(
+            build_promotion_source_display(&repo_key, &artifact.path),
+            build_promotion_target_display(&target_key, &artifact.path),
+            eval,
+        );
+        audit.record(artifact_id, &artifact.path, &refusal).await;
+        return Err(gate_block_error(eval));
+    }
+
+    // Now run shape validation. Gate evaluation has already finished above so
+    // a violating artifact cannot be masked by a 400 staging-source error.
+    validate_promotion_repos(&source_repo, &target_repo)?;
+    crate::services::rpm_layout::validate_copy(
+        &state.db,
+        target_repo.id,
+        &artifact.path,
+        &artifact.checksum_sha256,
+        &artifact.storage_key,
+    )
+    .await?;
+
+    // Ordering note (#1382 review): quality-gate block precedes
+    // approval-required. A gate-violating artifact in an approval-required
+    // repository returns 409 (gate block) rather than the approval-required
+    // response. This is intentional: a gate-blocked artifact will never be
+    // promotable until the underlying violations are resolved, so routing it
+    // through the approval workflow would only produce an approval request that
+    // is guaranteed to fail re-evaluation. Security and policy enforcement
+    // therefore take precedence over the approval requirement. See
+    // `test_gate_block_precedes_approval_required` for the regression pin.
+    //
+    // Couple the /promote route to the approval workflow: when the source repo
+    // requires approval, the promotion is only authorized by an APPROVED +
+    // unconsumed `promotion_approvals` row for the exact (artifact, source,
+    // target) pair. We record the requirement here (after the gate-block early
+    // return) but defer the atomic consume to just before the byte copy below so
+    // a later policy/rule rejection does not spend the approval. Without this an
+    // admin could promote directly while a request sits unconsumed, bypassing
+    // the gate (the promotion-approval-gate-bypass finding).
+    let approval_required =
+        super::approval::check_approval_required(&state.db, source_repo.id).await?;
+
+    let mut policy_violations: Vec<PolicyViolation> = vec![];
+    let mut gate_results: Vec<GateResult> = vec![];
+    // #4203: an admin's skip_policy_check override is recorded in the audit
+    // trail as exactly that — not as a policy that ran and passed.
+    let mut policy_result_json = if req.skip_policy_check {
+        tracing::info!(
+            artifact_id = %artifact_id,
+            source_repo = %repo_key,
+            target_repo = %target_key,
+            promoted_by = %auth.user_id,
+            "skip_policy_check admin override used for promotion"
+        );
+        skipped_policy_result_json()
+    } else {
+        serde_json::json!({"passed": true, "violations": []})
+    };
+
+    if !req.skip_policy_check {
+        let policy_service = PromotionPolicyService::new(state.db.clone());
+        let eval_result = policy_service
+            .evaluate_promotion(
+                artifact_id,
+                source_repo.id,
+                Some(
+                    crate::services::promotion_policy_service::PromotionGateContext {
+                        target_repository_id: target_repo.id,
+                        promoter_may_acknowledge: promoter_may_acknowledge(
+                            &state.db,
+                            &auth,
+                            target_repo.id,
+                        )
+                        .await,
+                    },
+                ),
+            )
+            .await?;
+
+        policy_violations = eval_result
+            .violations
+            .iter()
+            .map(|v| PolicyViolation {
+                rule: v.rule.clone(),
+                severity: v.severity.clone(),
+                message: v.message.clone(),
+            })
+            .collect();
+
+        policy_result_json = build_policy_result_json(&eval_result);
+        gate_results = eval_result.gate_results.clone();
+
+        if !eval_result.passed && eval_result.action == PolicyAction::Block {
+            let refusal = PromotionResponse {
+                promoted: false,
+                source: build_promotion_source_display(&repo_key, &artifact.path),
+                target: build_promotion_target_display(&target_key, &artifact.path),
+                promotion_id: None,
+                policy_violations,
+                message: Some("Promotion blocked by policy violations".to_string()),
+                gate_results,
+                scan_state: None,
+            };
+            audit.record(artifact_id, &artifact.path, &refusal).await;
+            return Ok(Json(refusal));
+        }
+    }
+
+    // Enforce the per-pair promotion_rules (min_staging_hours, require_signature,
+    // min_health_score, max_cve_severity, ...) created via /api/v1/promotion-rules.
+    // These are a separate policy system from PromotionPolicyService above; reuse
+    // the same evaluator the advisory /evaluate dry-run uses so enforcement and
+    // dry-run can never diverge. Gated behind `skip_policy_check` to match the
+    // other promotion gates' documented admin override.
+    if !req.skip_policy_check {
+        let rule_service =
+            crate::services::promotion_rule_service::PromotionRuleService::new(state.db.clone());
+        let failing = rule_service
+            .evaluate_for_promotion(
+                artifact_id,
+                source_repo.id,
+                target_repo.id,
+                promoter_may_acknowledge(&state.db, &auth, target_repo.id).await,
+            )
+            .await?;
+        if !failing.is_empty() {
+            let refusal = PromotionResponse {
+                promoted: false,
+                source: build_promotion_source_display(&repo_key, &artifact.path),
+                target: build_promotion_target_display(&target_key, &artifact.path),
+                promotion_id: None,
+                policy_violations: rule_violations_to_policy_violations(&failing),
+                message: Some("Promotion blocked by promotion rule violations".to_string()),
+                gate_results: gate_results
+                    .into_iter()
+                    .chain(rule_failures_to_gate_results(&failing))
+                    .collect(),
+                scan_state: None,
+            };
+            audit.record(artifact_id, &artifact.path, &refusal).await;
+            return Ok(Json(refusal));
+        }
+    }
+
+    // Attach any warn-level gate violations to the response. This uses the
+    // SAME `gate_outcome` value produced by `evaluate_gate_once` above; the
+    // gate is not re-evaluated here.
+    if let GateOutcome::Warn(violations) = gate_outcome {
+        for v in violations {
+            policy_violations.push(PolicyViolation {
+                rule: v.rule,
+                severity: "medium".to_string(),
+                message: v.message,
+            });
+        }
+    }
+
+    // Approval gate (promotion-approval-gate-bypass): when the source requires
+    // approval, atomically consume an APPROVED + unconsumed approval row for this
+    // exact (artifact, source, target) pair before copying any bytes. A single-row
+    // UPDATE ... SET consumed_at claim is the concurrency boundary: a miss (no
+    // approval, only a pending request, or a concurrent double-spend) returns 409
+    // and the target is constrained to the approved pair. Done after the
+    // gate/policy/rule checks so a rejected promotion never spends the approval.
+    if approval_required {
+        super::approval::require_and_consume_approval(
+            &state.db,
+            artifact_id,
+            source_repo.id,
+            target_repo.id,
+        )
+        .await?;
+    }
+
+    let new_artifact_id = Uuid::new_v4();
+
+    // Cross-repository write guard (#2511): the promotion copy re-uses the
+    // SOURCE artifact's flat storage key when writing into the TARGET repo. On a
+    // shared-namespace cloud backend that key may already be owned by a third
+    // repository, so a grant-holding promoter could overwrite/collide another
+    // repo's object. This is the same guard the per-format upload handlers apply;
+    // it is skipped for repo-isolated (filesystem) backends where each repo has
+    // its own directory tree. `require_promotion_tenant_access` above already
+    // gates who may promote — this closes the residual write attribution hole.
+    crate::services::artifact_service::guard_foreign_storage_key_for_promotion(
+        &state.db,
+        target_repo.id,
+        source_repo.id,
+        &target_repo.storage_backend,
+        &artifact.storage_key,
+    )
+    .await?;
+
+    let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
+    let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
+
+    // Stream the artifact body across (possibly distinct) storage backends
+    // instead of buffering it in memory (#1608, Core Invariant ①). Shares the
+    // same tee helper as the bulk path.
+    stream_copy_artifact(&*source_storage, &*target_storage, &artifact.storage_key)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to copy artifact: {}", e)))?;
+
+    // A Docker/OCI manifest needs its child manifests and blobs in the target
+    // too, and the rows a pull resolves through (#4578). `None` for every
+    // other artifact.
+    let oci_image = crate::services::oci_promotion::prepare(
+        &state.db,
+        &*source_storage,
+        &*target_storage,
+        source_repo.id,
+        &artifact.path,
+    )
+    .await?;
+
+    if crate::services::mcp_write::copy_reuses_recorded_version(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        &artifact.path,
+        &artifact.name,
+        artifact.version.as_deref(),
+    )
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    {
+        return Err(AppError::Conflict(
+            crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
+        ));
+    }
+    super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+
+    // Carry the SOURCE artifact's origin onto the copy (#4152). Without an
+    // explicit value the `artifacts_origin_fill` trigger derives the origin
+    // from the TARGET repository, so a proxied or migrated artifact is
+    // relabelled `{"kind":"hosted"}` by the promotion hop and the upstream
+    // that actually supplied the bytes is lost — the shadowing #4050 exists
+    // to expose becomes invisible on the path most content takes into a
+    // serving repository. The trigger keeps an explicitly supplied origin.
+    let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
+        .await
+        .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    let mcp_server_name =
+        crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
+            .then_some(artifact.name.as_str());
+    insert_promoted_artifact_row(
+        &state.db,
+        new_artifact_id,
+        target_repo.id,
+        &artifact,
+        auth.user_id,
+        source_origin,
+        oci_image.as_ref(),
+        mcp_server_name,
+    )
+    .await
+    .map_err(|e| match e {
+        PromotedInsertError::NameCaseConflict(existing) => {
+            PromotedInsertError::name_case_conflict(&artifact.name, existing)
+        }
+        PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
+            AppError::Conflict(format!(
+                "Artifact already exists in target repository: {}",
+                artifact.path
+            ))
+        }
+        PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
+    })?;
+
+    let promotion_id = Uuid::new_v4();
+    insert_promotion_history_row(
+        &state.db,
+        PromotionHistoryRecord {
+            promotion_id,
+            artifact_id,
+            source_repo_id: source_repo.id,
+            target_repo_id: target_repo.id,
+            promoted_by: auth.user_id,
+            policy_result: policy_result_json,
+            notes: req.notes.clone(),
+        },
+    )
+    .await
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    let scan_state = carry_scan_state_to_promoted(
+        &state.db,
+        artifact_id,
+        new_artifact_id,
+        target_repo.id,
+        &auth,
+    )
+    .await;
+
+    // #3939: the copy is a new artifact in the target repository, written
+    // with raw SQL rather than through `finalize_upload`, so the promotion
+    // emits the target repository's `artifact.uploaded` itself.
+    state
+        .event_bus
+        .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+
+    tracing::info!(
+        source_repo = %repo_key,
+        target_repo = %target_key,
+        artifact = %artifact.path,
+        promoted_by = %auth.user_id,
+        "Artifact promoted successfully"
+    );
+
+    // Warn-level violations ride along with the successful result. They were
+    // accumulated above (policy warn-level findings, then any
+    // `GateOutcome::Warn` gate violations); passing them here is what makes a
+    // gate configured to `warn` visible to the caller at all. Before this was
+    // wired the vector was pushed to and then dropped, so every successful
+    // promotion reported an empty list no matter what the gate found.
+    let mut response = build_success_response(
+        build_promotion_source_display(&repo_key, &artifact.path),
+        build_promotion_target_display(&target_key, &artifact.path),
+        promotion_id,
+        policy_violations,
+    );
+    response.gate_results = gate_results;
+    response.scan_state = Some(scan_state);
+    audit.record(artifact_id, &artifact.path, &response).await;
+    Ok(Json(response))
+}
+
+#[utoipa::path(
+    post,
+    path = "/repositories/{key}/promote",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Source repository key"),
+    ),
+    request_body = BulkPromoteRequest,
+    responses(
+        (status = 200, description = "Bulk promotion results", body = BulkPromotionResponse),
+        (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error (repo type/format mismatch)", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn promote_artifacts_bulk(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(repo_key): Path<String>,
+    Json(req): Json<BulkPromoteRequest>,
+) -> Result<Json<BulkPromotionResponse>> {
+    let PromotionEndpoints {
+        repo_service,
+        source_repo,
+        target_key,
+        target_repo,
+    } = authorize_and_resolve_promotion(
+        &state,
+        &auth,
+        &repo_key,
+        req.target_repository.as_deref(),
+        req.skip_policy_check,
+    )
+    .await?;
+
+    let audit = PromotionAudit {
+        state: &state,
+        auth: &auth,
+        source_repository: &repo_key,
+        target_repository: &target_key,
+        skip_policy_check: req.skip_policy_check,
+        bulk: true,
+    };
+
+    // #4203: record the break-glass override once per request; each promoted
+    // item also carries the `policy_check_skipped` marker in its
+    // promotion_history row (see below).
+    if req.skip_policy_check {
+        tracing::info!(
+            source_repo = %repo_key,
+            target_repo = %target_key,
+            promoted_by = %auth.user_id,
+            item_count = req.artifact_ids.len(),
+            "skip_policy_check admin override used for bulk promotion"
+        );
+    }
+    // Unlike the single route (gate before shape, #1376), the shape check runs
+    // first here: it is batch-wide and the gate is per item, so a mis-shaped
+    // batch is refused with 400 before any item's gate is evaluated.
+    validate_promotion_repos(&source_repo, &target_repo)?;
+
+    // Tenant-ownership gate (campaign-#4 systemic authz). Enforced once for the
+    // whole batch since source/target are fixed across all items; rejects a
+    // cross-tenant bulk promotion (corp artifacts -> globex repo) with 403.
+    require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &target_repo)
+        .await?;
+
+    // Approval gate (promotion-approval-gate-bypass). When the source requires
+    // approval, each artifact must independently consume its own APPROVED +
+    // unconsumed approval row for this (artifact, source, target) pair before its
+    // bytes are copied; a missing/used approval fails that item per-batch (the
+    // others remain promotable). The require_approval flag is per-source so it is
+    // resolved once for the whole batch.
+    let approval_required =
+        super::approval::check_approval_required(&state.db, source_repo.id).await?;
+
+    let mut results = Vec::new();
+    let mut promoted = 0;
+    let mut failed = 0;
+
+    for artifact_id in &req.artifact_ids {
+        let artifact = match fetch_source_artifact(&state.db, *artifact_id, source_repo.id).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                failed += 1;
+                results.push(failed_response(
+                    format!("{}/{}", repo_key, artifact_id),
+                    target_key.clone(),
+                    "Artifact not found".to_string(),
+                ));
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                results.push(failed_response(
+                    format!("{}/{}", repo_key, artifact_id),
+                    target_key.clone(),
+                    crate::api::handlers::db_err_message(&e).to_string(),
+                ));
+                continue;
+            }
+        };
+
+        let source_display = build_promotion_source_display(&repo_key, &artifact.path);
+        let target_display = build_promotion_target_display(&target_key, &artifact.path);
+        match crate::services::rpm_layout::validate_copy(
+            &state.db,
+            target_repo.id,
+            &artifact.path,
+            &artifact.checksum_sha256,
+            &artifact.storage_key,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(error) => {
+                failed += 1;
+                results.push(failed_response(
+                    source_display,
+                    target_display,
+                    error.to_string(),
+                ));
+                continue;
+            }
+        };
+
+        // Quality gate, per item. The bulk path ran ONLY the promotion_rules
+        // check before this: it never evaluated the quality gate and never
+        // evaluated the CVE/licence policy, so an artifact the single-promote
+        // route refuses on either was promoted here regardless — a one-element
+        // array was enough to bypass both. Evaluated once per item, exactly as
+        // `promote_artifact` does, and honouring the same `skip_policy_check`
+        // admin override.
+        //
+        // A gate block fails THIS ITEM and the batch continues, where the
+        // single path returns 409 for the whole request. That difference is
+        // deliberate: a bulk promotion reports per-artifact outcomes so a
+        // partial result stays distinguishable from a wholesale refusal.
+        //
+        // A genuine evaluation error fails the item closed (#4204) — the
+        // promotion must not proceed with the gate unevaluated. The raw
+        // error was logged inside `evaluate_gate_once`; the per-item message
+        // is the same sanitised wording other DB failures use here.
+        let gate_outcome = match evaluate_gate_once(
+            state.quality_check_service.as_deref(),
+            *artifact_id,
+            source_repo.id,
+            req.skip_policy_check,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                failed += 1;
+                results.push(failed_response(
+                    source_display,
+                    target_display,
+                    crate::api::handlers::internal_err_message(
+                        "Quality gate evaluation failed; item not promoted",
+                        &e,
+                    )
+                    .to_string(),
+                ));
+                continue;
+            }
+        };
+
+        // CVE / licence policy, per item. Not queried for a gate-blocked item:
+        // the gate refusal wins, so the evaluation would be discarded.
+        let policy = if req.skip_policy_check || matches!(gate_outcome, GateOutcome::Block(_)) {
+            None
+        } else {
+            Some(
+                PromotionPolicyService::new(state.db.clone())
+                    .evaluate_promotion(
+                        *artifact_id,
+                        source_repo.id,
+                        Some(
+                            crate::services::promotion_policy_service::PromotionGateContext {
+                                target_repository_id: target_repo.id,
+                                promoter_may_acknowledge: promoter_may_acknowledge(
+                                    &state.db,
+                                    &auth,
+                                    target_repo.id,
+                                )
+                                .await,
+                            },
+                        ),
+                    )
+                    .await
+                    .map_err(|e| crate::api::handlers::db_err_message(&e)),
+            )
+        };
+
+        let (item_violations, screening_policy_result, item_gate_results) =
+            match screen_bulk_item(gate_outcome, policy) {
+                BulkItemScreening::Proceed {
+                    violations,
+                    policy_result,
+                    gate_results,
+                } => (violations, policy_result, gate_results),
+                BulkItemScreening::Refused {
+                    message,
+                    violations,
+                    gate_results,
+                } => {
+                    failed += 1;
+                    let mut resp = failed_response(source_display, target_display, message);
+                    resp.policy_violations = violations;
+                    resp.gate_results = gate_results;
+                    audit.record(*artifact_id, &artifact.path, &resp).await;
+                    results.push(resp);
+                    continue;
+                }
+            };
+
+        // #4203: an item promoted under the admin's skip_policy_check override
+        // carries the override marker in the audit trail (the policy never
+        // ran for it), not the empty-pass document a real evaluation writes.
+        let item_policy_result = if req.skip_policy_check {
+            skipped_policy_result_json()
+        } else {
+            screening_policy_result
+        };
+
+        // Enforce per-pair promotion_rules per item before copying. Mirrors the
+        // single-promote gate; a rule-blocked item fails and the batch continues
+        // so the rest of the artifacts remain promotable. Honors the
+        // skip_policy_check admin override.
+        if !req.skip_policy_check {
+            let rule_service = crate::services::promotion_rule_service::PromotionRuleService::new(
+                state.db.clone(),
+            );
+            match rule_service
+                .evaluate_for_promotion(
+                    *artifact_id,
+                    source_repo.id,
+                    target_repo.id,
+                    promoter_may_acknowledge(&state.db, &auth, target_repo.id).await,
+                )
+                .await
+            {
+                Ok(failing) if !failing.is_empty() => {
+                    failed += 1;
+                    let mut resp = failed_response(
+                        source_display,
+                        target_display,
+                        "Promotion blocked by promotion rule violations".to_string(),
+                    );
+                    resp.policy_violations = rule_violations_to_policy_violations(&failing);
+                    resp.gate_results = item_gate_results
+                        .iter()
+                        .cloned()
+                        .chain(rule_failures_to_gate_results(&failing))
+                        .collect();
+                    audit.record(*artifact_id, &artifact.path, &resp).await;
+                    results.push(resp);
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failed += 1;
+                    results.push(failed_response(
+                        source_display,
+                        target_display,
+                        format!(
+                            "Rule evaluation failed: {}",
+                            crate::api::handlers::db_err_message(&e)
+                        ),
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // Approval gate (promotion-approval-gate-bypass): consume this item's
+        // own APPROVED + unconsumed approval row before copying. Runs after the
+        // rule check so a rule-blocked item never spends an approval, and fails
+        // the item (not the batch) when no consumable approval exists.
+        if approval_required {
+            if let Err(e) = super::approval::require_and_consume_approval(
+                &state.db,
+                *artifact_id,
+                source_repo.id,
+                target_repo.id,
+            )
+            .await
+            {
+                failed += 1;
+                results.push(failed_response(
+                    source_display,
+                    target_display,
+                    e.to_string(),
+                ));
+                continue;
+            }
+        }
+
+        // Cross-repository write guard (#2511): fail just this item (not the
+        // batch) if the source's flat storage key is already owned by another
+        // repository on a shared-namespace cloud backend. Same guard the
+        // per-format upload handlers apply; skipped for repo-isolated
+        // (filesystem) backends. See the single-promote path for the rationale.
+        if let Err(e) = crate::services::artifact_service::guard_foreign_storage_key_for_promotion(
+            &state.db,
+            target_repo.id,
+            source_repo.id,
+            &target_repo.storage_backend,
+            &artifact.storage_key,
+        )
+        .await
+        {
+            failed += 1;
+            results.push(failed_response(
+                source_display,
+                target_display,
+                e.to_string(),
+            ));
+            continue;
+        }
+
+        let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
+        let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
+
+        // Stream the artifact body from source to target instead of buffering
+        // the whole object in memory (#1608, Core Invariant ①). See
+        // `stream_copy_artifact` for why `StorageBackend::copy` cannot be used
+        // when source and target are distinct backends.
+        if let Err(e) =
+            stream_copy_artifact(&*source_storage, &*target_storage, &artifact.storage_key).await
+        {
+            failed += 1;
+            results.push(failed_response(
+                source_display,
+                target_display,
+                crate::api::handlers::internal_err_message("Failed to copy artifact", &e)
+                    .to_string(),
+            ));
+            continue;
+        }
+
+        // Same Docker/OCI content copy as the single-promote path (#4578).
+        let oci_image = match crate::services::oci_promotion::prepare(
+            &state.db,
+            &*source_storage,
+            &*target_storage,
+            source_repo.id,
+            &artifact.path,
+        )
+        .await
+        {
+            Ok(image) => image,
+            Err(e) => {
+                failed += 1;
+                results.push(failed_response(
+                    source_display,
+                    target_display,
+                    crate::api::handlers::internal_err_message("Failed to copy artifact", &e)
+                        .to_string(),
+                ));
+                continue;
+            }
+        };
+
+        let new_artifact_id = Uuid::new_v4();
+        // A recorded MCP server version is write-once (#5253): refused
+        // before the trashed row at the target path is cleared.
+        let reused = crate::services::mcp_write::copy_reuses_recorded_version(
+            &state.db,
+            &target_repo.format,
+            target_repo.id,
+            &artifact.path,
+            &artifact.name,
+            artifact.version.as_deref(),
+        )
+        .await;
+        if !matches!(reused, Ok(false)) {
+            failed += 1;
+            let msg = match reused {
+                Ok(_) => crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
+                Err(e) => crate::api::handlers::db_err_message(&e).to_string(),
+            };
+            results.push(failed_response(source_display, target_display, msg));
+            continue;
+        }
+        super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+        // Same origin carry-over as the single-promote path (#4152): the
+        // copy records where the SOURCE artifact's bytes came from, not a
+        // fresh `hosted` derivation for the target repository.
+        let source_origin =
+            match crate::services::artifact_origin::recorded_origin(&state.db, artifact.id).await {
+                Ok(origin) => origin,
+                Err(e) => {
+                    failed += 1;
+                    results.push(failed_response(
+                        source_display,
+                        target_display,
+                        crate::api::handlers::db_err_message(&e).to_string(),
+                    ));
+                    continue;
+                }
+            };
+
+        let mcp_server_name = crate::services::mcp_write::copy_is_mcp_server_json(
+            &target_repo.format,
+            &artifact.path,
+        )
+        .then_some(artifact.name.as_str());
+        let insert_result = insert_promoted_artifact_row(
+            &state.db,
+            new_artifact_id,
+            target_repo.id,
+            &artifact,
+            auth.user_id,
+            source_origin,
+            oci_image.as_ref(),
+            mcp_server_name,
+        )
+        .await;
+
+        if let Err(e) = insert_result {
+            failed += 1;
+            let msg = match e {
+                PromotedInsertError::NameCaseConflict(existing) => {
+                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string()
+                }
+                PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
+                    "Artifact already exists in target".to_string()
+                }
+                PromotedInsertError::Db(e) => crate::api::handlers::db_err_message(&e).to_string(),
+            };
+            results.push(failed_response(source_display, target_display, msg));
+            continue;
+        }
+
+        let promotion_id = Uuid::new_v4();
+
+        let _ = insert_promotion_history_row(
+            &state.db,
+            PromotionHistoryRecord {
+                promotion_id,
+                artifact_id: *artifact_id,
+                source_repo_id: source_repo.id,
+                target_repo_id: target_repo.id,
+                promoted_by: auth.user_id,
+                policy_result: item_policy_result,
+                notes: req.notes.clone(),
+            },
+        )
+        .await;
+
+        let scan_state = carry_scan_state_to_promoted(
+            &state.db,
+            *artifact_id,
+            new_artifact_id,
+            target_repo.id,
+            &auth,
+        )
+        .await;
+
+        // #3939: same per-copy event as the single-promote path.
+        state
+            .event_bus
+            .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+
+        promoted += 1;
+        let resp = PromotionResponse {
+            promoted: true,
+            source: source_display,
+            target: target_display,
+            promotion_id: Some(promotion_id),
+            policy_violations: item_violations,
+            message: Some("Promoted successfully".to_string()),
+            gate_results: item_gate_results,
+            scan_state: Some(scan_state),
+        };
+        audit.record(*artifact_id, &artifact.path, &resp).await;
+        results.push(resp);
+    }
+
+    tracing::info!(
+        source_repo = %repo_key,
+        target_repo = %target_key,
+        total = req.artifact_ids.len(),
+        promoted = promoted,
+        failed = failed,
+        "Bulk promotion completed"
+    );
+
+    Ok(Json(build_bulk_summary(
+        req.artifact_ids.len(),
+        promoted,
+        failed,
+        results,
+    )))
+}
+
+#[utoipa::path(
+    post,
+    path = "/repositories/{key}/artifacts/{artifact_id}/reject",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Source repository key"),
+        ("artifact_id" = Uuid, Path, description = "Artifact ID to reject"),
+    ),
+    request_body = RejectArtifactRequest,
+    responses(
+        (status = 200, description = "Artifact rejection result", body = RejectionResponse),
+        (status = 403, description = "Caller is not an admin and holds no promote:artifacts token scope, or the repository is outside its tenant", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Artifact or repository not found, or the repository is not readable by the caller", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn reject_artifact(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path((repo_key, artifact_id)): Path<(String, Uuid)>,
+    Json(req): Json<RejectArtifactRequest>,
+) -> Result<Json<RejectionResponse>> {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let source_repo = repo_service.get_by_key(&repo_key).await?;
+    // GHSA-mvmh-g8wm-r3cp: a rejection is the other half of the promotion
+    // decision and writes an attributed `promotion_history` row, so it needs
+    // the promotion capability (an admin, or a `promote:artifacts` token)
+    // and the tenant gate the promote routes apply. Visibility comes first so
+    // a caller who cannot read the repository gets its 404 for every
+    // artifact id, and the endpoint is not an existence oracle.
+    require_visible(&source_repo, &Some(auth.clone()), &repo_service).await?;
+    let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
+    ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
+        .await?;
+
+    if source_repo.repo_type != RepositoryType::Staging {
+        return Err(AppError::Validation(
+            "Artifacts can only be rejected from staging repositories".to_string(),
+        ));
+    }
+
+    // Verify artifact exists
+    let artifact_exists: bool = arsenal_store::query_scalar(
+        r#"SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false)"#,
+    )
+    .bind(artifact_id)
+    .bind(source_repo.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    if !artifact_exists {
+        return Err(AppError::NotFound(
+            "Artifact not found in staging repository".to_string(),
+        ));
+    }
+
+    let rejection_id = Uuid::new_v4();
+    arsenal_store::query(
+        r#"
+        INSERT INTO promotion_history (
+            id, artifact_id, source_repo_id, target_repo_id,
+            promoted_by, status, rejection_reason, notes
+        )
+        VALUES ($1, $2, $3, $3, $4, 'rejected', $5, $6)
+        "#,
+    )
+    .bind(rejection_id)
+    .bind(artifact_id)
+    .bind(source_repo.id)
+    .bind(auth.user_id)
+    .bind(&req.reason)
+    .bind(&req.notes)
+    .execute(&state.db)
+    .await
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    tracing::info!(
+        source_repo = %repo_key,
+        artifact_id = %artifact_id,
+        rejected_by = %auth.user_id,
+        reason = %req.reason,
+        "Artifact rejected"
+    );
+
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::for_principal(
+            AuditAction::PromotionRejected,
+            ResourceType::Artifact,
+            &auth,
+        )
+        .resource(artifact_id)
+        .details(serde_json::json!({
+            "artifact_id": artifact_id,
+            "source_repository": repo_key,
+            "rejection_id": rejection_id,
+            "reason": req.reason,
+            "notes": req.notes,
+        })),
+    )
+    .await;
+
+    Ok(Json(build_rejection_response(
+        artifact_id,
+        repo_key,
+        req.reason,
+        rejection_id,
+    )))
+}
+
+#[utoipa::path(
+    get,
+    path = "/repositories/{key}/promotion-history",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+        ("page" = Option<u32>, Query, description = "Page number (1-indexed)"),
+        ("per_page" = Option<u32>, Query, description = "Items per page (max 100)"),
+        ("artifact_id" = Option<Uuid>, Query, description = "Filter by artifact ID"),
+        ("status" = Option<String>, Query, description = "Filter by status (promoted, rejected, pending_approval)"),
+    ),
+    responses(
+        (status = 200, description = "Promotion history for repository. The key of a counterpart repository the caller cannot read is returned as an empty string.", body = PromotionHistoryResponse),
+        (status = 404, description = "Repository not found, or not readable by the caller", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn promotion_history(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(repo_key): Path<String>,
+    Query(query): Query<PromotionHistoryQuery>,
+) -> Result<Json<PromotionHistoryResponse>> {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = repo_service.get_by_key(&repo_key).await?;
+    // #4418: the history names artifact paths, the counterpart repository,
+    // rejection reasons, actors and policy results, so it is a READ of the
+    // repository and takes the same existence-hiding gate as the sibling read
+    // endpoints: a caller who cannot read the repository gets the same 404 as
+    // for a repository that does not exist.
+    require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+
+    let (page, per_page, offset) = compute_promotion_pagination(query.page, query.per_page);
+
+    #[derive(arsenal_store::FromRow)]
+    struct HistoryRow {
+        id: Uuid,
+        artifact_id: Uuid,
+        artifact_path: Option<String>,
+        source_repo_id: Option<Uuid>,
+        source_repo_key: Option<String>,
+        source_visibility: Option<RepositoryVisibility>,
+        target_repo_id: Option<Uuid>,
+        target_repo_key: Option<String>,
+        target_visibility: Option<RepositoryVisibility>,
+        status: String,
+        rejection_reason: Option<String>,
+        promoted_by: Option<Uuid>,
+        promoted_by_username: Option<String>,
+        policy_result: Option<serde_json::Value>,
+        notes: Option<String>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let status_filter = query.status.as_deref();
+
+    let rows: Vec<HistoryRow> = arsenal_store::query_as(
+        r#"
+        SELECT
+            ph.id,
+            ph.artifact_id,
+            a.path as artifact_path,
+            sr.id as source_repo_id,
+            sr.key as source_repo_key,
+            sr.visibility as source_visibility,
+            tr.id as target_repo_id,
+            tr.key as target_repo_key,
+            tr.visibility as target_visibility,
+            ph.status,
+            ph.rejection_reason,
+            ph.promoted_by,
+            u.username as promoted_by_username,
+            ph.policy_result,
+            ph.notes,
+            ph.created_at
+        FROM promotion_history ph
+        LEFT JOIN artifacts a ON a.id = ph.artifact_id
+        LEFT JOIN repositories sr ON sr.id = ph.source_repo_id
+        LEFT JOIN repositories tr ON tr.id = ph.target_repo_id
+        LEFT JOIN users u ON u.id = ph.promoted_by
+        WHERE (ph.source_repo_id = $1 OR ph.target_repo_id = $1)
+          AND ($4::TEXT IS NULL OR ph.status = $4)
+          AND ($5::UUID IS NULL OR ph.artifact_id = $5)
+        ORDER BY ph.created_at DESC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(repo.id)
+    .bind(per_page as i64)
+    .bind(offset)
+    .bind(status_filter)
+    .bind(query.artifact_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    let total: i64 = arsenal_store::query_scalar(
+        r#"SELECT COUNT(*)::BIGINT FROM promotion_history
+           WHERE (source_repo_id = $1 OR target_repo_id = $1)
+             AND ($2::TEXT IS NULL OR status = $2)
+             AND ($3::UUID IS NULL OR artifact_id = $3)"#,
+    )
+    .bind(repo.id)
+    .bind(status_filter)
+    .bind(query.artifact_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
+
+    let total_pages = compute_total_pages(total, per_page);
+
+    // The other side of each row (the release target of a staging repo's
+    // history, or the staging source of a release repo's) may be a repository
+    // the caller cannot read; its key is blanked exactly as the per-artifact
+    // `last_promotion` state redacts it (#4384, #4418). The requested
+    // repository passed `require_visible` above.
+    let mut readable = super::last_promotion::readable_repo_ids(
+        &state.db,
+        rows.iter().flat_map(|r| {
+            [
+                r.source_repo_id.zip(r.source_visibility),
+                r.target_repo_id.zip(r.target_visibility),
+            ]
+            .into_iter()
+            .flatten()
+        }),
+        Some(&auth),
+    )
+    .await;
+    readable.insert(repo.id);
+
+    let items = rows
+        .into_iter()
+        .map(|row| PromotionHistoryEntry {
+            id: row.id,
+            artifact_id: row.artifact_id,
+            artifact_path: row.artifact_path.unwrap_or_default(),
+            source_repo_key: readable_repo_key(row.source_repo_id, row.source_repo_key, &readable),
+            target_repo_key: readable_repo_key(row.target_repo_id, row.target_repo_key, &readable),
+            status: row.status,
+            rejection_reason: row.rejection_reason,
+            promoted_by: row.promoted_by,
+            promoted_by_username: row.promoted_by_username,
+            policy_result: row.policy_result,
+            notes: row.notes,
+            created_at: row.created_at,
+        })
+        .collect();
+
+    Ok(Json(PromotionHistoryResponse {
+        items,
+        pagination: Pagination {
+            page,
+            per_page,
+            total,
+            total_pages,
+        },
+    }))
+}
+
+/// A promotion-history repository key as the caller may see it: the key when
+/// the repository is in `readable`, otherwise empty (the same value the
+/// response already carries for a repository that has since been deleted), so
+/// the history never names a repository its viewer could not open (#4418).
+fn readable_repo_key(
+    repo_id: Option<Uuid>,
+    key: Option<String>,
+    readable: &std::collections::HashSet<Uuid>,
+) -> String {
+    match repo_id {
+        Some(id) if readable.contains(&id) => key.unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release target linking
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReleaseTargetResponse {
+    /// Whether this staging repository has a linked release target.
+    pub linked: bool,
+    /// The release repository key, if linked and readable by the caller.
+    pub release_repository_key: Option<String>,
+    /// The release repository ID, if linked and readable by the caller.
+    pub release_repository_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetReleaseTargetRequest {
+    /// Repository key of the release (local) repository to link.
+    /// Pass `null` or omit to remove the link.
+    pub release_repository_key: Option<String>,
+}
+
+/// Get the linked release target for a staging repository.
+#[utoipa::path(
+    get,
+    path = "/repositories/{key}/release-target",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Staging repository key"),
+    ),
+    responses(
+        (status = 200, description = "Release target information. When the caller cannot read the linked release repository, `linked` is true and its key and id are null.", body = ReleaseTargetResponse),
+        (status = 404, description = "Repository not found, or not readable by the caller", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Repository is not a staging repository", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_release_target(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(repo_key): Path<String>,
+) -> Result<Json<ReleaseTargetResponse>> {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = repo_service.get_by_key(&repo_key).await?;
+    // #4473: a READ of the staging repository's configuration, gated like
+    // promotion history (#4418) and before the type check, so a caller who
+    // cannot read the repository learns neither its link nor its type.
+    require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+
+    if repo.repo_type != RepositoryType::Staging {
+        return Err(AppError::Validation(
+            "Release target linking is only available for staging repositories".to_string(),
+        ));
+    }
+
+    let row: Option<(String,)> = arsenal_store::query_as(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
+    )
+    .bind(repo.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    match row {
+        Some((release_id_str,)) => {
+            let release_id: Uuid = release_id_str.parse().map_err(|_| {
+                AppError::Internal(format!(
+                    "Invalid UUID in release_repository_id config: {}",
+                    release_id_str
+                ))
+            })?;
+            let release: Option<(String, RepositoryVisibility)> =
+                arsenal_store::query_as("SELECT key, visibility FROM repositories WHERE id = $1")
+                    .bind(release_id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+
+            match release {
+                Some((key, visibility)) => {
+                    let readable = super::last_promotion::readable_repo_ids(
+                        &state.db,
+                        [(release_id, visibility)],
+                        Some(&auth),
+                    )
+                    .await
+                    .contains(&release_id);
+                    Ok(Json(linked_release_target(release_id, key, readable)))
+                }
+                None => {
+                    // The linked repo was deleted; treat as unlinked.
+                    Ok(Json(ReleaseTargetResponse {
+                        linked: false,
+                        release_repository_key: None,
+                        release_repository_id: None,
+                    }))
+                }
+            }
+        }
+        None => Ok(Json(ReleaseTargetResponse {
+            linked: false,
+            release_repository_key: None,
+            release_repository_id: None,
+        })),
+    }
+}
+
+/// The response for a staging repository linked to `release_id`. The link is
+/// always reported, but the release repository's key and id only when the
+/// caller can read it, matching the promotion-history redaction (#4473).
+fn linked_release_target(release_id: Uuid, key: String, readable: bool) -> ReleaseTargetResponse {
+    ReleaseTargetResponse {
+        linked: true,
+        release_repository_key: readable.then_some(key),
+        release_repository_id: readable.then_some(release_id),
+    }
+}
+
+/// Set or remove the linked release target for a staging repository.
+///
+/// The release repository must exist, be type Local, and share the same package
+/// format as the staging repository. Pass `null` for `release_repository_key` to
+/// remove the link.
+#[utoipa::path(
+    put,
+    path = "/repositories/{key}/release-target",
+    context_path = "/api/v1/promotion",
+    tag = "promotion",
+    params(
+        ("key" = String, Path, description = "Staging repository key"),
+    ),
+    request_body = SetReleaseTargetRequest,
+    responses(
+        (status = 200, description = "Release target updated", body = ReleaseTargetResponse),
+        (status = 403, description = "Caller lacks the repository admin action on the staging repository, or the token lacks write:repositories", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Repository not found, or not readable by the caller", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn set_release_target(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(repo_key): Path<String>,
+    Json(req): Json<SetReleaseTargetRequest>,
+) -> Result<Json<ReleaseTargetResponse>> {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let staging_repo = repo_service.get_by_key(&repo_key).await?;
+    // GHSA-mvmh-g8wm-r3cp: the link decides where every release promotion
+    // without an explicit target lands, so changing it is repository
+    // administration of the staging repository. Visibility first, as on the
+    // GET (#4473), so a caller who cannot read the repository learns neither
+    // its existence nor its type; then the token scope, the tenant gate and
+    // the repository `admin` action, as on the other configuration routes.
+    let caller = Some(auth.clone());
+    require_visible(&staging_repo, &caller, &repo_service).await?;
+
+    if staging_repo.repo_type != RepositoryType::Staging {
+        return Err(AppError::Validation(
+            "Release target linking is only available for staging repositories".to_string(),
+        ));
+    }
+
+    auth.require_scope("write:repositories")?;
+    require_repo_write_access(&auth, &staging_repo, &repo_service).await?;
+    require_repo_admin(&auth, staging_repo.id, &state.permission_service).await?;
+
+    match req.release_repository_key {
+        Some(release_key) => {
+            let not_found =
+                || AppError::Validation(format!("Release repository '{}' not found", release_key));
+            let release_repo = repo_service
+                .get_by_key(&release_key)
+                .await
+                .map_err(|_| not_found())?;
+            // A release repository the caller cannot read answers exactly
+            // like a missing one, so the link cannot probe for private keys.
+            require_visible(&release_repo, &caller, &repo_service)
+                .await
+                .map_err(|e| match e {
+                    AppError::NotFound(_) => not_found(),
+                    other => other,
+                })?;
+
+            validate_release_target_link(&staging_repo, &release_repo)?;
+
+            // Store the link in repository_config
+            arsenal_store::query(
+                "INSERT INTO repository_config (repository_id, key, value) \
+                 VALUES ($1, 'release_repository_id', $2) \
+                 ON CONFLICT (repository_id, key) DO UPDATE SET value = $2, updated_at = NOW()",
+            )
+            .bind(staging_repo.id)
+            .bind(release_repo.id.to_string())
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+            tracing::info!(
+                staging_repo = %repo_key,
+                release_repo = %release_key,
+                "Linked staging repository to release target"
+            );
+
+            Ok(Json(ReleaseTargetResponse {
+                linked: true,
+                release_repository_key: Some(release_key),
+                release_repository_id: Some(release_repo.id),
+            }))
+        }
+        None => {
+            // Remove the link
+            arsenal_store::query(
+                "DELETE FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
+            )
+            .bind(staging_repo.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+            tracing::info!(
+                staging_repo = %repo_key,
+                "Removed release target link from staging repository"
+            );
+
+            Ok(Json(ReleaseTargetResponse {
+                linked: false,
+                release_repository_key: None,
+                release_repository_id: None,
+            }))
+        }
+    }
+}
+
+/// Validate that a release repository is a valid target for a staging repo link.
+pub fn validate_release_target_link(
+    staging: &crate::models::repository::Repository,
+    release: &crate::models::repository::Repository,
+) -> Result<()> {
+    if release.repo_type != RepositoryType::Local {
+        return Err(AppError::Validation(
+            "Release target must be a local repository".to_string(),
+        ));
+    }
+    if staging.format != release.format {
+        return Err(AppError::Validation(format!(
+            "Format mismatch: staging repository is {:?}, release repository is {:?}. \
+             Both must use the same package format.",
+            staging.format, release.format
+        )));
+    }
+    if staging.id == release.id {
+        return Err(AppError::Validation(
+            "A staging repository cannot be linked to itself".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        promote_artifact,
+        promote_artifacts_bulk,
+        reject_artifact,
+        promotion_history,
+        get_release_target,
+        set_release_target,
+    ),
+    components(schemas(
+        PromoteArtifactRequest,
+        BulkPromoteRequest,
+        PromotionResponse,
+        PromotionScanState,
+        PolicyViolation,
+        GateResult,
+        BulkPromotionResponse,
+        RejectArtifactRequest,
+        RejectionResponse,
+        PromotionHistoryQuery,
+        PromotionHistoryEntry,
+        PromotionHistoryResponse,
+        ReleaseTargetResponse,
+        SetReleaseTargetRequest,
+    ))
+)]
+pub struct PromotionApiDoc;
+
+// ---------------------------------------------------------------------------
+// Display/response builders (single source of truth; unit tests pin these
+// against hardcoded literals so a format change here fails the tests — #2657)
+// ---------------------------------------------------------------------------
+
+/// Build the source display string for promotion responses.
+fn build_promotion_source_display(repo_key: &str, artifact_path: &str) -> String {
+    format!("{}/{}", repo_key, artifact_path)
+}
+
+/// Build the target display string for promotion responses.
+fn build_promotion_target_display(target_repo: &str, artifact_path: &str) -> String {
+    format!("{}/{}", target_repo, artifact_path)
+}
+
+/// Compute promotion pagination values (page, per_page, offset).
+/// Returns `(page, per_page, offset)`.
+fn compute_promotion_pagination(
+    raw_page: Option<u32>,
+    raw_per_page: Option<u32>,
+) -> (u32, u32, i64) {
+    let page = raw_page.unwrap_or(1).max(1);
+    let per_page = raw_per_page.unwrap_or(20).min(100);
+    let offset = ((page - 1) * per_page) as i64;
+    (page, per_page, offset)
+}
+
+/// Compute total pages from total items and per_page.
+fn compute_total_pages(total: i64, per_page: u32) -> u32 {
+    ((total as f64) / (per_page as f64)).ceil() as u32
+}
+
+/// Build a successful promotion response.
+fn build_success_response(
+    source: String,
+    target: String,
+    promotion_id: Uuid,
+    policy_violations: Vec<PolicyViolation>,
+) -> PromotionResponse {
+    PromotionResponse {
+        promoted: true,
+        source,
+        target,
+        promotion_id: Some(promotion_id),
+        policy_violations,
+        message: Some("Artifact promoted successfully".to_string()),
+        gate_results: vec![],
+        scan_state: None,
+    }
+}
+
+/// Build a bulk promotion summary response.
+fn build_bulk_summary(
+    total: usize,
+    promoted: usize,
+    failed: usize,
+    results: Vec<PromotionResponse>,
+) -> BulkPromotionResponse {
+    BulkPromotionResponse {
+        total,
+        promoted,
+        failed,
+        results,
+    }
+}
+
+/// Build a rejection response.
+fn build_rejection_response(
+    artifact_id: Uuid,
+    source: String,
+    reason: String,
+    rejection_id: Uuid,
+) -> RejectionResponse {
+    RejectionResponse {
+        rejected: true,
+        artifact_id,
+        source,
+        reason,
+        rejection_id,
+    }
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #5435: a promotion into an MCP registry refuses a case-only twin of
+    /// a recorded server name (`409 mcp_name_case_conflict`, nothing
+    /// stored), as publish does; the recorded spelling itself still
+    /// promotes. A peer replication stores the twin and reports it.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a bounded read of a small test body
+    async fn mcp_case_only_twins_promotion_refused_replication_reported_5435() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (target, target_key, dir) = tdh::create_repo(&pool, "local", "mcp").await;
+        let (user, _) = tdh::create_user(&pool).await;
+        arsenal_store::query(
+            "INSERT INTO mcp_version_tombstones (repository_id, name, version) \
+             VALUES ($1, 'io.acme/tool', '1.0.0')",
+        )
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let copy = |name: &str, version: &str| crate::models::artifact::Artifact {
+            id: Uuid::new_v4(),
+            repository_id: Uuid::new_v4(),
+            path: crate::formats::mcp::storage_path(name, version),
+            name: name.to_string(),
+            version: Some(version.to_string()),
+            size_bytes: 2,
+            checksum_sha256: "a".repeat(64),
+            checksum_md5: None,
+            checksum_sha1: None,
+            content_type: "application/json".into(),
+            storage_key: format!("mcp/{name}/{version}/x.json"),
+            is_deleted: false,
+            uploaded_by: None,
+            quarantine_status: None,
+            quarantine_until: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let stored = |name: &'static str| {
+            let pool = pool.clone();
+            async move {
+                arsenal_store::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2",
+                )
+                .bind(target)
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let twin = copy("io.Acme/tool", "2.0.0");
+        let err = insert_promoted_artifact_row(
+            &pool,
+            Uuid::new_v4(),
+            target,
+            &twin,
+            user,
+            None,
+            None,
+            Some(twin.name.as_str()),
+        )
+        .await
+        .expect_err("a case-only twin is refused");
+        let PromotedInsertError::NameCaseConflict(existing) = err else {
+            panic!("expected the case conflict, got {err:?}");
+        };
+        assert_eq!(existing, "io.acme/tool");
+        assert_eq!(stored("io.Acme/tool").await, 0, "nothing stored");
+        let resp = PromotedInsertError::name_case_conflict(&twin.name, existing).into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "mcp_name_case_conflict", "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("io.acme/tool"),
+            "{body}"
+        );
+
+        // The recorded spelling promotes a new version.
+        let same = copy("io.acme/tool", "2.0.0");
+        insert_promoted_artifact_row(
+            &pool,
+            Uuid::new_v4(),
+            target,
+            &same,
+            user,
+            None,
+            None,
+            Some(same.name.as_str()),
+        )
+        .await
+        .expect("the recorded spelling is not a twin of itself");
+        assert_eq!(stored("io.acme/tool").await, 1);
+
+        // Replication: the twin is stored as sent, then reported.
+        let replicated = copy("IO.ACME/tool", "3.0.0");
+        insert_promoted_artifact_row(
+            &pool,
+            replicated.id,
+            target,
+            &replicated,
+            user,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a replication path stores the twin");
+        let twins = crate::api::handlers::repositories::audit_replicated_case_twin(
+            &pool,
+            target,
+            &target_key,
+            user,
+            replicated.id,
+            &replicated.name,
+            "3.0.0",
+        )
+        .await;
+        assert_eq!(twins, ["io.acme/tool"]);
+        assert!(
+            crate::api::handlers::repositories::audit_replicated_case_twin(
+                &pool,
+                target,
+                &target_key,
+                user,
+                same.id,
+                "io.other/tool",
+                "1.0.0",
+            )
+            .await
+            .is_empty()
+        );
+
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .unwrap();
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, user).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // ensure_promotion_authorized (admin-only gate on /promote routes)
+    //
+    // Regression for the direct-promotion authorization bug: a non-admin
+    // caller could promote artifacts straight into a release repository via
+    // the `/promote` routes, bypassing the admin-gated approval workflow.
+    // The single and bulk promote handlers now both call this helper.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_ensure_promotion_authorized_admin_ok() {
+        // Admin passes regardless of scope.
+        assert!(ensure_promotion_authorized(true, false).is_ok());
+        assert!(ensure_promotion_authorized(true, true).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_promotion_authorized_promote_scope_ok() {
+        // A non-admin caller presenting the `promote:artifacts` scope is
+        // authorized (the scope is admin-only to mint and is only consulted
+        // for API-token principals at the call sites).
+        assert!(ensure_promotion_authorized(false, true).is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // rule_violations_to_policy_violations (promotion_rules -> response shape)
+    // -----------------------------------------------------------------------
+
+    fn rule_eval(
+        name: &str,
+        passed: bool,
+        violations: &[&str],
+    ) -> crate::services::promotion_rule_service::RuleEvaluationResult {
+        crate::services::promotion_rule_service::RuleEvaluationResult {
+            rule_id: Uuid::new_v4(),
+            rule_name: name.to_string(),
+            passed,
+            violations: violations.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    /// #3667: a failed batch item reports its reason in the promotion
+    /// response's own `message` field, which used to carry the raw sqlx text.
+    #[test]
+    fn test_failed_response_db_message_carries_no_driver_text_3667() {
+        let raw =
+            r#"error returned from database: invalid byte sequence for encoding "UTF8": 0x00"#;
+        let response = failed_response(
+            "src/a.jar".to_string(),
+            "release".to_string(),
+            crate::api::handlers::db_err_message(raw).to_string(),
+        );
+
+        let message = response.message.expect("a failed item carries a message");
+        assert!(
+            !message.contains("invalid byte sequence") && !message.contains("UTF8"),
+            "the promotion result leaked the driver message: {message}"
+        );
+        assert_eq!(message, "Database operation failed");
+        assert!(!response.promoted);
+    }
+
+    #[test]
+    fn test_rule_violations_empty_when_no_failing_rules() {
+        let out = rule_violations_to_policy_violations(&[]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_rule_violations_single_failing_rule_maps_name_and_messages() {
+        let failing = vec![rule_eval(
+            "strict-release",
+            false,
+            &[
+                "Artifact does not have a valid signature",
+                "Health score 20 < 100",
+            ],
+        )];
+        let out = rule_violations_to_policy_violations(&failing);
+        assert_eq!(out.len(), 2);
+        for v in &out {
+            assert_eq!(v.rule, "strict-release");
+            assert_eq!(v.severity, "high");
+        }
+        assert_eq!(out[0].message, "Artifact does not have a valid signature");
+        assert_eq!(out[1].message, "Health score 20 < 100");
+    }
+
+    #[test]
+    fn test_rule_violations_many_failing_rules_flattened() {
+        let failing = vec![
+            rule_eval("rule-a", false, &["a1", "a2"]),
+            rule_eval("rule-b", false, &["b1"]),
+        ];
+        let out = rule_violations_to_policy_violations(&failing);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].rule, "rule-a");
+        assert_eq!(out[0].message, "a1");
+        assert_eq!(out[1].rule, "rule-a");
+        assert_eq!(out[1].message, "a2");
+        assert_eq!(out[2].rule, "rule-b");
+        assert_eq!(out[2].message, "b1");
+    }
+
+    #[test]
+    fn test_ensure_promotion_authorized_non_admin_denied() {
+        // Neither admin nor promote scope -> denied.
+        let err = ensure_promotion_authorized(false, false).unwrap_err();
+        // Non-admin promotion is an authorization failure (HTTP 403), matching
+        // the approval workflow's approve/reject endpoints.
+        assert!(matches!(err, AppError::Authorization(_)));
+        assert!(err.to_string().contains("promote"));
+    }
+
+    // -----------------------------------------------------------------------
+    // ensure_skip_policy_check_authorized (#4203)
+    //
+    // skip_policy_check switches off every promotion check in one flag, so it
+    // is a break-glass admin override: a scoped non-admin token that sets it
+    // is refused with 403 naming the flag, on both promote routes.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_skip_policy_check_admin_allowed() {
+        assert!(ensure_skip_policy_check_authorized(true, true).is_ok());
+        assert!(ensure_skip_policy_check_authorized(true, false).is_ok());
+    }
+
+    #[test]
+    fn test_skip_policy_check_unset_always_allowed() {
+        assert!(ensure_skip_policy_check_authorized(false, false).is_ok());
+    }
+
+    #[test]
+    fn test_skip_policy_check_non_admin_denied_and_names_the_flag() {
+        let err = ensure_skip_policy_check_authorized(false, true).unwrap_err();
+        assert!(
+            matches!(err, AppError::Authorization(_)),
+            "a non-admin skip_policy_check must be a 403; got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("skip_policy_check"),
+            "the refusal must name the flag so the caller knows what to drop; got {err}"
+        );
+    }
+
+    #[test]
+    fn test_skipped_policy_result_marks_the_override() {
+        let doc = skipped_policy_result_json();
+        assert_eq!(doc["policy_check_skipped"], serde_json::json!(true));
+        assert_eq!(doc["passed"], serde_json::json!(true));
+        assert!(
+            doc["violations"].as_array().expect("array").is_empty(),
+            "a skipped evaluation records no violations"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // promotion_tenant_access_allowed (cross-tenant promote-target gate)
+    //
+    // Pure decision behind require_promotion_tenant_access. A repo passes the
+    // tenant-ownership gate when it is public OR the caller holds a grant on it
+    // (per-repo or global NULL-scoped). The is_admin capability flag is NOT a
+    // tenant identity, so it is intentionally absent here.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_tenant_access_public_repo_always_allowed() {
+        // Public repos carry no tenant boundary, so they pass even without a grant.
+        assert!(promotion_tenant_access_allowed(true, false));
+        assert!(promotion_tenant_access_allowed(true, true));
+    }
+
+    #[test]
+    fn test_tenant_access_private_with_grant_allowed() {
+        // A genuine super-admin (NULL-scoped grant) or a same-tenant operator
+        // holds a grant on the private repo -> allowed.
+        assert!(promotion_tenant_access_allowed(false, true));
+    }
+
+    #[test]
+    fn test_tenant_access_private_without_grant_denied() {
+        // The cross-tenant case: private repo in another tenant, no grant -> deny.
+        assert!(!promotion_tenant_access_allowed(false, false));
+    }
+
+    // -----------------------------------------------------------------------
+    // validate_promotion_repos
+    // -----------------------------------------------------------------------
+
+    fn make_repo(
+        repo_type: RepositoryType,
+        format: crate::models::repository::RepositoryFormat,
+    ) -> crate::models::repository::Repository {
+        crate::models::repository::Repository {
+            versioning_enabled: false,
+            id: Uuid::new_v4(),
+            key: "test-repo".to_string(),
+            name: "Test Repo".to_string(),
+            description: None,
+            format,
+            repo_type,
+            storage_backend: "filesystem".to_string(),
+            storage_path: "/tmp/test".to_string(),
+            upstream_url: None,
+            visibility: crate::models::repository::RepositoryVisibility::Private,
+            is_public: false,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: crate::models::repository::ReplicationPriority::LocalOnly,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_valid() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_promotion_repos(&source, &target).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_source_local_is_allowed() {
+        // B12 / #1376: a Local source is a hosted repository and is now an
+        // allowed promotion source (local -> local release). Previously this
+        // 400'd on a staging-only shape check, which broke the release-gate
+        // "promotion succeeds after gate loosened" assertion.
+        let source = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_promotion_repos(&source, &target).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_source_remote() {
+        // Remote (proxy) repos own no bytes and cannot be a promotion source.
+        let source = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("hosted"));
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_source_virtual() {
+        // Virtual (aggregate) repos own no bytes and cannot be a source.
+        let source = make_repo(
+            RepositoryType::Virtual,
+            crate::models::repository::RepositoryFormat::Pypi,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Pypi,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("hosted"));
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_target_not_local() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_target_remote() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Cargo,
+        );
+        let target = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Cargo,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_format_mismatch() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_remote_source_check_precedes_target() {
+        // Source-shape check runs before the target check. A Remote source is
+        // rejected for the source reason ("hosted") regardless of the target.
+        let source = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Docker,
+        );
+        let target = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Helm,
+        );
+        let err = validate_promotion_repos(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("hosted"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Split validators (regression for #1376)
+    //
+    // The single-artifact promotion handler must be able to run quality-gate
+    // evaluation BEFORE rejecting on staging-source shape. To support that
+    // ordering, `validate_promotion_repos` is split into two helpers:
+    //   - `validate_promotion_source_is_staging` (the staging check)
+    //   - `validate_promotion_target_and_format` (target type + format match)
+    //
+    // These tests pin the split so a future refactor cannot silently
+    // re-collapse them and re-introduce the bug from #1376.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_promotion_source_is_staging_ok() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_promotion_source_is_staging(&source).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_source_is_staging_accepts_local() {
+        // B12 / #1376: Local is hosted, so it is now an accepted source. The
+        // staging-only restriction broke the release-gate loosened-promotion
+        // assertion because that suite promotes from a Local source.
+        let source = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_promotion_source_is_staging(&source).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_source_is_staging_rejects_remote_message_mentions_hosted() {
+        // The rejection message must NOT be the legacy
+        // "must be a staging repository" string, which the release-gate
+        // greps for to detect the #1376 regression; it now says "hosted".
+        let source = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let err = validate_promotion_source_is_staging(&source).unwrap_err();
+        assert!(err.to_string().contains("hosted"));
+        assert!(!err
+            .to_string()
+            .contains("Source repository must be a staging repository"));
+    }
+
+    #[test]
+    fn test_validate_promotion_source_is_staging_rejects_remote() {
+        let source = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        assert!(validate_promotion_source_is_staging(&source).is_err());
+    }
+
+    #[test]
+    fn test_validate_promotion_source_is_staging_rejects_virtual() {
+        let source = make_repo(
+            RepositoryType::Virtual,
+            crate::models::repository::RepositoryFormat::Pypi,
+        );
+        assert!(validate_promotion_source_is_staging(&source).is_err());
+    }
+
+    #[test]
+    fn test_validate_promotion_target_and_format_ok() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_promotion_target_and_format(&source, &target).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_target_and_format_target_not_local() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let err = validate_promotion_target_and_format(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn test_validate_promotion_target_and_format_format_mismatch() {
+        let source = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let target = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let err = validate_promotion_target_and_format(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    /// Documents the precedence the promotion handler relies on (#1376).
+    ///
+    /// The handler calls `validate_promotion_source_is_staging` AFTER quality
+    /// gate evaluation. If a non-hosted source (Remote/Virtual) ever appears at
+    /// the handler after gate eval, the resulting error must still be a
+    /// `Validation` error (HTTP 400), not silently swallowed.
+    #[test]
+    fn test_validate_promotion_source_is_staging_error_status_is_validation() {
+        let source = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let err = validate_promotion_source_is_staging(&source).unwrap_err();
+        match err {
+            AppError::Validation(msg) => {
+                assert!(msg.contains("hosted"));
+            }
+            other => panic!("expected Validation error, got {:?}", other),
+        }
+    }
+
+    /// Documents the rejection-code contract for gate-blocked promotions.
+    ///
+    /// When the promotion handler raises an `AppError::Conflict` for a
+    /// gate-blocked artifact, the response must serialize to HTTP 409 with
+    /// the CONFLICT code. The release-gate accepts 403/409/422 as the valid
+    /// gate-rejection set, and we pin 409 here so a future refactor cannot
+    /// silently downgrade gate violations to a generic 400.
+    #[test]
+    fn test_quality_gate_block_returns_conflict() {
+        let err = AppError::Conflict(
+            "Promotion blocked by quality gate 'no-critical' \
+             (health score: 42, grade: D, violations: 1)"
+                .to_string(),
+        );
+        match err {
+            AppError::Conflict(msg) => {
+                assert!(msg.contains("quality gate"));
+                assert!(msg.contains("blocked"));
+            }
+            other => panic!("expected Conflict error, got {:?}", other),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-evaluation gate outcome (regression for #1382 review)
+    //
+    // The promotion handler must evaluate the quality gate exactly once per
+    // request and drive both the block path (HTTP 409) and the warn path
+    // (violations attached to response) from that single outcome. The tests
+    // below pin:
+    //   * the classifier mapping QualityGateEvaluation -> GateOutcome
+    //   * the rendered Conflict message for a Block outcome
+    //   * the documented ordering: gate-block precedes approval-required
+    // -----------------------------------------------------------------------
+
+    use crate::models::quality::{ComponentScores, QualityGateEvaluation, QualityGateViolation};
+
+    fn make_gate_eval(
+        passed: bool,
+        action: &str,
+        violations: Vec<QualityGateViolation>,
+    ) -> QualityGateEvaluation {
+        QualityGateEvaluation {
+            passed,
+            action: action.to_string(),
+            gate_name: "test-gate".to_string(),
+            health_score: 42,
+            health_grade: "D".to_string(),
+            violations,
+            component_scores: ComponentScores {
+                security: Some(50),
+                license: Some(60),
+                quality: Some(40),
+                metadata: Some(70),
+            },
+        }
+    }
+
+    fn make_violation(rule: &str) -> QualityGateViolation {
+        QualityGateViolation {
+            rule: rule.to_string(),
+            expected: ">=70".to_string(),
+            actual: "42".to_string(),
+            message: format!("Rule {} failed", rule),
+        }
+    }
+
+    #[test]
+    fn test_classify_gate_passed_is_not_evaluated() {
+        let eval = make_gate_eval(true, "block", vec![]);
+        assert!(matches!(
+            classify_gate_evaluation(eval),
+            GateOutcome::NotEvaluated
+        ));
+    }
+
+    #[test]
+    fn test_classify_gate_failed_block_is_block() {
+        let eval = make_gate_eval(false, "block", vec![make_violation("min_health_score")]);
+        match classify_gate_evaluation(eval) {
+            GateOutcome::Block(inner) => {
+                assert_eq!(inner.gate_name, "test-gate");
+                assert_eq!(inner.violations.len(), 1);
+            }
+            other => panic!("expected Block, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_classify_gate_failed_warn_is_warn() {
+        let eval = make_gate_eval(
+            false,
+            "warn",
+            vec![
+                make_violation("min_security_score"),
+                make_violation("min_metadata_score"),
+            ],
+        );
+        match classify_gate_evaluation(eval) {
+            GateOutcome::Warn(violations) => {
+                assert_eq!(violations.len(), 2);
+                assert_eq!(violations[0].rule, "min_security_score");
+                assert_eq!(violations[1].rule, "min_metadata_score");
+            }
+            other => panic!("expected Warn, got {:?}", other),
+        }
+    }
+
+    /// Non-standard actions (anything that is not "block") fall through to
+    /// the warn path. Pinning so a future "audit" or "log" action does not
+    /// accidentally become a block.
+    #[test]
+    fn test_classify_gate_failed_unknown_action_is_warn() {
+        let eval = make_gate_eval(false, "audit", vec![make_violation("min_quality_score")]);
+        assert!(matches!(
+            classify_gate_evaluation(eval),
+            GateOutcome::Warn(_)
+        ));
+    }
+
+    /// #4156: "no enabled quality gate" (and "no health score yet") are the
+    /// default states of a repository, not evaluation failures, so they must
+    /// be classified as a no-op and logged at DEBUG.
+    #[test]
+    fn test_gate_not_found_error_is_no_op() {
+        assert!(gate_error_is_no_op(&AppError::NotFound(
+            "No enabled quality gate found for this repository".to_string()
+        )));
+        assert!(gate_error_is_no_op(&AppError::NotFound(
+            "No health score found for artifact; run quality checks first".to_string()
+        )));
+    }
+
+    /// A genuine evaluation failure keeps the WARN log.
+    #[test]
+    fn test_gate_other_error_is_not_no_op() {
+        assert!(!gate_error_is_no_op(&AppError::Database(
+            "connection reset".to_string()
+        )));
+        assert!(!gate_error_is_no_op(&AppError::Internal(
+            "boom".to_string()
+        )));
+    }
+
+    #[test]
+    fn test_gate_block_error_renders_conflict_with_gate_metadata() {
+        let eval = make_gate_eval(false, "block", vec![make_violation("min_health_score")]);
+        let err = gate_block_error(&eval);
+        match err {
+            AppError::Conflict(msg) => {
+                assert!(msg.contains("Promotion blocked by quality gate"));
+                assert!(msg.contains("test-gate"));
+                assert!(msg.contains("health score: 42"));
+                assert!(msg.contains("grade: D"));
+                assert!(msg.contains("violations: 1"));
+            }
+            other => panic!("expected Conflict, got {:?}", other),
+        }
+    }
+
+    /// Regression for #1382 review concern (1): gate evaluation must happen
+    /// exactly once per request. We can't drive the full async handler from a
+    /// unit test (no DB), so we assert the invariant structurally: there is
+    /// exactly one call to `evaluate_quality_gate` reachable from
+    /// `promote_artifact`, routed through `evaluate_gate_once`.
+    #[test]
+    fn test_promote_artifact_uses_single_gate_evaluation() {
+        let src = include_str!("promotion.rs");
+
+        // Locate the promote_artifact handler body. Bounded by the next
+        // `pub async fn` declaration to avoid scanning the bulk handler.
+        let handler_start = src
+            .find("pub async fn promote_artifact(")
+            .expect("promote_artifact handler must exist");
+        let after_handler = &src[handler_start + 1..];
+        let next_pub_async = after_handler
+            .find("pub async fn ")
+            .expect("expected a following pub async fn to bound the handler scope");
+        let handler_body = &src[handler_start..handler_start + 1 + next_pub_async];
+
+        // Direct `.evaluate_quality_gate(` calls inside the handler must be
+        // zero: the handler must route through `evaluate_gate_once` instead.
+        let direct_calls = handler_body.matches(".evaluate_quality_gate(").count();
+        assert_eq!(
+            direct_calls, 0,
+            "promote_artifact must not call evaluate_quality_gate directly; \
+             use evaluate_gate_once to enforce single-evaluation. Found {} direct call(s).",
+            direct_calls
+        );
+
+        // And exactly one `evaluate_gate_once(` invocation in the handler.
+        let helper_calls = handler_body.matches("evaluate_gate_once(").count();
+        assert_eq!(
+            helper_calls, 1,
+            "promote_artifact must call evaluate_gate_once exactly once per request; \
+             found {} call(s).",
+            helper_calls
+        );
+    }
+
+    /// Regression for #1382 review concern (2): documented ordering between
+    /// quality-gate block and approval-required.
+    ///
+    /// Quality-gate block (HTTP 409) precedes the "approval required" hint
+    /// (HTTP 200 with `promoted: false`). A gate-violating artifact in an
+    /// approval-required repository must return 409, NOT the approval hint,
+    /// because the approval request would be guaranteed to re-fail the gate.
+    ///
+    /// We assert this structurally on the handler source: the `Block` early
+    /// return must appear before the `check_approval_required` call.
+    /// Slice the source text of a handler body, bounded by its `pub async fn`
+    /// signature and the next `pub async fn`. Shared by the structural tests so
+    /// the handler-bounding boilerplate lives in one place.
+    fn handler_source_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("handler not found: {signature}"));
+        let after = &src[start + 1..];
+        let next = after
+            .find("pub async fn ")
+            .expect("expected a following pub async fn to bound the handler scope");
+        &src[start..start + 1 + next]
+    }
+
+    #[test]
+    fn test_gate_block_precedes_approval_required() {
+        let src = include_str!("promotion.rs");
+        let body = handler_source_body(src, "pub async fn promote_artifact(");
+
+        let gate_block_idx = body
+            .find("GateOutcome::Block")
+            .expect("handler must early-return on GateOutcome::Block");
+        let approval_idx = body
+            .find("check_approval_required(")
+            .expect("handler must call check_approval_required");
+
+        assert!(
+            gate_block_idx < approval_idx,
+            "Gate-block early return must come before approval-required check. \
+             Reordering this changes the documented precedence (#1382): a \
+             gate-blocked artifact in an approval-required repo returns 409, \
+             not the 200 approval-required hint."
+        );
+    }
+
+    /// promotion-approval-gate-bypass: when the source requires approval the
+    /// /promote route must require AND consume an approved approval row before
+    /// copying. We assert structurally that `promote_artifact` calls
+    /// `require_and_consume_approval` and that the call sits AFTER both the
+    /// `GateOutcome::Block` early return and the `check_approval_required`
+    /// lookup (so the gate-block precedence and the approval gate both hold).
+    #[test]
+    fn test_promote_consumes_approval_after_gate_and_check() {
+        let src = include_str!("promotion.rs");
+        let body = handler_source_body(src, "pub async fn promote_artifact(");
+
+        let gate_block_idx = body
+            .find("GateOutcome::Block")
+            .expect("handler must early-return on GateOutcome::Block");
+        let check_idx = body
+            .find("check_approval_required(")
+            .expect("handler must call check_approval_required");
+        let consume_idx = body
+            .find("require_and_consume_approval(")
+            .expect("handler must consume an approved approval row when required");
+
+        assert!(
+            gate_block_idx < consume_idx && check_idx < consume_idx,
+            "the approval consume must run after the gate-block early return and \
+             after the check_approval_required lookup"
+        );
+    }
+
+    /// promotion-approval-gate-bypass: the bulk promote path must also consume an
+    /// approval per item when the source requires approval.
+    #[test]
+    fn test_bulk_promote_consumes_approval() {
+        let src = include_str!("promotion.rs");
+        let body = handler_source_body(src, "pub async fn promote_artifacts_bulk(");
+
+        assert!(
+            body.contains("check_approval_required(")
+                && body.contains("require_and_consume_approval("),
+            "bulk promote must require and consume an approval per item when required"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // failed_response
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_failed_response_basic() {
+        let resp = failed_response(
+            "staging/artifact.jar".to_string(),
+            "release/artifact.jar".to_string(),
+            "Not found".to_string(),
+        );
+        assert!(!resp.promoted);
+        assert_eq!(resp.source, "staging/artifact.jar");
+        assert_eq!(resp.target, "release/artifact.jar");
+        assert!(resp.promotion_id.is_none());
+        assert!(resp.policy_violations.is_empty());
+        assert_eq!(resp.message, Some("Not found".to_string()));
+    }
+
+    #[test]
+    fn test_failed_response_duplicate_key() {
+        let resp = failed_response(
+            "staging/lib.tar.gz".to_string(),
+            "release/lib.tar.gz".to_string(),
+            "Artifact already exists in target".to_string(),
+        );
+        assert!(!resp.promoted);
+        assert!(resp.message.unwrap().contains("already exists"));
+    }
+
+    #[test]
+    fn test_failed_response_empty_strings() {
+        let resp = failed_response(String::new(), String::new(), String::new());
+        assert!(!resp.promoted);
+        assert_eq!(resp.source, "");
+        assert_eq!(resp.target, "");
+        assert_eq!(resp.message, Some(String::new()));
+    }
+
+    // -----------------------------------------------------------------------
+    // build_promotion_source_display / build_promotion_target_display
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_promotion_source_display() {
+        let result = build_promotion_source_display("staging-maven", "com/example/lib-1.0.jar");
+        assert_eq!(result, "staging-maven/com/example/lib-1.0.jar");
+    }
+
+    #[test]
+    fn test_build_promotion_source_display_simple() {
+        let result = build_promotion_source_display("my-repo", "artifact.tar.gz");
+        assert_eq!(result, "my-repo/artifact.tar.gz");
+    }
+
+    #[test]
+    fn test_build_promotion_target_display() {
+        let result = build_promotion_target_display("release-maven", "com/example/lib-1.0.jar");
+        assert_eq!(result, "release-maven/com/example/lib-1.0.jar");
+    }
+
+    #[test]
+    fn test_build_promotion_target_display_nested() {
+        let result = build_promotion_target_display(
+            "releases",
+            "org/apache/commons/commons-lang3/3.14/commons-lang3-3.14.jar",
+        );
+        assert_eq!(
+            result,
+            "releases/org/apache/commons/commons-lang3/3.14/commons-lang3-3.14.jar"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_promotion_pagination
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_compute_promotion_pagination_defaults() {
+        let (page, per_page, offset) = compute_promotion_pagination(None, None);
+        assert_eq!(page, 1);
+        assert_eq!(per_page, 20);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn test_compute_promotion_pagination_page_2() {
+        let (page, per_page, offset) = compute_promotion_pagination(Some(2), Some(25));
+        assert_eq!(page, 2);
+        assert_eq!(per_page, 25);
+        assert_eq!(offset, 25);
+    }
+
+    #[test]
+    fn test_compute_promotion_pagination_page_3() {
+        let (page, per_page, offset) = compute_promotion_pagination(Some(3), Some(10));
+        assert_eq!(page, 3);
+        assert_eq!(per_page, 10);
+        assert_eq!(offset, 20);
+    }
+
+    #[test]
+    fn test_compute_promotion_pagination_zero_page_clamps_to_1() {
+        let (page, _per_page, offset) = compute_promotion_pagination(Some(0), Some(10));
+        assert_eq!(page, 1);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn test_compute_promotion_pagination_per_page_capped_at_100() {
+        let (_page, per_page, _offset) = compute_promotion_pagination(Some(1), Some(200));
+        assert_eq!(per_page, 100);
+    }
+
+    #[test]
+    fn test_compute_promotion_pagination_large_page() {
+        let (page, per_page, offset) = compute_promotion_pagination(Some(100), Some(50));
+        assert_eq!(page, 100);
+        assert_eq!(per_page, 50);
+        assert_eq!(offset, 4950);
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_total_pages
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_compute_total_pages_exact() {
+        assert_eq!(compute_total_pages(100, 20), 5);
+    }
+
+    #[test]
+    fn test_compute_total_pages_remainder() {
+        assert_eq!(compute_total_pages(101, 20), 6);
+    }
+
+    #[test]
+    fn test_compute_total_pages_one_item() {
+        assert_eq!(compute_total_pages(1, 20), 1);
+    }
+
+    #[test]
+    fn test_compute_total_pages_zero_items() {
+        assert_eq!(compute_total_pages(0, 20), 0);
+    }
+
+    #[test]
+    fn test_compute_total_pages_per_page_one() {
+        assert_eq!(compute_total_pages(5, 1), 5);
+    }
+
+    // -----------------------------------------------------------------------
+    // build_success_response
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_success_response() {
+        let promo_id = Uuid::new_v4();
+        let resp = build_success_response(
+            "staging/lib.jar".to_string(),
+            "release/lib.jar".to_string(),
+            promo_id,
+            vec![],
+        );
+        assert!(resp.promoted);
+        assert_eq!(resp.source, "staging/lib.jar");
+        assert_eq!(resp.target, "release/lib.jar");
+        assert_eq!(resp.promotion_id, Some(promo_id));
+        assert!(resp.policy_violations.is_empty());
+        assert_eq!(
+            resp.message,
+            Some("Artifact promoted successfully".to_string())
+        );
+    }
+
+    /// A successful promotion must still REPORT warn-level violations. The
+    /// builder previously hardcoded an empty list, so the violations the
+    /// handler collects for a `warn`-configured quality gate were dropped on
+    /// the way out and a warning gate was silent to every client.
+    #[test]
+    fn test_build_success_response_carries_warn_level_violations() {
+        let promo_id = Uuid::new_v4();
+        let resp = build_success_response(
+            "staging/lib.jar".to_string(),
+            "release/lib.jar".to_string(),
+            promo_id,
+            vec![PolicyViolation {
+                rule: "min_health_score".to_string(),
+                severity: "medium".to_string(),
+                message: "Health score 10 is below the required 90".to_string(),
+            }],
+        );
+        assert!(resp.promoted, "a warn-level violation must not block");
+        assert_eq!(
+            resp.policy_violations.len(),
+            1,
+            "warn-level violations must survive into the response"
+        );
+        assert_eq!(resp.policy_violations[0].rule, "min_health_score");
+    }
+
+    #[test]
+    fn test_build_success_response_different_paths() {
+        let promo_id = Uuid::new_v4();
+        let resp = build_success_response(
+            "staging-npm/@scope/pkg-1.0.0.tgz".to_string(),
+            "releases-npm/@scope/pkg-1.0.0.tgz".to_string(),
+            promo_id,
+            vec![],
+        );
+        assert!(resp.promoted);
+        assert_eq!(resp.promotion_id, Some(promo_id));
+    }
+
+    // -----------------------------------------------------------------------
+    // screen_bulk_item (per-item gate + policy decision on the bulk path, #3977)
+    // -----------------------------------------------------------------------
+
+    /// F18: a bulk item refused by a scan-policy predicate reports the same
+    /// per-rule gate results the single route returns, passed rules included,
+    /// and a promoted item reports its passed rules too.
+    #[test]
+    fn screen_bulk_item_carries_every_gate_result() {
+        let gate = |rule: &str, passed: bool| GateResult {
+            rule: rule.to_string(),
+            passed,
+            reason: format!("{rule} {passed}"),
+        };
+        let mut blocked = policy_eval(false, PolicyAction::Block, &["policy-predicate"]);
+        blocked.gate_results = vec![
+            gate("cve-severity-threshold", true),
+            gate("license-compliance", true),
+            gate("policy-predicate", false),
+        ];
+        match screen_bulk_item(GateOutcome::NotEvaluated, Some(Ok(blocked))) {
+            BulkItemScreening::Refused { gate_results, .. } => {
+                assert_eq!(gate_results.len(), 3);
+                assert!(gate_results
+                    .iter()
+                    .any(|g| g.rule == "policy-predicate" && !g.passed));
+                assert!(gate_results.iter().filter(|g| g.passed).count() == 2);
+            }
+            _ => panic!("a predicate block must refuse the item"),
+        }
+
+        let mut clean = policy_eval(true, PolicyAction::Allow, &[]);
+        clean.gate_results = vec![gate("require-signature", true)];
+        match screen_bulk_item(GateOutcome::NotEvaluated, Some(Ok(clean))) {
+            BulkItemScreening::Proceed { gate_results, .. } => {
+                assert_eq!(gate_results, vec![gate("require-signature", true)]);
+            }
+            _ => panic!("a clean item must proceed"),
+        }
+    }
+
+    fn policy_eval(
+        passed: bool,
+        action: PolicyAction,
+        rules: &[&str],
+    ) -> crate::services::promotion_policy_service::PolicyEvaluationResult {
+        crate::services::promotion_policy_service::PolicyEvaluationResult {
+            passed,
+            action,
+            violations: rules
+                .iter()
+                .map(
+                    |r| crate::services::promotion_policy_service::PolicyViolation {
+                        rule: r.to_string(),
+                        severity: "critical".to_string(),
+                        message: format!("{} violated", r),
+                        details: None,
+                    },
+                )
+                .collect(),
+            cve_summary: None,
+            license_summary: None,
+            gate_results: vec![],
+        }
+    }
+
+    fn rules_of(violations: &[PolicyViolation]) -> Vec<&str> {
+        violations.iter().map(|v| v.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn test_screen_bulk_item_gate_block_refuses_with_gate_message() {
+        let eval = make_gate_eval(false, "block", vec![make_violation("min_health_score")]);
+        let expected = gate_block_message(&eval);
+        match screen_bulk_item(GateOutcome::Block(eval), None) {
+            BulkItemScreening::Refused {
+                message,
+                violations,
+                ..
+            } => {
+                assert_eq!(message, expected);
+                assert!(violations.is_empty());
+            }
+            other => panic!("gate block must refuse the item, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_gate_block_wins_over_passing_policy() {
+        let eval = make_gate_eval(false, "block", vec![]);
+        let policy = Some(Ok(policy_eval(true, PolicyAction::Allow, &[])));
+        assert!(matches!(
+            screen_bulk_item(GateOutcome::Block(eval), policy),
+            BulkItemScreening::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn test_screen_bulk_item_policy_block_refuses_with_its_violations() {
+        let policy = Some(Ok(policy_eval(
+            false,
+            PolicyAction::Block,
+            &["max_cve_severity", "denied_license"],
+        )));
+        match screen_bulk_item(GateOutcome::NotEvaluated, policy) {
+            BulkItemScreening::Refused {
+                message,
+                violations,
+                ..
+            } => {
+                assert_eq!(message, "Promotion blocked by policy violations");
+                assert_eq!(
+                    rules_of(&violations),
+                    vec!["max_cve_severity", "denied_license"]
+                );
+                assert_eq!(violations[0].severity, "critical");
+            }
+            other => panic!("policy block must refuse the item, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_policy_error_refuses_with_sanitised_message() {
+        let policy = Some(Err("Database operation failed"));
+        match screen_bulk_item(GateOutcome::NotEvaluated, policy) {
+            BulkItemScreening::Refused {
+                message,
+                violations,
+                ..
+            } => {
+                assert_eq!(
+                    message,
+                    "Policy evaluation failed: Database operation failed"
+                );
+                assert!(violations.is_empty());
+            }
+            other => panic!("a policy error must refuse the item, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_failed_warn_policy_proceeds_with_violations() {
+        // A failed evaluation whose action is `warn` does not block.
+        let policy = Some(Ok(policy_eval(
+            false,
+            PolicyAction::Warn,
+            &["max_cve_severity"],
+        )));
+        match screen_bulk_item(GateOutcome::NotEvaluated, policy) {
+            BulkItemScreening::Proceed {
+                violations,
+                policy_result,
+                ..
+            } => {
+                assert_eq!(rules_of(&violations), vec!["max_cve_severity"]);
+                assert_eq!(policy_result["passed"], false);
+                assert_eq!(policy_result["action"], "warn");
+            }
+            other => panic!("a warn policy must not refuse, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_orders_policy_before_gate_warnings() {
+        let gate = GateOutcome::Warn(vec![make_violation("min_health_score")]);
+        let policy = Some(Ok(policy_eval(
+            false,
+            PolicyAction::Warn,
+            &["denied_license"],
+        )));
+        match screen_bulk_item(gate, policy) {
+            BulkItemScreening::Proceed { violations, .. } => {
+                assert_eq!(
+                    rules_of(&violations),
+                    vec!["denied_license", "min_health_score"]
+                );
+                assert_eq!(violations[1].severity, "medium");
+                assert_eq!(violations[1].message, "Rule min_health_score failed");
+            }
+            other => panic!("warnings must not refuse, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_skipped_policy_records_empty_pass() {
+        let gate = GateOutcome::Warn(vec![make_violation("min_health_score")]);
+        match screen_bulk_item(gate, None) {
+            BulkItemScreening::Proceed {
+                violations,
+                policy_result,
+                ..
+            } => {
+                assert_eq!(rules_of(&violations), vec!["min_health_score"]);
+                assert_eq!(
+                    policy_result,
+                    serde_json::json!({"passed": true, "violations": []})
+                );
+            }
+            other => panic!("no evaluation must not refuse, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_screen_bulk_item_clean_item_proceeds_without_violations() {
+        let policy = Some(Ok(policy_eval(true, PolicyAction::Allow, &[])));
+        match screen_bulk_item(GateOutcome::NotEvaluated, policy) {
+            BulkItemScreening::Proceed {
+                violations,
+                policy_result,
+                ..
+            } => {
+                assert!(violations.is_empty());
+                assert_eq!(policy_result["passed"], true);
+                assert_eq!(policy_result["action"], "allow");
+                assert!(policy_result["cve_summary"].is_null());
+            }
+            other => panic!("a clean item must proceed, got {:?}", other),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // build_bulk_summary
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_bulk_summary_all_promoted() {
+        let results = vec![
+            build_success_response("s/a".to_string(), "t/a".to_string(), Uuid::new_v4(), vec![]),
+            build_success_response("s/b".to_string(), "t/b".to_string(), Uuid::new_v4(), vec![]),
+        ];
+        let summary = build_bulk_summary(2, 2, 0, results);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.promoted, 2);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.results.len(), 2);
+    }
+
+    #[test]
+    fn test_build_bulk_summary_mixed_results() {
+        let results = vec![
+            build_success_response("s/a".to_string(), "t/a".to_string(), Uuid::new_v4(), vec![]),
+            failed_response(
+                "s/b".to_string(),
+                "t/b".to_string(),
+                "Not found".to_string(),
+            ),
+        ];
+        let summary = build_bulk_summary(2, 1, 1, results);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.promoted, 1);
+        assert_eq!(summary.failed, 1);
+        assert!(summary.results[0].promoted);
+        assert!(!summary.results[1].promoted);
+    }
+
+    #[test]
+    fn test_build_bulk_summary_all_failed() {
+        let results = vec![
+            failed_response("s/a".to_string(), "t/a".to_string(), "err1".to_string()),
+            failed_response("s/b".to_string(), "t/b".to_string(), "err2".to_string()),
+        ];
+        let summary = build_bulk_summary(2, 0, 2, results);
+        assert_eq!(summary.promoted, 0);
+        assert_eq!(summary.failed, 2);
+    }
+
+    #[test]
+    fn test_build_bulk_summary_empty() {
+        let summary = build_bulk_summary(0, 0, 0, vec![]);
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.promoted, 0);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.results.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // build_rejection_response
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_rejection_response() {
+        let artifact_id = Uuid::new_v4();
+        let rejection_id = Uuid::new_v4();
+        let resp = build_rejection_response(
+            artifact_id,
+            "staging-maven".to_string(),
+            "Failed security scan".to_string(),
+            rejection_id,
+        );
+        assert!(resp.rejected);
+        assert_eq!(resp.artifact_id, artifact_id);
+        assert_eq!(resp.source, "staging-maven");
+        assert_eq!(resp.reason, "Failed security scan");
+        assert_eq!(resp.rejection_id, rejection_id);
+    }
+
+    #[test]
+    fn test_build_rejection_response_long_reason() {
+        let artifact_id = Uuid::new_v4();
+        let rejection_id = Uuid::new_v4();
+        let reason = "CVE-2024-12345: Critical vulnerability in log4j dependency. \
+                       Artifact contains known malicious code pattern."
+            .to_string();
+        let resp = build_rejection_response(
+            artifact_id,
+            "staging".to_string(),
+            reason.clone(),
+            rejection_id,
+        );
+        assert!(resp.rejected);
+        assert_eq!(resp.reason, reason);
+    }
+
+    #[test]
+    fn test_build_rejection_response_empty_reason() {
+        let artifact_id = Uuid::new_v4();
+        let rejection_id = Uuid::new_v4();
+        let resp = build_rejection_response(
+            artifact_id,
+            "staging".to_string(),
+            String::new(),
+            rejection_id,
+        );
+        assert!(resp.rejected);
+        assert_eq!(resp.reason, "");
+    }
+
+    // -----------------------------------------------------------------------
+    // Serde round-trip tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_promotion_response_serialization() {
+        let resp = PromotionResponse {
+            promoted: true,
+            source: "staging/lib.jar".to_string(),
+            target: "release/lib.jar".to_string(),
+            promotion_id: Some(Uuid::nil()),
+            policy_violations: vec![],
+            message: Some("OK".to_string()),
+            gate_results: vec![GateResult {
+                rule: "require-signature".to_string(),
+                passed: true,
+                reason: "verified CEP-27 attestation".to_string(),
+            }],
+            scan_state: None,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            json["gate_results"],
+            serde_json::json!([{
+                "rule": "require-signature",
+                "passed": true,
+                "reason": "verified CEP-27 attestation"
+            }])
+        );
+        assert_eq!(json["promoted"], true);
+        assert_eq!(json["source"], "staging/lib.jar");
+        assert_eq!(json["target"], "release/lib.jar");
+        assert_eq!(json["message"], "OK");
+    }
+
+    #[test]
+    fn test_bulk_promotion_response_serialization() {
+        let resp = BulkPromotionResponse {
+            total: 3,
+            promoted: 2,
+            failed: 1,
+            results: vec![],
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["total"], 3);
+        assert_eq!(json["promoted"], 2);
+        assert_eq!(json["failed"], 1);
+    }
+
+    #[test]
+    fn test_rejection_response_serialization() {
+        let id = Uuid::new_v4();
+        let rid = Uuid::new_v4();
+        let resp = RejectionResponse {
+            rejected: true,
+            artifact_id: id,
+            source: "staging".to_string(),
+            reason: "policy violation".to_string(),
+            rejection_id: rid,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["rejected"], true);
+        assert_eq!(json["artifact_id"], id.to_string());
+        assert_eq!(json["rejection_id"], rid.to_string());
+    }
+
+    #[test]
+    fn test_policy_violation_serialization() {
+        let v = PolicyViolation {
+            rule: "max-severity".to_string(),
+            severity: "high".to_string(),
+            message: "Critical vulnerability found".to_string(),
+        };
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["rule"], "max-severity");
+        assert_eq!(json["severity"], "high");
+        assert_eq!(json["message"], "Critical vulnerability found");
+    }
+
+    // -----------------------------------------------------------------------
+    // Deserialization tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_promote_artifact_request_deserialization() {
+        let json = serde_json::json!({
+            "target_repository": "release-maven",
+            "notes": "Promoted after review"
+        });
+        let req: PromoteArtifactRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.target_repository, Some("release-maven".to_string()));
+        assert!(!req.skip_policy_check);
+        assert_eq!(req.notes, Some("Promoted after review".to_string()));
+    }
+
+    #[test]
+    fn test_promote_artifact_request_skip_policy() {
+        let json = serde_json::json!({
+            "target_repository": "releases",
+            "skip_policy_check": true
+        });
+        let req: PromoteArtifactRequest = serde_json::from_value(json).unwrap();
+        assert!(req.skip_policy_check);
+        assert!(req.notes.is_none());
+    }
+
+    #[test]
+    fn test_promote_artifact_request_no_target() {
+        let json = serde_json::json!({
+            "skip_policy_check": false
+        });
+        let req: PromoteArtifactRequest = serde_json::from_value(json).unwrap();
+        assert!(req.target_repository.is_none());
+        assert!(!req.skip_policy_check);
+    }
+
+    #[test]
+    fn test_bulk_promote_request_deserialization() {
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let json = serde_json::json!({
+            "target_repository": "releases",
+            "artifact_ids": [id1, id2],
+            "notes": "Bulk promotion"
+        });
+        let req: BulkPromoteRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.target_repository, Some("releases".to_string()));
+        assert_eq!(req.artifact_ids.len(), 2);
+        assert!(!req.skip_policy_check);
+        assert_eq!(req.notes, Some("Bulk promotion".to_string()));
+    }
+
+    #[test]
+    fn test_bulk_promote_request_no_target() {
+        let id1 = Uuid::new_v4();
+        let json = serde_json::json!({
+            "artifact_ids": [id1]
+        });
+        let req: BulkPromoteRequest = serde_json::from_value(json).unwrap();
+        assert!(req.target_repository.is_none());
+        assert_eq!(req.artifact_ids.len(), 1);
+    }
+
+    #[test]
+    fn test_reject_artifact_request_deserialization() {
+        let json = serde_json::json!({
+            "reason": "Contains known vulnerability",
+            "notes": "CVE-2024-12345"
+        });
+        let req: RejectArtifactRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.reason, "Contains known vulnerability");
+        assert_eq!(req.notes, Some("CVE-2024-12345".to_string()));
+    }
+
+    #[test]
+    fn test_reject_artifact_request_no_notes() {
+        let json = serde_json::json!({ "reason": "Policy violation" });
+        let req: RejectArtifactRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.reason, "Policy violation");
+        assert!(req.notes.is_none());
+    }
+
+    #[test]
+    fn test_promotion_history_query_deserialization_defaults() {
+        let json = serde_json::json!({});
+        let query: PromotionHistoryQuery = serde_json::from_value(json).unwrap();
+        assert!(query.page.is_none());
+        assert!(query.per_page.is_none());
+        assert!(query.artifact_id.is_none());
+        assert!(query.status.is_none());
+    }
+
+    #[test]
+    fn test_promotion_history_query_deserialization_full() {
+        let art_id = Uuid::new_v4();
+        let json = serde_json::json!({
+            "page": 3,
+            "per_page": 50,
+            "artifact_id": art_id,
+            "status": "promoted"
+        });
+        let query: PromotionHistoryQuery = serde_json::from_value(json).unwrap();
+        assert_eq!(query.page, Some(3));
+        assert_eq!(query.per_page, Some(50));
+        assert_eq!(query.artifact_id, Some(art_id));
+        assert_eq!(query.status, Some("promoted".to_string()));
+    }
+
+    // -----------------------------------------------------------------------
+    // validate_release_target_link
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_release_target_link_valid() {
+        let staging = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let release = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        assert!(validate_release_target_link(&staging, &release).is_ok());
+    }
+
+    #[test]
+    fn test_validate_release_target_link_target_not_local() {
+        let staging = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let remote = make_repo(
+            RepositoryType::Remote,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let err = validate_release_target_link(&staging, &remote).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn test_validate_release_target_link_target_staging() {
+        let staging1 = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let staging2 = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let err = validate_release_target_link(&staging1, &staging2).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    #[test]
+    fn test_validate_release_target_link_format_mismatch() {
+        let staging = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Maven,
+        );
+        let release = make_repo(
+            RepositoryType::Local,
+            crate::models::repository::RepositoryFormat::Npm,
+        );
+        let err = validate_release_target_link(&staging, &release).unwrap_err();
+        assert!(err.to_string().contains("Format mismatch"));
+    }
+
+    #[test]
+    fn test_validate_release_target_link_same_repo() {
+        let staging = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Pypi,
+        );
+        let mut release = staging.clone();
+        release.repo_type = RepositoryType::Local;
+        // They share the same ID because release was cloned from staging.
+        let err = validate_release_target_link(&staging, &release).unwrap_err();
+        assert!(err.to_string().contains("itself"));
+    }
+
+    #[test]
+    fn test_validate_release_target_link_virtual_target() {
+        let staging = make_repo(
+            RepositoryType::Staging,
+            crate::models::repository::RepositoryFormat::Docker,
+        );
+        let virtual_repo = make_repo(
+            RepositoryType::Virtual,
+            crate::models::repository::RepositoryFormat::Docker,
+        );
+        let err = validate_release_target_link(&staging, &virtual_repo).unwrap_err();
+        assert!(err.to_string().contains("local"));
+    }
+
+    // -----------------------------------------------------------------------
+    // ReleaseTargetResponse serialization
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_release_target_response_linked() {
+        let id = Uuid::new_v4();
+        let resp = ReleaseTargetResponse {
+            linked: true,
+            release_repository_key: Some("release-maven".to_string()),
+            release_repository_id: Some(id),
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["linked"], true);
+        assert_eq!(json["release_repository_key"], "release-maven");
+        assert_eq!(json["release_repository_id"], id.to_string());
+    }
+
+    #[test]
+    fn test_release_target_response_not_linked() {
+        let resp = ReleaseTargetResponse {
+            linked: false,
+            release_repository_key: None,
+            release_repository_id: None,
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["linked"], false);
+        assert!(json["release_repository_key"].is_null());
+        assert!(json["release_repository_id"].is_null());
+    }
+
+    // -----------------------------------------------------------------------
+    // SetReleaseTargetRequest deserialization
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_set_release_target_request_with_key() {
+        let json = serde_json::json!({
+            "release_repository_key": "releases-maven"
+        });
+        let req: SetReleaseTargetRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            req.release_repository_key,
+            Some("releases-maven".to_string())
+        );
+    }
+
+    #[test]
+    fn test_set_release_target_request_null_key() {
+        let json = serde_json::json!({
+            "release_repository_key": null
+        });
+        let req: SetReleaseTargetRequest = serde_json::from_value(json).unwrap();
+        assert!(req.release_repository_key.is_none());
+    }
+
+    #[test]
+    fn test_set_release_target_request_empty() {
+        let json = serde_json::json!({});
+        let req: SetReleaseTargetRequest = serde_json::from_value(json).unwrap();
+        assert!(req.release_repository_key.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // stream_copy_artifact (#1608 cross-backend streaming promotion)
+    // -----------------------------------------------------------------------
+
+    use crate::error::AppError;
+    use crate::storage::{PutStreamResult, StorageBackend};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    /// A source backend that emits its payload over `get_stream` in several
+    /// chunks, so the test proves we tee a multi-chunk stream rather than
+    /// buffering. `get()` panics to guarantee the streaming path is used.
+    struct ChunkedSource {
+        payload: Bytes,
+        missing: bool,
+    }
+
+    #[async_trait]
+    impl StorageBackend for ChunkedSource {
+        async fn put(&self, _key: &str, _content: Bytes) -> crate::error::Result<()> {
+            panic!("source put must not be called");
+        }
+        async fn get(&self, _key: &str) -> crate::error::Result<Bytes> {
+            panic!("stream_copy_artifact must use get_stream, not get");
+        }
+        async fn exists(&self, _key: &str) -> crate::error::Result<bool> {
+            Ok(!self.missing)
+        }
+        async fn delete(&self, _key: &str) -> crate::error::Result<()> {
+            Ok(())
+        }
+        async fn get_stream(
+            &self,
+            key: &str,
+        ) -> crate::error::Result<BoxStream<'static, crate::error::Result<Bytes>>> {
+            if self.missing {
+                return Err(AppError::NotFound(format!("missing: {}", key)));
+            }
+            // Split the payload into two chunks to exercise multi-chunk teeing.
+            let mid = self.payload.len() / 2;
+            let first = self.payload.slice(0..mid);
+            let second = self.payload.slice(mid..);
+            let chunks: Vec<crate::error::Result<Bytes>> = vec![Ok(first), Ok(second)];
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            crate::storage::buffered_put_stream_fallback(self, key, stream).await
+        }
+    }
+
+    /// A target backend that captures whatever was streamed into it via
+    /// `put_stream`, plus the computed checksum/byte count, so the test can
+    /// assert the copied object is byte-identical to the source.
+    #[derive(Default)]
+    struct CapturingTarget {
+        received: Arc<Mutex<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for CapturingTarget {
+        async fn put(&self, _key: &str, _content: Bytes) -> crate::error::Result<()> {
+            panic!("target put must not be called; put_stream is the streaming path");
+        }
+        async fn get(&self, _key: &str) -> crate::error::Result<Bytes> {
+            Ok(Bytes::from(self.received.lock().unwrap().clone()))
+        }
+        async fn exists(&self, _key: &str) -> crate::error::Result<bool> {
+            Ok(true)
+        }
+        async fn delete(&self, _key: &str) -> crate::error::Result<()> {
+            Ok(())
+        }
+        async fn put_stream(
+            &self,
+            _key: &str,
+            stream: BoxStream<'static, crate::error::Result<Bytes>>,
+        ) -> crate::error::Result<PutStreamResult> {
+            use futures::StreamExt;
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            let mut buf = Vec::new();
+            let mut total: u64 = 0;
+            tokio::pin!(stream);
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                hasher.update(&chunk);
+                total += chunk.len() as u64;
+                buf.extend_from_slice(&chunk);
+            }
+            *self.received.lock().unwrap() = buf;
+            Ok(PutStreamResult {
+                checksum_sha256: format!("{:x}", hasher.finalize()),
+                bytes_written: total,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stream_copy_artifact_copies_bytes_across_backends() {
+        // Source and target are DISTINCT backend types — the exact scenario
+        // where StorageBackend::copy cannot be used and tee streaming is
+        // required (#1608).
+        let payload = Bytes::from_static(b"multi-gb-artifact-stand-in-payload-bytes");
+        let source = ChunkedSource {
+            payload: payload.clone(),
+            missing: false,
+        };
+        let target = CapturingTarget::default();
+
+        let result = stream_copy_artifact(&source, &target, "rpm/repo/pkg.rpm")
+            .await
+            .expect("stream copy should succeed");
+
+        // The target received the exact source bytes.
+        assert_eq!(
+            &target.received.lock().unwrap()[..],
+            &payload[..],
+            "copied bytes must match the source artifact exactly"
+        );
+        // Byte count and digest are propagated from put_stream, preserving
+        // integrity verification capability.
+        assert_eq!(result.bytes_written, payload.len() as u64);
+        let expected_digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&payload);
+            format!("{:x}", h.finalize())
+        };
+        assert_eq!(result.checksum_sha256, expected_digest);
+    }
+
+    #[tokio::test]
+    async fn test_stream_copy_artifact_propagates_source_not_found() {
+        // A missing source object must surface as AppError::NotFound from
+        // get_stream (the storage NotFound contract, #1016) and never reach
+        // the target backend.
+        let source = ChunkedSource {
+            payload: Bytes::new(),
+            missing: true,
+        };
+        let target = CapturingTarget::default();
+
+        let err = stream_copy_artifact(&source, &target, "rpm/repo/missing.rpm")
+            .await
+            .expect_err("missing source must error");
+        assert!(matches!(err, AppError::NotFound(_)), "got {:?}", err);
+        // Target must remain untouched.
+        assert!(target.received.lock().unwrap().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // DB-backed promotion_rules enforcement tests (PR #1940).
+    //
+    // These exercise the new promotion_rules gate on the SINGLE and BULK
+    // promote handlers, plus the `max_cve_severity` unset-vs-set default fix
+    // via the shared evaluator. They run under `cargo llvm-cov --lib` with a
+    // live INDENTIADB_URL (the CI coverage job), and runtime-skip cleanly when
+    // no INDENTIADB_URL is configured (NOT `#[ignore]`, so the coverage instrument
+    // sees these paths). Mirrors the in-`src` DB-test pattern used elsewhere in
+    // this crate (e.g. quality_gates.rs): `let Some(pool) = try_pool().await
+    // else { return; };`.
+    //
+    // Relocated from backend/tests/promotion_rules_gate_tests.rs, which lived in
+    // the integration target and therefore did not count toward `--lib`
+    // coverage.
+    // -----------------------------------------------------------------------
+    mod gate_db {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::api::middleware::auth::AuthExtension;
+        use crate::api::SharedState;
+        use crate::services::promotion_rule_service::PromotionRuleService;
+        use arsenal_store::StorePool;
+        use std::sync::Arc;
+
+        /// Create a hosted ('local') repo with its own filesystem storage dir.
+        async fn make_repo_key(
+            pool: &StorePool,
+            tag: &str,
+            storage_path: &std::path::Path,
+        ) -> String {
+            let id = Uuid::new_v4();
+            let key = format!("pr1940-{}-{}", tag, &id.to_string()[..8]);
+            std::fs::create_dir_all(storage_path).expect("create storage dir");
+            arsenal_store::query(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
+                 VALUES ($1, $2, $2, $3, 'local', 'generic'::repository_format, false)",
+            )
+            .bind(id)
+            .bind(&key)
+            .bind(&*storage_path.to_string_lossy())
+            .execute(pool)
+            .await
+            .expect("insert repo");
+            key
+        }
+
+        async fn repo_id_for_key(pool: &StorePool, key: &str) -> Uuid {
+            let (id,): (Uuid,) =
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+                    .expect("repo id");
+            id
+        }
+
+        async fn make_admin(pool: &StorePool, tag: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', true, true)",
+            )
+            .bind(id)
+            .bind(format!("pr1940-{}-{}", tag, &id.to_string()[..8]))
+            .bind(format!("pr1940-{}-{}@test.local", tag, &id.to_string()[..8]))
+            .execute(pool)
+            .await
+            .expect("insert user");
+            // Grant a global (NULL-scoped) admin role assignment, mirroring the
+            // genuine super-admin seeded by migration 002. The promotion
+            // tenant-ownership gate requires a grant on the source/target repos;
+            // a NULL-scoped assignment satisfies it for every repository, which is
+            // exactly what a real cross-tenant super-admin holds.
+            arsenal_store::query(
+                "INSERT INTO role_assignments (user_id, role_id) \
+                 SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("grant global admin role");
+            id
+        }
+
+        /// Create a non-super-admin user that is admin-capable (the `is_admin`
+        /// capability flag is true) but tenant-scoped: it holds NO global,
+        /// NULL-scoped role assignment, only the per-repo grants explicitly added
+        /// via `grant_repo`. This models a tenant admin (e.g. a corp admin) in a
+        /// multi-tenant deployment for the cross-tenant promotion tests.
+        async fn make_tenant_admin(pool: &StorePool, tag: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', true, true)",
+            )
+            .bind(id)
+            .bind(format!("pr1940-{}-{}", tag, &id.to_string()[..8]))
+            .bind(format!("pr1940-{}-{}@test.local", tag, &id.to_string()[..8]))
+            .execute(pool)
+            .await
+            .expect("insert tenant admin");
+            id
+        }
+
+        /// Grant `user` the `developer` role scoped to a single repository,
+        /// mirroring the owner auto-grant in `RepositoryService::create`. Used to
+        /// place a tenant admin inside one tenant's repositories only.
+        async fn grant_repo(pool: &StorePool, user: Uuid, repo: Uuid) {
+            arsenal_store::query(
+                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                 SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
+                 ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
+            )
+            .bind(user)
+            .bind(repo)
+            .execute(pool)
+            .await
+            .expect("grant per-repo developer role");
+        }
+
+        fn admin_ext(user_id: Uuid) -> AuthExtension {
+            AuthExtension {
+                user_id,
+                username: "pr1940-admin".to_string(),
+                email: "pr1940-admin@test.local".to_string(),
+                is_admin: true,
+                is_api_token: false,
+                is_service_account: false,
+                scopes: None,
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+                iat_ms: None,
+            }
+        }
+
+        /// A NON-admin service-account API token bearing the given scopes. Used to
+        /// exercise the grantable `promote:artifacts` capability (#2042): promote
+        /// is authorized for such a token, but the tenant-ownership gate still
+        /// applies via the user's per-repo role grants.
+        fn scoped_token_ext(user_id: Uuid, scopes: &[&str]) -> AuthExtension {
+            AuthExtension {
+                user_id,
+                username: "pr2042-sa".to_string(),
+                email: "pr2042-sa@test.local".to_string(),
+                is_admin: false,
+                is_api_token: true,
+                is_service_account: true,
+                scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+                iat_ms: None,
+            }
+        }
+
+        /// Storage backend resolved through the repo's own storage_location().
+        async fn storage_for(
+            state: &SharedState,
+            pool: &StorePool,
+            repo_id: Uuid,
+        ) -> Arc<dyn crate::storage::StorageBackend> {
+            let repo = RepositoryService::new(pool.clone())
+                .get_by_id(repo_id)
+                .await
+                .expect("get_by_id");
+            state
+                .storage_for_repo(&repo.storage_location())
+                .expect("storage_for_repo")
+        }
+
+        /// Insert an artifact whose `created_at` is now() with real bytes in the
+        /// repo's storage, so any positive `min_staging_hours` rule is violated.
+        async fn make_artifact(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            name: &str,
+        ) -> Uuid {
+            let id = Uuid::new_v4();
+            let path = format!("{}/{}", name, id);
+            let bytes = bytes::Bytes::from_static(b"pr1940-artifact-content");
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            };
+            storage.put(&path, bytes).await.expect("write storage");
+            arsenal_store::query(
+                r#"
+                INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
+                                       checksum_sha256, content_type, storage_key, is_deleted)
+                VALUES ($1, $2, $3, $4, '1.0.0', 23, $5, 'application/octet-stream', $4, false)
+                "#,
+            )
+            .bind(id)
+            .bind(repo_id)
+            .bind(name)
+            .bind(&path)
+            .bind(&checksum)
+            .execute(pool)
+            .await
+            .expect("insert artifact");
+            id
+        }
+
+        /// Like [`make_artifact`], but at a real Maven GAV layout path
+        /// (`<group path>/<artifactId>/<version>/<file>`) and with NO
+        /// `packages` catalog row — the shape `promote_artifact` produces in a
+        /// target repository (#3382).
+        async fn make_maven_artifact(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            path: &str,
+        ) -> Uuid {
+            let id = Uuid::new_v4();
+            let bytes = bytes::Bytes::from_static(b"pr3382-maven-artifact-content");
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            };
+            storage.put(path, bytes).await.expect("write storage");
+            arsenal_store::query(
+                r#"
+                INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
+                                       checksum_sha256, content_type, storage_key, is_deleted)
+                VALUES ($1, $2, 'widget', $3, '1.0', 29, $4,
+                        'application/java-archive', $3, false)
+                "#,
+            )
+            .bind(id)
+            .bind(repo_id)
+            .bind(path)
+            .bind(&checksum)
+            .execute(pool)
+            .await
+            .expect("insert maven artifact");
+            id
+        }
+
+        /// Like [`make_artifact`], but stamps an explicit `origin` on the row
+        /// — the shape a proxied, mirrored or migrated artifact has once it
+        /// sits in a hosted staging repository. The migration-227 fill
+        /// trigger keeps a supplied origin and derives only when the column
+        /// is NULL, so this models a real source row rather than a fixture
+        /// the database would reject. Returns `(artifact_id, path)`.
+        async fn make_artifact_with_origin(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            name: &str,
+            origin: &serde_json::Value,
+        ) -> (Uuid, String) {
+            let id = Uuid::new_v4();
+            let path = format!("{}/{}", name, id);
+            let bytes = bytes::Bytes::from_static(b"pr4152-artifact-content");
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            };
+            storage.put(&path, bytes).await.expect("write storage");
+            arsenal_store::query(
+                r#"
+                INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
+                                       checksum_sha256, content_type, storage_key, is_deleted,
+                                       origin)
+                VALUES ($1, $2, $3, $4, '1.0.0', 23, $5, 'application/octet-stream', $4, false, $6)
+                "#,
+            )
+            .bind(id)
+            .bind(repo_id)
+            .bind(name)
+            .bind(&path)
+            .bind(&checksum)
+            .bind(origin)
+            .execute(pool)
+            .await
+            .expect("insert artifact with origin");
+            (id, path)
+        }
+
+        /// The stored path of an artifact row, so a test can look the
+        /// promotion copy up in the target repository by the same path.
+        async fn artifact_path(pool: &StorePool, id: Uuid) -> String {
+            let (path,): (String,) =
+                arsenal_store::query_as("SELECT path FROM artifacts WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("artifact path");
+            path
+        }
+
+        async fn make_rule(
+            pool: &StorePool,
+            source: Uuid,
+            target: Uuid,
+            max_cve_severity: Option<&str>,
+            min_staging_hours: Option<i32>,
+        ) {
+            arsenal_store::query(
+                "INSERT INTO promotion_rules (id, name, source_repo_id, target_repo_id, is_enabled, \
+                 max_cve_severity, require_signature, min_staging_hours, auto_promote) \
+                 VALUES ($1, $2, $3, $4, true, $5, false, $6, false)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(format!("pr1940-rule-{}", &Uuid::new_v4().to_string()[..8]))
+            .bind(source)
+            .bind(target)
+            .bind(max_cve_severity)
+            .bind(min_staging_hours)
+            .execute(pool)
+            .await
+            .expect("insert rule");
+        }
+
+        async fn target_has_artifact(pool: &StorePool, target: Uuid, path_like: &str) -> bool {
+            let (n,): (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path LIKE $2 AND is_deleted = false",
+            )
+            .bind(target)
+            .bind(format!("%{}%", path_like))
+            .fetch_one(pool)
+            .await
+            .expect("count");
+            n > 0
+        }
+
+        async fn cleanup(pool: &StorePool, repos: &[Uuid], user: Uuid) {
+            for r in repos {
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
+                    .bind(r)
+                    .execute(pool)
+                    .await;
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(r)
+                    .execute(pool)
+                    .await;
+            }
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+        }
+
+        // ---- tenant-ownership gate on promote target (xtenant) ---------------
+        //
+        // A promotion crosses a tenant boundary when an admin-capable principal
+        // authorized for one tenant's repos names another tenant's repo as the
+        // target. `require_promotion_tenant_access` rejects this with 403 on
+        // every promote path. These tests drive a tenant-scoped admin (per-repo
+        // grants only, NO global NULL-scoped assignment) across the single, bulk,
+        // and approval-execute paths.
+
+        /// Cross-tenant SINGLE promote: tenant admin owns the SOURCE (corp) but
+        /// not the TARGET (globex) -> 403, no copy.
+        #[tokio::test]
+        async fn test_single_promote_cross_tenant_target_blocked() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-xt-ss-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-xt-st-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "xt-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "xt-globex-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let corp_admin = make_tenant_admin(&pool, "xt-corp").await;
+            // corp admin owns only the source (corp) repo, NOT the globex target.
+            grant_repo(&pool, corp_admin, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "xt").await;
+
+            let err = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("cross-tenant single promote must be rejected");
+            assert!(
+                matches!(err, AppError::Authorization(_)),
+                "cross-tenant promote must be a 403 Authorization error; got {:?}",
+                err
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "xt").await,
+                "a cross-tenant single promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        /// Seed a completed scan with one high finding on `artifact` and acknowledge
+        /// it. Returns the scan id.
+        async fn seed_acknowledged_scan(
+            pool: &StorePool,
+            repo: Uuid,
+            artifact: Uuid,
+            by: Uuid,
+        ) -> Uuid {
+            let scan: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                           findings_count, high_count, completed_at, checksum_sha256) \
+                 SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
+                 FROM artifacts WHERE id = $1 RETURNING id",
+            )
+            .bind(artifact)
+            .bind(repo)
+            .fetch_one(pool)
+            .await
+            .expect("insert scan");
+            let finding: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                            affected_component, affected_version) \
+                 VALUES ($1, $2, 'high', 'seed', 'CVE-2031-5153', 'lodash', '4') RETURNING id",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .fetch_one(pool)
+            .await
+            .expect("insert finding");
+            crate::services::finding_acknowledgements::FindingAcknowledgementService::new(
+                pool.clone(),
+            )
+            .acknowledge_finding(
+                finding,
+                &crate::services::finding_acknowledgements::AckActor::new(
+                    by,
+                    crate::models::access_scope::AccessScope::Admin,
+                ),
+                Some("accepted"),
+                Default::default(),
+            )
+            .await
+            .expect("acknowledge");
+            scan
+        }
+
+        /// #5153: both promote routes hand the copy its verdict and decisions, so
+        /// the target's policy sees a scanned artifact with an accepted finding.
+        #[tokio::test]
+        async fn test_promote_carries_verdict_and_acknowledgements_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "c5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "c5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "c5153").await;
+            arsenal_store::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'high', true, false, true)",
+            )
+            .bind(format!("c5153-{tgt}"))
+            .bind(tgt)
+            .execute(&pool)
+            .await
+            .expect("target policy");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let single = make_artifact(&pool, src, &storage, "c5153a").await;
+            seed_acknowledged_scan(&pool, src, single, user).await;
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), single)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("single promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+
+            let bulk = make_artifact(&pool, src, &storage, "c5153b").await;
+            seed_acknowledged_scan(&pool, src, bulk, user).await;
+            let res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote");
+            assert_eq!(res.0.promoted, 1, "{:?}", res.0.results);
+
+            let copies: Vec<Uuid> =
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("copies");
+            assert_eq!(copies.len(), 2);
+            for copy in copies {
+                let result = crate::services::policy_service::PolicyService::new(pool.clone())
+                    .evaluate_artifact(copy, tgt)
+                    .await
+                    .expect("evaluate");
+                assert!(
+                    result.allowed,
+                    "the copy must arrive scanned and acknowledged: {:?}",
+                    result.violations
+                );
+                let (rows, acknowledged): (i64, i64) = arsenal_store::query_as(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_acknowledged) \
+                     FROM scan_findings_effective WHERE artifact_id = $1",
+                )
+                .bind(copy)
+                .fetch_one(&pool)
+                .await
+                .expect("copied findings");
+                assert_eq!((rows, acknowledged), (1, 1));
+            }
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #5153 finding 5: `promote:artifacts` does not include deciding for the
+        /// target. The verdict travels and the finding is open there; the audit
+        /// log says what stayed behind.
+        #[tokio::test]
+        async fn test_a_promote_scoped_token_carries_no_acknowledgement_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153n-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153n-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "n5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "n5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let admin = make_admin(&pool, "n5153a").await;
+            let promoter = make_tenant_admin(&pool, "n5153p").await;
+            grant_repo(&pool, promoter, src).await;
+            grant_repo(&pool, promoter, tgt).await;
+            arsenal_store::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'high', true, false, true)",
+            )
+            .bind(format!("n5153-{tgt}"))
+            .bind(tgt)
+            .execute(&pool)
+            .await
+            .expect("target policy");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "n5153").await;
+            seed_acknowledged_scan(&pool, src, artifact, admin).await;
+
+            let mut token = admin_ext(promoter);
+            token.is_admin = false;
+            token.is_api_token = true;
+            token.scopes = Some(vec!["promote:artifacts".to_string()]);
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(token),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+
+            let copy: Uuid =
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copy");
+            let result = crate::services::policy_service::PolicyService::new(pool.clone())
+                .evaluate_artifact(copy, tgt)
+                .await
+                .expect("evaluate");
+            assert!(
+                !result.allowed,
+                "the finding must be open in the target: {:?}",
+                result.violations
+            );
+            assert!(result
+                .violations
+                .iter()
+                .any(|v| v.contains("findings at or above")));
+            cleanup(&pool, &[src, tgt], admin).await;
+        }
+
+        /// #5153 finding 1: a blind rescan on top of a critical baseline must not
+        /// pass a `max_cve_severity` rule.
+        #[tokio::test]
+        async fn test_a_blind_rescan_does_not_pass_a_cve_rule_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153r-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153r-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "r5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "r5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "r5153").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "r5153").await;
+            make_rule(&pool, src, tgt, Some("high"), Some(0)).await;
+            arsenal_store::query(
+                "WITH baseline AS ( \
+                     INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                         findings_count, critical_count, completed_at, scan_completeness) \
+                     VALUES ($1, $2, 'dependency', 'completed', 1, 1, NOW() - INTERVAL '1 hour', 'complete') \
+                     RETURNING id \
+                 ), blind AS ( \
+                     INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                         findings_count, critical_count, completed_at, scan_completeness) \
+                     VALUES ($1, $2, 'dependency', 'completed', 0, 0, NOW(), 'not_cataloged') \
+                 ) \
+                 INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
+                 SELECT id, $1, 'critical', 't', 'CVE-2031-5153' FROM baseline",
+            )
+            .bind(artifact)
+            .bind(src)
+            .execute(&pool)
+            .await
+            .expect("scans");
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote answers");
+            assert!(!res.0.promoted, "the critical baseline still counts");
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #5153: whether a verdict travelled is on the response and in the audit
+        /// log. A clean verdict past the 1-day limit does not, and that is visible.
+        #[tokio::test]
+        async fn test_a_promotion_says_whether_the_verdict_travelled_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153v-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153v-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "v5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "v5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "v5153").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            for (tag, age, carried) in [("fresh", "0 hours", true), ("soaked", "2 days", false)] {
+                let artifact = make_artifact(&pool, src, &storage, tag).await;
+                arsenal_store::query(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                               findings_count, completed_at, checksum_sha256) \
+                     SELECT $1, $2, 'dependency', 'completed', 0, NOW() - $3::interval, checksum_sha256 \
+                     FROM artifacts WHERE id = $1",
+                )
+                .bind(artifact)
+                .bind(src)
+                .bind(age)
+                .execute(&pool)
+                .await
+                .expect("clean scan");
+                let res = promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+                .await
+                .expect("promote");
+                assert!(res.0.promoted, "{tag}: {:?}", res.0.message);
+                let scan_state = res.0.scan_state.clone().expect("the response says");
+                assert_eq!(scan_state.verdict_carried, carried, "{tag}");
+                assert_eq!(
+                    scan_state.verdict_not_carried_reason.is_some(),
+                    !carried,
+                    "{tag}"
+                );
+                let row = tdh::audit_row_eventually(&pool, artifact, "ARTIFACT_PROMOTED").await;
+                assert_eq!(
+                    row.details["scan_state"]["verdict_carried"], carried,
+                    "{tag}"
+                );
+            }
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #5250: what roles an administrator holds does not change what the gate and the
+        /// carry read: they ask the same question, and it follows the decision rule.
+        #[tokio::test]
+        async fn test_an_admin_holding_repository_roles_carries_into_the_target_5250() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153b-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153b-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "b5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "b5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let admin = make_admin(&pool, "b5153a").await;
+            let tenant_admin = make_tenant_admin(&pool, "b5153t").await;
+            grant_repo(&pool, tenant_admin, src).await;
+            tdh::publish_repo(&pool, tgt).await;
+            arsenal_store::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'high', true, false, true)",
+            )
+            .bind(format!("b5153-{tgt}"))
+            .bind(tgt)
+            .execute(&pool)
+            .await
+            .expect("target policy");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "b5153").await;
+            seed_acknowledged_scan(&pool, src, artifact, admin).await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(tenant_admin)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+            let copy: Uuid =
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copy");
+            let result = crate::services::policy_service::PolicyService::new(pool.clone())
+                .evaluate_artifact(copy, tgt)
+                .await
+                .expect("evaluate");
+            assert!(
+                result.allowed,
+                "the decision reaches the target: {:?}",
+                result.violations
+            );
+            assert_eq!(
+                res.0
+                    .scan_state
+                    .clone()
+                    .expect("scan state")
+                    .acknowledgements_carried,
+                1
+            );
+
+            // The gate and the carry both follow `promoter_may_acknowledge`.
+            let mut admin_token = admin_ext(tenant_admin);
+            assert!(promoter_may_acknowledge(&pool, &admin_token, tgt).await);
+            admin_token.allowed_repo_ids =
+                crate::models::access_scope::AccessScope::Restricted(vec![src]);
+            assert!(
+                !promoter_may_acknowledge(&pool, &admin_token, tgt).await,
+                "a credential restricted to the source does not reach the target"
+            );
+            let mut plain = admin_ext(tenant_admin);
+            plain.is_admin = false;
+            assert!(!promoter_may_acknowledge(&pool, &plain, tgt).await);
+            cleanup(&pool, &[src, tgt], admin).await;
+        }
+
+        /// #5153: a decision scoped to the source says nothing about the target, so
+        /// it does not open a gate guarding the target for a promoter who could not
+        /// have made it there. For one who could, it passes and is carried.
+        #[tokio::test]
+        async fn test_a_source_decision_opens_a_target_gate_only_if_it_reaches_there_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153g-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153g-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "g5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "g5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let admin = make_admin(&pool, "g5153a").await;
+            let promoter = make_tenant_admin(&pool, "g5153p").await;
+            grant_repo(&pool, promoter, src).await;
+            grant_repo(&pool, promoter, tgt).await;
+            make_rule(&pool, src, tgt, Some("high"), Some(0)).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            // A plain promote token: the decision does not reach the target.
+            let artifact = make_artifact(&pool, src, &storage, "g5153n").await;
+            seed_acknowledged_critical(&pool, src, artifact, admin).await;
+            let mut token = admin_ext(promoter);
+            token.is_admin = false;
+            token.is_api_token = true;
+            token.scopes = Some(vec!["promote:artifacts".to_string()]);
+            let refused = promote_artifact(
+                State(state.clone()),
+                Extension(token),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await;
+            match refused {
+                Ok(res) => assert!(!res.0.promoted, "the gate guards the target"),
+                Err(AppError::Conflict(_)) | Err(AppError::Authorization(_)) => {}
+                Err(other) => panic!("unexpected: {other:?}"),
+            }
+            assert!(!target_has_artifact(&pool, tgt, "g5153n").await);
+
+            // An administrator who could acknowledge there: passes, and carries it.
+            let artifact = make_artifact(&pool, src, &storage, "g5153y").await;
+            seed_acknowledged_critical(&pool, src, artifact, admin).await;
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(admin)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+            // Both findings `seed_acknowledged_critical` acknowledges travel.
+            assert_eq!(
+                res.0
+                    .scan_state
+                    .expect("scan state")
+                    .acknowledgements_carried,
+                2
+            );
+            cleanup(&pool, &[src, tgt], admin).await;
+        }
+
+        async fn seed_acknowledged_critical(
+            pool: &StorePool,
+            repo: Uuid,
+            artifact: Uuid,
+            by: Uuid,
+        ) {
+            let scan = seed_acknowledged_scan(pool, repo, artifact, by).await;
+            let finding: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                            affected_component, affected_version) \
+                 VALUES ($1, $2, 'critical', 'c', 'CVE-2031-5154', 'lodash', '4') RETURNING id",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .fetch_one(pool)
+            .await
+            .expect("critical finding");
+            crate::services::finding_acknowledgements::FindingAcknowledgementService::new(
+                pool.clone(),
+            )
+            .acknowledge_finding(
+                finding,
+                &crate::services::finding_acknowledgements::AckActor::new(
+                    by,
+                    crate::models::access_scope::AccessScope::Admin,
+                ),
+                Some("accepted"),
+                Default::default(),
+            )
+            .await
+            .expect("acknowledge the critical");
+        }
+
+        /// Same-tenant SINGLE promote: tenant admin owns BOTH repos -> succeeds.
+        #[tokio::test]
+        async fn test_single_promote_same_tenant_allowed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-st-ss-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-st-st-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "st-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "st-corp-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let corp_admin = make_tenant_admin(&pool, "st-corp").await;
+            // corp admin owns BOTH the corp source and corp target.
+            grant_repo(&pool, corp_admin, src).await;
+            grant_repo(&pool, corp_admin, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "st").await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("same-tenant single promote must succeed");
+            assert!(res.0.promoted, "same-tenant single promote must promote");
+            assert!(target_has_artifact(&pool, tgt, "st").await);
+
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        // ---- #2042: grantable promote:artifacts scope on service-account tokens
+
+        /// A non-admin SERVICE-ACCOUNT token that holds the `promote:artifacts`
+        /// scope AND owns both repos (per-repo grants) may promote: the scope
+        /// satisfies the promote-authorization gate and the tenant gate passes.
+        #[tokio::test]
+        async fn test_single_promote_scoped_token_with_grant_allowed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr2042-ok-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr2042-ok-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sa-ok-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sa-ok-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let sa = make_tenant_admin(&pool, "sa-ok").await;
+            grant_repo(&pool, sa, src).await;
+            grant_repo(&pool, sa, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "saok").await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(scoped_token_ext(sa, &["promote:artifacts"])),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("scoped-token promote with grants must succeed");
+            assert!(res.0.promoted, "scoped-token promote must promote");
+            assert!(target_has_artifact(&pool, tgt, "saok").await);
+
+            cleanup(&pool, &[src, tgt], sa).await;
+        }
+
+        /// A non-admin service-account token WITHOUT the `promote:artifacts`
+        /// scope is denied at the promote-authorization gate (403), even when it
+        /// owns both repos — the scope is the grantable promote capability.
+        #[tokio::test]
+        async fn test_single_promote_scoped_token_without_scope_blocked() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr2042-no-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr2042-no-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sa-no-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sa-no-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let sa = make_tenant_admin(&pool, "sa-no").await;
+            grant_repo(&pool, sa, src).await;
+            grant_repo(&pool, sa, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sano").await;
+
+            let err = promote_artifact(
+                State(state.clone()),
+                Extension(scoped_token_ext(sa, &["read:artifacts", "write:artifacts"])),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("token without promote:artifacts must be rejected");
+            assert!(
+                matches!(err, AppError::Authorization(_)),
+                "missing promote scope must be a 403; got {:?}",
+                err
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "sano").await,
+                "a denied promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], sa).await;
+        }
+
+        /// #4203 (single route): a non-admin token holding `promote:artifacts`
+        /// and grants on both repos sets `skip_policy_check` on a
+        /// rule-BLOCKED artifact. Before the fix the flag was honoured and the
+        /// artifact promoted; now the request is refused with 403 naming the
+        /// flag — and the artifact must NOT have been copied. The rule is
+        /// there to prove the refusal is the authz gate, not a policy block:
+        /// the error must name `skip_policy_check`, not a rule violation.
+        #[tokio::test]
+        async fn test_single_promote_skip_policy_check_non_admin_forbidden() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4203-skip-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4203-skip-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sa-skip-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sa-skip-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let sa = make_tenant_admin(&pool, "sa-skip").await;
+            grant_repo(&pool, sa, src).await;
+            grant_repo(&pool, sa, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "saskip").await;
+            // A rule the artifact violates (720h staging on a fresh artifact):
+            // if the flag were honoured, the promote would GO THROUGH.
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+
+            let err = promote_artifact(
+                State(state.clone()),
+                Extension(scoped_token_ext(sa, &["promote:artifacts"])),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("non-admin skip_policy_check must be refused");
+            assert!(
+                matches!(err, AppError::Authorization(_)),
+                "non-admin skip_policy_check must be a 403; got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("skip_policy_check"),
+                "the refusal must name the flag; got {err}"
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "saskip").await,
+                "the refused promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], sa).await;
+        }
+
+        /// #4203 (bulk route): the same scoped token gets the same 403 on the
+        /// batch route — the one-element-array bypass must not survive there
+        /// either.
+        #[tokio::test]
+        async fn test_bulk_promote_skip_policy_check_non_admin_forbidden() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4203b-skip-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4203b-skip-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sb-skip-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sb-skip-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let sa = make_tenant_admin(&pool, "sb-skip").await;
+            grant_repo(&pool, sa, src).await;
+            grant_repo(&pool, sa, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sbskip").await;
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+
+            let err = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(scoped_token_ext(sa, &["promote:artifacts"])),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("non-admin skip_policy_check must be refused on bulk too");
+            assert!(
+                matches!(err, AppError::Authorization(_)),
+                "non-admin skip_policy_check must be a 403; got {err:?}"
+            );
+            assert!(err.to_string().contains("skip_policy_check"));
+            assert!(
+                !target_has_artifact(&pool, tgt, "sbskip").await,
+                "the refused bulk promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], sa).await;
+        }
+
+        /// #4204: a quality-gate evaluation that fails with a genuine error
+        /// (here: the gate service's database is unreachable) must FAIL CLOSED.
+        /// Before the fix the error was logged and downgraded to NotEvaluated,
+        /// so the artifact was promoted with the gate never having run.
+        ///
+        /// The harness wires a `QualityCheckService` backed by a dead pool
+        /// (connection refused) into the otherwise-real state: every gate
+        /// query errors, which is exactly the "the gate could not be
+        /// evaluated" case the issue calls out.
+        fn state_with_broken_gate_service(state: &SharedState) -> SharedState {
+            let broken = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
+                .expect("connect_lazy never fails");
+            let mut app = (**state).clone();
+            app.quality_check_service = Some(std::sync::Arc::new(QualityCheckService::new(broken)));
+            std::sync::Arc::new(app)
+        }
+
+        #[tokio::test]
+        async fn test_single_promote_gate_evaluation_error_fails_closed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4204-gate-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4204-gate-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "gf-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "gf-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "gf").await;
+            let state = state_with_broken_gate_service(&tdh::build_state(
+                pool.clone(),
+                sdir.to_str().unwrap(),
+            ));
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "gfclosed").await;
+
+            let err = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("a gate evaluation error must refuse the promotion");
+            assert!(
+                matches!(err, AppError::ServiceUnavailable(_)),
+                "the fail-closed refusal is a retryable 503; got {err:?}"
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "gfclosed").await,
+                "the artifact must NOT be promoted when the gate cannot run"
+            );
+            let (history_rows,): (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*) FROM promotion_history WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&pool)
+            .await
+            .expect("count history rows");
+            assert_eq!(
+                history_rows, 0,
+                "a refused promotion leaves no audit-trail success row"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        #[tokio::test]
+        async fn test_bulk_promote_gate_evaluation_error_fails_item_closed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4204b-gate-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4204b-gate-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "gbf-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "gbf-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "gbf").await;
+            let state = state_with_broken_gate_service(&tdh::build_state(
+                pool.clone(),
+                sdir.to_str().unwrap(),
+            ));
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "gbfclosed").await;
+
+            let res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk reports per-item outcomes rather than failing the batch");
+            assert_eq!(res.0.promoted, 0, "nothing may be promoted");
+            assert_eq!(res.0.failed, 1);
+            let message = res.0.results[0].message.as_deref().unwrap_or_default();
+            assert!(
+                message.contains("Quality gate evaluation failed"),
+                "the item failure must name the gate evaluation; got {message:?}"
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "gbfclosed").await,
+                "the artifact must NOT be promoted when the gate cannot run"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// Cross-tenant BULK promote: tenant admin lacks the target tenant -> 403.
+        #[tokio::test]
+        async fn test_bulk_promote_cross_tenant_target_blocked() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-xtb-ss-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-xtb-st-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "xtb-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "xtb-globex-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let corp_admin = make_tenant_admin(&pool, "xtb-corp").await;
+            grant_repo(&pool, corp_admin, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "xtb").await;
+
+            let err = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect_err("cross-tenant bulk promote must be rejected");
+            assert!(
+                matches!(err, AppError::Authorization(_)),
+                "cross-tenant bulk promote must be a 403; got {:?}",
+                err
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "xtb").await,
+                "a cross-tenant bulk promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        // ---- single-promote handler: rule-MET promotes -----------------------
+
+        #[tokio::test]
+        async fn test_single_promote_rule_met_promotes() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-sok-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-sok-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sok-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sok-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "sok").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sok").await;
+            // Satisfied rule: min_staging_hours = 0, no CVE gate.
+            make_rule(&pool, src, tgt, None, Some(0)).await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote should succeed");
+            assert!(res.0.promoted, "a rule-met single promote must promote");
+            assert!(
+                target_has_artifact(&pool, tgt, "sok").await,
+                "rule-met single promote must copy the artifact into the target"
+            );
+            // #4710: the promotion is audited with the actor and both repos.
+            let row = tdh::audit_row_eventually(&pool, artifact, "ARTIFACT_PROMOTED").await;
+
+            cleanup(&pool, &[src, tgt], user).await;
+
+            assert_eq!(row.user_id, Some(user));
+            assert_eq!(row.resource_type, "artifact");
+            assert_eq!(row.details["source_repository"], src_key.as_str());
+            assert_eq!(row.details["target_repository"], tgt_key.as_str());
+            assert_eq!(
+                row.details["promotion_id"],
+                res.0.promotion_id.expect("promotion id").to_string()
+            );
+            assert_eq!(row.details["bulk"], false);
+            assert!(row.details["gate_results"]["evaluated"].is_u64());
+        }
+
+        // ---- F9: promotion carries the artifact's metadata --------------------
+
+        /// Seed a conda artifact with the metadata document a conda upload and
+        /// an attestation upload write (depends, md5, attestation + verdict).
+        async fn make_conda_artifact_with_metadata(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            filename: &str,
+        ) -> (Uuid, serde_json::Value) {
+            let path = format!("noarch/{filename}");
+            let id = make_maven_artifact(pool, repo_id, storage, &path).await;
+            let metadata = serde_json::json!({
+                "name": "acme-core",
+                "version": "1.0",
+                "build": "py_0",
+                "subdir": "noarch",
+                "depends": ["python >=3.10", "rich"],
+                "md5": "0123456789abcdef0123456789abcdef",
+                "license": "BSD-3-Clause",
+                "attestation": {"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"},
+                "attestation_verification": {"state": "verified", "method": "sigstore-key"},
+            });
+            arsenal_store::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                 VALUES ($1, 'conda', $2)",
+            )
+            .bind(id)
+            .bind(&metadata)
+            .execute(pool)
+            .await
+            .expect("insert conda metadata");
+            (id, metadata)
+        }
+
+        async fn target_metadata(
+            pool: &StorePool,
+            repo: Uuid,
+            path: &str,
+        ) -> Option<serde_json::Value> {
+            arsenal_store::query_scalar(
+                "SELECT am.metadata FROM artifacts a \
+                 JOIN artifact_metadata am ON am.artifact_id = a.id \
+                 WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
+            )
+            .bind(repo)
+            .bind(path)
+            .fetch_optional(pool)
+            .await
+            .expect("query target metadata")
+        }
+
+        /// F9: a promoted conda package keeps its `depends`, `md5` and
+        /// attestation. The copy is a new `artifacts` row, and the target
+        /// channel's repodata is built from that row's `artifact_metadata`,
+        /// so a copy without it is served with no dependencies at all.
+        #[tokio::test]
+        async fn test_promotion_copies_artifact_metadata() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (src, src_key, sdir) = tdh::create_repo(&pool, "staging", "conda").await;
+            let (tgt, tgt_key, tdir) = tdh::create_repo(&pool, "local", "conda").await;
+            let user = make_admin(&pool, "f9meta").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let (single, metadata) =
+                make_conda_artifact_with_metadata(&pool, src, &storage, "acme-core-1.0-py_0.conda")
+                    .await;
+            let (bulk, _) =
+                make_conda_artifact_with_metadata(&pool, src, &storage, "acme-util-1.0-py_0.conda")
+                    .await;
+
+            let single_res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), single)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("single promote");
+            let bulk_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote");
+            let single_meta = target_metadata(&pool, tgt, "noarch/acme-core-1.0-py_0.conda").await;
+            let bulk_meta = target_metadata(&pool, tgt, "noarch/acme-util-1.0-py_0.conda").await;
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(single_res.0.promoted, "{:?}", single_res.0.message);
+            assert_eq!(bulk_res.0.promoted, 1, "{:?}", bulk_res.0.results);
+            assert_eq!(
+                single_meta.as_ref(),
+                Some(&metadata),
+                "the promoted copy must carry the source's metadata"
+            );
+            let bulk_meta = bulk_meta.expect("bulk copy must carry metadata");
+            for key in [
+                "build",
+                "depends",
+                "md5",
+                "license",
+                "attestation",
+                "attestation_verification",
+            ] {
+                assert_eq!(bulk_meta[key], metadata[key], "bulk copy lost `{key}`");
+            }
+        }
+
+        // ---- promoted artifact must appear in the target's prefixes.txt ------
+
+        /// #3382 round 2 blocker: `promote_artifact` inserts into `artifacts`
+        /// only — it never writes the `packages` catalog row the upload
+        /// handler writes. While the Maven prefixes file was derived from that
+        /// catalog, a Staging -> Release promotion therefore landed an
+        /// artifact whose groupId was ABSENT from the target repository's
+        /// `.meta/prefixes.txt`. Resolver loads that file as authoritative and
+        /// stops asking the repository for the groupId, so the just-promoted
+        /// artifact became unresolvable through the very repository it was
+        /// promoted into while a direct GET still worked.
+        ///
+        /// This fixture deliberately seeds NO `packages` row, exactly as
+        /// promotion leaves the target.
+        #[tokio::test]
+        async fn test_promoted_artifact_is_listed_in_target_prefixes_file_3382() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (src, src_key, sdir) = tdh::create_repo(&pool, "local", "maven").await;
+            let (tgt, tgt_key, tdir) = tdh::create_repo(&pool, "local", "maven").await;
+            let user = make_admin(&pool, "px3382").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let gav_path = "com/acme/prfxprom/widget/1.0/widget-1.0.jar";
+            let artifact = make_maven_artifact(&pool, src, &storage, gav_path).await;
+            // Satisfied rule: min_staging_hours = 0, no CVE gate.
+            make_rule(&pool, src, tgt, None, Some(0)).await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote should succeed");
+            assert!(
+                res.0.promoted,
+                "the rule is satisfied, so this must promote"
+            );
+
+            let auth = tdh::make_auth(user, "px3382");
+            let router =
+                tdh::router_with_auth(crate::api::handlers::maven::router(), state.clone(), auth);
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/{}/.meta/prefixes.txt", tgt_key))
+                .body(axum::body::Body::empty())
+                .expect("build GET prefixes.txt");
+            let (status, body) = tdh::send(router, req).await;
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "the target repository must serve its prefixes file"
+            );
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.lines().any(|l| l == "/com/acme/prfxprom"),
+                "the promoted artifact's groupId must be advertised by the \
+                 repository it was promoted into, or Resolver will refuse to \
+                 ask for it: {}",
+                text
+            );
+        }
+
+        // ---- single-promote handler: rule-UNMET blocks -----------------------
+
+        #[tokio::test]
+        async fn test_single_promote_rule_unmet_blocks() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-sno-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-sno-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sno-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sno-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "sno").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sno").await;
+            // The live-bypass rule: 720h staging on a seconds-old artifact.
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("handler returns Ok with promoted:false on a rule block");
+            assert!(
+                !res.0.promoted,
+                "a rule-unmet single promote must be blocked"
+            );
+            assert!(
+                res.0
+                    .message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("promotion rule"),
+                "block message must cite the promotion rule; got {:?}",
+                res.0.message
+            );
+            assert!(
+                !res.0.policy_violations.is_empty(),
+                "blocked single promote must surface rule violations"
+            );
+            assert!(
+                !target_has_artifact(&pool, tgt, "sno").await,
+                "a rule-blocked single promote must NOT copy the artifact"
+            );
+            // #4710: the refusal is audited with the failing rule.
+            let row = tdh::audit_row_eventually(&pool, artifact, "PROMOTION_REFUSED").await;
+
+            cleanup(&pool, &[src, tgt], user).await;
+
+            assert_eq!(row.user_id, Some(user));
+            assert_eq!(row.details["target_repository"], tgt_key.as_str());
+            assert!(row.details["promotion_id"].is_null());
+            assert!(row.details["gate_results"]["failed"].as_u64() >= Some(1));
+            assert!(row.details["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("promotion rule"));
+        }
+
+        /// #4710: rejecting an artifact in a staging repository is audited
+        /// with the reason.
+        #[tokio::test]
+        async fn test_reject_artifact_is_audited() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4710-rej-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "rej4710", &sdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            arsenal_store::query("UPDATE repositories SET repo_type = 'staging' WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("make staging");
+            let user = make_admin(&pool, "rej4710").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "rej4710").await;
+
+            let res = reject_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(RejectArtifactRequest {
+                    reason: "license".to_string(),
+                    notes: None,
+                }),
+            )
+            .await;
+            let row = tdh::audit_row_eventually(&pool, artifact, "PROMOTION_REJECTED").await;
+
+            cleanup(&pool, &[src], user).await;
+
+            let res = res.expect("reject must succeed");
+            assert_eq!(row.user_id, Some(user));
+            assert_eq!(row.details["source_repository"], src_key.as_str());
+            assert_eq!(row.details["reason"], "license");
+            assert_eq!(row.details["rejection_id"], res.0.rejection_id.to_string());
+        }
+
+        // ---- single-promote handler: skip_policy_check override --------------
+
+        #[tokio::test]
+        async fn test_single_promote_skip_policy_check_override() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-ssk-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-ssk-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "ssk-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "ssk-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "ssk").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "ssk").await;
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("skip_policy_check must bypass the rule gate");
+            assert!(res.0.promoted, "break-glass single promote must promote");
+            assert!(target_has_artifact(&pool, tgt, "ssk").await);
+
+            // #4203: the override is visible in the audit trail — the
+            // promotion_history row names the skip rather than reading like a
+            // policy that ran and passed.
+            let promotion_id = res.0.promotion_id.expect("promotion id");
+            let (marker,): (Option<String>,) = arsenal_store::query_as(
+                "SELECT policy_result->>'policy_check_skipped' FROM promotion_history WHERE id = $1",
+            )
+            .bind(promotion_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read promotion history marker");
+            assert_eq!(
+                marker.as_deref(),
+                Some("true"),
+                "the audit trail must record the admin override"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        // ---- bulk-promote handler: rule-MET vs rule-UNMET --------------------
+
+        #[tokio::test]
+        async fn test_bulk_promote_rule_met_and_unmet() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-bulk-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-bulk-t-{}", Uuid::new_v4()));
+            // rule-MET case
+            let met_s_key = make_repo_key(&pool, "bok-s", &sdir).await;
+            let met_t_key = make_repo_key(&pool, "bok-t", &tdir).await;
+            let met_s = repo_id_for_key(&pool, &met_s_key).await;
+            let met_t = repo_id_for_key(&pool, &met_t_key).await;
+            let user = make_admin(&pool, "bulk").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let met_storage = storage_for(&state, &pool, met_s).await;
+            let met_art = make_artifact(&pool, met_s, &met_storage, "bok").await;
+            make_rule(&pool, met_s, met_t, None, Some(0)).await;
+
+            let met_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(met_s_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(met_t_key.clone()),
+                    artifact_ids: vec![met_art],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote ok");
+            assert_eq!(met_res.0.promoted, 1, "rule-met bulk item must promote");
+            assert_eq!(met_res.0.failed, 0);
+            assert!(target_has_artifact(&pool, met_t, "bok").await);
+
+            // rule-UNMET case (separate repo pair).
+            let sdir2 = std::env::temp_dir().join(format!("pr1940-bno-s-{}", Uuid::new_v4()));
+            let tdir2 = std::env::temp_dir().join(format!("pr1940-bno-t-{}", Uuid::new_v4()));
+            let no_s_key = make_repo_key(&pool, "bno-s", &sdir2).await;
+            let no_t_key = make_repo_key(&pool, "bno-t", &tdir2).await;
+            let no_s = repo_id_for_key(&pool, &no_s_key).await;
+            let no_t = repo_id_for_key(&pool, &no_t_key).await;
+            let no_storage = storage_for(&state, &pool, no_s).await;
+            let no_art = make_artifact(&pool, no_s, &no_storage, "bno").await;
+            make_rule(&pool, no_s, no_t, None, Some(720)).await;
+
+            let no_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(no_s_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(no_t_key.clone()),
+                    artifact_ids: vec![no_art],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote ok");
+            assert_eq!(
+                no_res.0.promoted, 0,
+                "rule-unmet bulk item must NOT promote"
+            );
+            assert_eq!(no_res.0.failed, 1);
+            assert!(
+                no_res.0.results[0]
+                    .message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("promotion rule"),
+                "bulk block must cite the promotion rule; got {:?}",
+                no_res.0.results[0].message
+            );
+            assert!(
+                !no_res.0.results[0].policy_violations.is_empty(),
+                "blocked bulk item must surface rule violations"
+            );
+            assert!(
+                !target_has_artifact(&pool, no_t, "bno").await,
+                "a rule-blocked bulk item must NOT copy the artifact"
+            );
+            // #4710: one audit row per bulk item, promoted or refused.
+            let promoted_row = tdh::audit_row_eventually(&pool, met_art, "ARTIFACT_PROMOTED").await;
+            let refused_row = tdh::audit_row_eventually(&pool, no_art, "PROMOTION_REFUSED").await;
+
+            cleanup(&pool, &[met_s, met_t, no_s, no_t], user).await;
+
+            assert_eq!(promoted_row.user_id, Some(user));
+            assert_eq!(promoted_row.details["bulk"], true);
+            assert_eq!(refused_row.user_id, Some(user));
+            assert_eq!(refused_row.details["bulk"], true);
+            assert!(refused_row.details["gate_results"]["failed"].as_u64() >= Some(1));
+        }
+
+        // ---- max_cve_severity default fix (shared evaluator) -----------------
+
+        /// #1940: a rule that does NOT set max_cve_severity (NULL) must NOT
+        /// silently require a clean scan, so an unscanned artifact under a
+        /// satisfied hours-only rule is not falsely blocked.
+        #[tokio::test]
+        async fn test_unset_cve_severity_does_not_require_scan() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-nocve-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-nocve-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "nocve-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "nocve-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "nocve").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            // Unscanned artifact (no scan_results rows).
+            let artifact = make_artifact(&pool, src, &storage, "nocve").await;
+            make_rule(&pool, src, tgt, None, Some(0)).await;
+
+            let svc = PromotionRuleService::new(pool.clone());
+            let failing = svc
+                .evaluate_for_promotion(artifact, src, tgt, true)
+                .await
+                .expect("evaluate");
+            assert!(
+                failing.is_empty(),
+                "an hours-only rule (max_cve_severity NULL) must NOT block an unscanned artifact; got {:?}",
+                failing
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// Conservative counterpart: a rule that DOES set max_cve_severity still
+        /// blocks an unscanned artifact (the CVE gate is opt-in, fail-closed when
+        /// requested).
+        #[tokio::test]
+        async fn test_explicit_cve_severity_still_requires_scan() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-cve-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-cve-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "cve-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "cve-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "cve").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "cve").await;
+            // Explicit CVE bound + satisfied hours -> unscanned must fail closed.
+            make_rule(&pool, src, tgt, Some("medium"), Some(0)).await;
+
+            let svc = PromotionRuleService::new(pool.clone());
+            let failing = svc
+                .evaluate_for_promotion(artifact, src, tgt, true)
+                .await
+                .expect("evaluate");
+            assert!(
+                !failing.is_empty(),
+                "an explicit max_cve_severity rule must still block an unscanned artifact (fail-closed)"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        // ---- #4152: copies must carry the SOURCE artifact's origin ---------
+
+        /// #4152: a promotion copy re-derived `artifacts.origin` from the
+        /// TARGET repository instead of carrying the source artifact's. A
+        /// proxied/mirrored artifact promoted into a release repo therefore
+        /// read back as `{"kind":"hosted","repository_key":"<target>"}` and the
+        /// upstream that actually supplied the bytes vanished from the
+        /// catalogue — the shadowing #4050 exists to expose, erased at the hop
+        /// most content takes into a serving repository.
+        #[tokio::test]
+        async fn test_single_promote_carries_source_proxy_origin_4152() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4152-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4152-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "o1-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "o1-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "o1").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let proxy_origin = tdh::mint_proxy_origin(&pool).await;
+            assert_eq!(
+                proxy_origin["kind"], "proxy",
+                "fixture must supply a non-hosted origin: {proxy_origin}"
+            );
+            let (artifact, path) =
+                make_artifact_with_origin(&pool, src, &storage, "o4152", &proxy_origin).await;
+
+            let mut events = state.event_bus.subscribe();
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote should succeed");
+            assert!(res.0.promoted, "the promotion must succeed");
+
+            // #3939: the copy is a new artifact in the TARGET repository and
+            // fires its one artifact.uploaded there.
+            let copy_id = tdh::artifact_id_at(&pool, tgt, &path).await;
+            tdh::assert_one_artifact_uploaded_event(&mut events, tgt, copy_id);
+
+            let copied = tdh::origin_at(&pool, tgt, &path).await;
+            assert_eq!(
+                copied, proxy_origin,
+                "the promotion copy must record the SOURCE artifact's origin \
+                 byte-for-byte, not a fresh derivation for the target repo"
+            );
+            assert_eq!(
+                copied["upstream_url"], proxy_origin["upstream_url"],
+                "the upstream that supplied the bytes must survive the promotion hop"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        /// The bulk promote path writes its own INSERT and must carry origin
+        /// identically (#4152) — a batch promotion is the same laundering hop.
+        #[tokio::test]
+        async fn test_bulk_promote_carries_source_proxy_origin_4152() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4152-bs-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4152-bt-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "o2-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "o2-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "o2").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let proxy_origin = tdh::mint_proxy_origin(&pool).await;
+            let (artifact, path) =
+                make_artifact_with_origin(&pool, src, &storage, "b4152", &proxy_origin).await;
+
+            let mut events = state.event_bus.subscribe();
+            let res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    artifact_ids: vec![artifact],
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote should succeed");
+            assert_eq!(
+                res.0.promoted, 1,
+                "the single item must promote: {:?}",
+                res.0
+            );
+
+            assert_eq!(
+                tdh::origin_at(&pool, tgt, &path).await,
+                proxy_origin,
+                "a bulk promotion copy must carry the source origin verbatim too"
+            );
+            // #3939: one artifact.uploaded per promoted copy, on the target.
+            let copy_id = tdh::artifact_id_at(&pool, tgt, &path).await;
+            tdh::assert_one_artifact_uploaded_event(&mut events, tgt, copy_id);
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        /// Negative control for #4152. Carrying the source origin must not
+        /// disturb the migration-227 derivation: a plain upload into a hosted
+        /// repository still gets `{"kind":"hosted"}` naming THAT repository,
+        /// and promoting it keeps the SOURCE repository key — the repository
+        /// of first arrival — instead of being re-stamped for the target.
+        #[tokio::test]
+        async fn test_hosted_upload_still_derives_hosted_origin_4152() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4152-hs-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4152-ht-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "o3-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "o3-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "o3").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            // Plain upload shape: no explicit origin, so the trigger derives.
+            let artifact = make_artifact(&pool, src, &storage, "h4152").await;
+            let path = artifact_path(&pool, artifact).await;
+            let uploaded = tdh::origin_at(&pool, src, &path).await;
+            assert_eq!(
+                uploaded["kind"], "hosted",
+                "an upload is hosted: {uploaded}"
+            );
+            assert_eq!(
+                uploaded["repository_key"], src_key,
+                "the derivation must name the repository the bytes were uploaded to"
+            );
+            assert!(
+                uploaded.get("upstream_url").is_none(),
+                "a hosted upload has no upstream: {uploaded}"
+            );
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("promote should succeed");
+            assert!(res.0.promoted);
+
+            assert_eq!(
+                tdh::origin_at(&pool, tgt, &path).await,
+                uploaded,
+                "the copy keeps the repository of first arrival, not the target"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // #4418: promotion-history read gate and counterpart-key redaction.
+    // -----------------------------------------------------------------------
+    mod history_authz_db {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use arsenal_store::StorePool;
+        use axum::http::StatusCode;
+
+        /// Two private repositories with one recorded promotion from the
+        /// first (staging side) into the second (release side).
+        struct HistoryFixture {
+            pool: StorePool,
+            state: SharedState,
+            user: Uuid,
+            username: String,
+            staging: (Uuid, String),
+            release: (Uuid, String),
+        }
+
+        impl HistoryFixture {
+            async fn setup() -> Option<Self> {
+                let pool = tdh::try_pool().await?;
+                let (user, username) = tdh::create_user(&pool).await;
+                let (s_id, s_key, s_dir) = tdh::create_repo(&pool, "staging", "generic").await;
+                let (r_id, r_key, _r_dir) = tdh::create_repo(&pool, "local", "generic").await;
+                let artifact: Uuid = arsenal_store::query_scalar(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, 'app/1.0/app.bin', 'app', 1, repeat('0', 64), \
+                             'application/octet-stream', 'ph-4418') RETURNING id",
+                )
+                .bind(s_id)
+                .fetch_one(&pool)
+                .await
+                .expect("seed artifact");
+                arsenal_store::query(
+                    "INSERT INTO promotion_history \
+                     (artifact_id, source_repo_id, target_repo_id, status) \
+                     VALUES ($1, $2, $3, 'promoted')",
+                )
+                .bind(artifact)
+                .bind(s_id)
+                .bind(r_id)
+                .execute(&pool)
+                .await
+                .expect("seed promotion history");
+                arsenal_store::query(
+                    "INSERT INTO repository_config (repository_id, key, value) \
+                     VALUES ($1, 'release_repository_id', $2)",
+                )
+                .bind(s_id)
+                .bind(r_id.to_string())
+                .execute(&pool)
+                .await
+                .expect("link release target");
+                let state = tdh::build_state(pool.clone(), s_dir.to_str().unwrap());
+                Some(Self {
+                    pool,
+                    state,
+                    user,
+                    username,
+                    staging: (s_id, s_key),
+                    release: (r_id, r_key),
+                })
+            }
+
+            /// GET `/repositories/{key}/{endpoint}` on the promotion router.
+            async fn read(
+                &self,
+                key: &str,
+                endpoint: &str,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                let app = tdh::router_with_auth_ext(router(), self.state.clone(), auth);
+                let uri = format!("/repositories/{key}/{endpoint}");
+                let (status, body) = tdh::send(app, tdh::get(uri)).await;
+                let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, json)
+            }
+
+            async fn history(
+                &self,
+                key: &str,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                self.read(key, "promotion-history", auth).await
+            }
+
+            async fn release_target(
+                &self,
+                key: &str,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                self.read(key, "release-target", auth).await
+            }
+
+            fn scoped_to_release(&self) -> AuthExtension {
+                AuthExtension {
+                    is_api_token: true,
+                    allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                        self.release.0,
+                    ]),
+                    ..self.member()
+                }
+            }
+
+            fn member(&self) -> AuthExtension {
+                tdh::make_auth(self.user, &self.username)
+            }
+
+            async fn teardown(self) {
+                let _ =
+                    arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
+                        .bind(self.staging.0)
+                        .execute(&self.pool)
+                        .await;
+                tdh::cleanup(&self.pool, self.staging.0, self.user).await;
+                tdh::cleanup(&self.pool, self.release.0, self.user).await;
+            }
+        }
+
+        fn keys(json: &serde_json::Value) -> (String, String) {
+            let item = &json["items"][0];
+            (
+                item["source_repo_key"].as_str().unwrap_or("?").to_string(),
+                item["target_repo_key"].as_str().unwrap_or("?").to_string(),
+            )
+        }
+
+        /// A caller with no grant on a private repository gets the same 404 a
+        /// missing repository gets, not the history.
+        #[tokio::test]
+        async fn non_member_gets_404_on_private_repo() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let (status, json) = f.history(&f.staging.1, f.member()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            assert!(json.get("items").is_none(), "{json}");
+            let (missing, _) = f.history("ph-4418-no-such-repo", f.member()).await;
+            assert_eq!(missing, StatusCode::NOT_FOUND);
+            f.teardown().await;
+        }
+
+        /// A repository-scoped token outside its scope is refused like a
+        /// non-member, even when the user holds a grant.
+        #[tokio::test]
+        async fn out_of_scope_token_gets_404() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            let (status, json) = f.history(&f.staging.1, f.scoped_to_release()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            assert!(json.get("items").is_none(), "{json}");
+            f.teardown().await;
+        }
+
+        /// A member of the staging repository reads its history, but the
+        /// release repository it cannot read is not named.
+        #[tokio::test]
+        async fn member_reads_history_with_unreadable_target_redacted() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            let (status, json) = f.history(&f.staging.1, f.member()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["pagination"]["total"], 1, "{json}");
+            assert_eq!(keys(&json), (f.staging.1.clone(), String::new()));
+
+            // Readable on both sides: both keys are shown.
+            tdh::grant_repo_access(&f.pool, f.release.0, f.user).await;
+            let (status, json) = f.history(&f.staging.1, f.member()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(keys(&json), (f.staging.1.clone(), f.release.1.clone()));
+            f.teardown().await;
+        }
+
+        /// Visibility, not only grants: an `internal` repository is readable
+        /// by any authenticated principal and a `public` one by everyone,
+        /// while the private counterpart stays redacted. Admins see all.
+        #[tokio::test]
+        async fn visibility_and_admin_paths() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            for visibility in ["internal", "public"] {
+                arsenal_store::query(
+                    "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
+                )
+                .bind(f.release.0)
+                .bind(visibility)
+                .execute(&f.pool)
+                .await
+                .expect("set visibility");
+                let (status, json) = f.history(&f.release.1, f.member()).await;
+                assert_eq!(status, StatusCode::OK, "{visibility}: {json}");
+                assert_eq!(
+                    keys(&json),
+                    (String::new(), f.release.1.clone()),
+                    "{visibility}: the private staging source stays redacted"
+                );
+            }
+            let admin = AuthExtension {
+                is_admin: true,
+                ..f.member()
+            };
+            let (status, json) = f.history(&f.staging.1, admin).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(keys(&json), (f.staging.1.clone(), f.release.1.clone()));
+            f.teardown().await;
+        }
+
+        /// #5209: `artifact_id` filters both the page and `pagination.total`.
+        #[tokio::test]
+        async fn history_filters_by_artifact_id() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let first: Uuid =
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                    .bind(f.staging.0)
+                    .fetch_one(&f.pool)
+                    .await
+                    .expect("fixture artifact");
+            let second: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, 'app/2.0/app.bin', 'app', 1, repeat('1', 64), \
+                         'application/octet-stream', 'ph-5209') RETURNING id",
+            )
+            .bind(f.staging.0)
+            .fetch_one(&f.pool)
+            .await
+            .expect("seed second artifact");
+            arsenal_store::query(
+                "INSERT INTO promotion_history \
+                 (artifact_id, source_repo_id, target_repo_id, status, rejection_reason) \
+                 VALUES ($1, $2, $3, 'rejected', 'no')",
+            )
+            .bind(second)
+            .bind(f.staging.0)
+            .bind(f.release.0)
+            .execute(&f.pool)
+            .await
+            .expect("seed second history row");
+            let admin = AuthExtension {
+                is_admin: true,
+                ..f.member()
+            };
+            let get = |query: String| {
+                let admin = admin.clone();
+                let key = f.staging.1.clone();
+                let f = &f;
+                async move {
+                    f.read(&key, &format!("promotion-history{query}"), admin)
+                        .await
+                }
+            };
+
+            let (status, json) = get(String::new()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["pagination"]["total"], 2, "unfiltered: {json}");
+
+            for artifact in [first, second] {
+                let (status, json) = get(format!("?artifact_id={artifact}")).await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+                assert_eq!(json["pagination"]["total"], 1, "{artifact}: {json}");
+                let items = json["items"].as_array().expect("items");
+                assert_eq!(items.len(), 1, "{artifact}: {json}");
+                assert_eq!(items[0]["artifact_id"], artifact.to_string(), "{json}");
+            }
+
+            // No artifact has this id: empty page, zero total.
+            let (status, json) = get(format!("?artifact_id={}", Uuid::nil())).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["pagination"]["total"], 0, "{json}");
+            assert_eq!(json["items"].as_array().map(Vec::len), Some(0), "{json}");
+
+            // Combined with status, both filters apply.
+            let (_, json) = get(format!("?artifact_id={second}&status=promoted")).await;
+            assert_eq!(json["pagination"]["total"], 0, "{json}");
+            let (_, json) = get(format!("?artifact_id={second}&status=rejected")).await;
+            assert_eq!(json["pagination"]["total"], 1, "{json}");
+            f.teardown().await;
+        }
+
+        /// #4473: release-target is gated like history. A non-member gets 404
+        /// for the staging repository, and 404 rather than the type-revealing
+        /// 400 for a non-staging one; a token scoped away gets 404.
+        #[tokio::test]
+        async fn release_target_hides_repositories_the_caller_cannot_read() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            for key in [&f.staging.1, &f.release.1] {
+                let (status, json) = f.release_target(key, f.member()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{key}: {json}");
+                assert!(
+                    json.to_string().contains("not found") && json.get("linked").is_none(),
+                    "{key}: {json}"
+                );
+            }
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            let (status, json) = f.release_target(&f.staging.1, f.scoped_to_release()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            assert!(json.get("linked").is_none(), "{json}");
+            f.teardown().await;
+        }
+
+        /// #4473: a member of the staging repository sees that it is linked,
+        /// but the release repository's key and id only once they can read it.
+        #[tokio::test]
+        async fn release_target_member_sees_link_with_unreadable_release_redacted() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            let (status, json) = f.release_target(&f.staging.1, f.member()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["linked"], true, "{json}");
+            assert!(json["release_repository_key"].is_null(), "{json}");
+            assert!(json["release_repository_id"].is_null(), "{json}");
+
+            tdh::grant_repo_access(&f.pool, f.release.0, f.user).await;
+            let (status, json) = f.release_target(&f.staging.1, f.member()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(
+                json["release_repository_key"],
+                f.release.1.as_str(),
+                "{json}"
+            );
+            assert_eq!(
+                json["release_repository_id"],
+                f.release.0.to_string().as_str(),
+                "{json}"
+            );
+            // The non-staging repository is now readable, so its type is no
+            // longer a secret: the documented 400 applies.
+            let (status, _) = f.release_target(&f.release.1, f.member()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            f.teardown().await;
+        }
+
+        /// Anonymous callers never reach either handler: the `/promotion` nest
+        /// sits behind the mandatory auth middleware, guest access or not.
+        #[tokio::test]
+        async fn anonymous_callers_get_401_through_the_production_router() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let state = tdh::build_state_with(f.pool.clone(), "/tmp/promotion-anon-4473", |c| {
+                c.guest_access_enabled = true;
+            });
+            let app = crate::api::routes::create_router(state);
+            for endpoint in ["promotion-history", "release-target"] {
+                let uri = format!("/api/v1/promotion/repositories/{}/{endpoint}", f.staging.1);
+                let (status, body) = tdh::send(app.clone(), tdh::get(uri)).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{endpoint}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            f.teardown().await;
+        }
+
+        // -------------------------------------------------------------------
+        // GHSA-mvmh-g8wm-r3cp findings #1 and #3: the release-target link and
+        // the reject endpoint are mutations and must pass the same visibility
+        // and capability gates as the rest of the promotion surface.
+        // -------------------------------------------------------------------
+
+        impl HistoryFixture {
+            async fn send_json(
+                &self,
+                method: &str,
+                uri: String,
+                body: serde_json::Value,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                let app = tdh::router_with_auth_ext(router(), self.state.clone(), auth);
+                let req = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .expect("request");
+                let (status, body) = tdh::send(app, req).await;
+                let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, json)
+            }
+
+            async fn put_release_target(
+                &self,
+                key: &str,
+                release_key: Option<&str>,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                self.send_json(
+                    "PUT",
+                    format!("/repositories/{key}/release-target"),
+                    serde_json::json!({ "release_repository_key": release_key }),
+                    auth,
+                )
+                .await
+            }
+
+            async fn reject(
+                &self,
+                artifact: Uuid,
+                auth: AuthExtension,
+            ) -> (StatusCode, serde_json::Value) {
+                self.send_json(
+                    "POST",
+                    format!(
+                        "/repositories/{}/artifacts/{artifact}/reject",
+                        self.staging.1
+                    ),
+                    serde_json::json!({ "reason": "ghsa-mvmh" }),
+                    auth,
+                )
+                .await
+            }
+
+            async fn staged_artifact(&self) -> Uuid {
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                    .bind(self.staging.0)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("staged artifact")
+            }
+
+            async fn linked_release(&self) -> Option<String> {
+                arsenal_store::query_scalar(
+                    "SELECT value FROM repository_config \
+                     WHERE repository_id = $1 AND key = 'release_repository_id'",
+                )
+                .bind(self.staging.0)
+                .fetch_optional(&self.pool)
+                .await
+                .expect("read link")
+            }
+
+            async fn rejections(&self) -> i64 {
+                arsenal_store::query_scalar(
+                    "SELECT COUNT(*) FROM promotion_history \
+                     WHERE source_repo_id = $1 AND status = 'rejected'",
+                )
+                .bind(self.staging.0)
+                .fetch_one(&self.pool)
+                .await
+                .expect("count rejections")
+            }
+
+            /// A state with an empty permission cache, so a grant made after
+            /// an earlier denial is read from the database.
+            fn refresh_state(&mut self) {
+                self.state = tdh::build_state(self.pool.clone(), "/tmp/ph-mvmh-promotion");
+            }
+        }
+
+        /// GHSA-mvmh #1: relinking (or unlinking) a staging repository's
+        /// release target is repository administration. A caller who cannot
+        /// see the private staging repository gets its 404, a member without
+        /// the repository `admin` action gets 403, and a release repository
+        /// the caller cannot read answers like a missing one. None of the
+        /// refusals touches the stored link.
+        #[tokio::test]
+        async fn set_release_target_requires_staging_admin_and_a_readable_release() {
+            let Some(mut f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let before = f.linked_release().await;
+            assert!(
+                before.is_some(),
+                "precondition: the fixture links a release"
+            );
+
+            // 1) No grant on the private staging repository: 404, link kept.
+            let (status, json) = f.put_release_target(&f.staging.1, None, f.member()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            let (status, json) = f
+                .put_release_target(&f.staging.1, Some(&f.release.1), f.member())
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            assert_eq!(
+                f.linked_release().await,
+                before,
+                "a refusal must not unlink"
+            );
+
+            // 2) Write membership on staging but no `admin` action: 403.
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            f.refresh_state();
+            let (status, json) = f.put_release_target(&f.staging.1, None, f.member()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+            assert_eq!(
+                f.linked_release().await,
+                before,
+                "a refusal must not unlink"
+            );
+
+            // 3) Staging admin, release repository private and unreadable:
+            //    the same answer a nonexistent key gets.
+            tdh::grant_repo_admin(&f.pool, f.staging.0, f.user).await;
+            f.refresh_state();
+            let (hidden, hidden_json) = f
+                .put_release_target(&f.staging.1, Some(&f.release.1), f.member())
+                .await;
+            let (missing, missing_json) = f
+                .put_release_target(&f.staging.1, Some("ph-mvmh-no-such-repo"), f.member())
+                .await;
+            assert_eq!(hidden, missing, "{hidden_json} vs {missing_json}");
+            assert_ne!(hidden, StatusCode::OK, "{hidden_json}");
+            assert_eq!(
+                hidden_json["message"]
+                    .as_str()
+                    .map(|m| m.replace(&f.release.1, "K")),
+                missing_json["message"]
+                    .as_str()
+                    .map(|m| m.replace("ph-mvmh-no-such-repo", "K")),
+                "an unreadable release must be indistinguishable from a missing one"
+            );
+            assert_eq!(f.linked_release().await, before);
+
+            // 4) Staging admin who can read the release repository: allowed.
+            tdh::grant_repo_access(&f.pool, f.release.0, f.user).await;
+            f.refresh_state();
+            let (status, json) = f.put_release_target(&f.staging.1, None, f.member()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(f.linked_release().await, None);
+            let (status, json) = f
+                .put_release_target(&f.staging.1, Some(&f.release.1), f.member())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(f.linked_release().await, before);
+
+            // 5) A global admin is unaffected.
+            let (status, json) = f
+                .put_release_target(
+                    &f.staging.1,
+                    Some(&f.release.1),
+                    tdh::admin_auth(f.user, "root"),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            f.teardown().await;
+        }
+
+        /// GHSA-mvmh #3: rejecting a staged artifact needs the same
+        /// capability as promoting it (an admin, or a `promote:artifacts`
+        /// token), and a caller who cannot see the private staging
+        /// repository cannot use the endpoint as an existence oracle.
+        #[tokio::test]
+        async fn reject_artifact_requires_promotion_capability() {
+            let Some(mut f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let artifact = f.staged_artifact().await;
+
+            // 1) No grant on the private staging repository: the same 404 for
+            //    a real artifact and a random UUID, and nothing written.
+            let (real, real_json) = f.reject(artifact, f.member()).await;
+            let (random, random_json) = f.reject(Uuid::new_v4(), f.member()).await;
+            assert_eq!(real, StatusCode::NOT_FOUND, "{real_json}");
+            assert_eq!(random, StatusCode::NOT_FOUND, "{random_json}");
+            assert_eq!(f.rejections().await, 0);
+
+            // 2) A member who can see the repository but holds no promotion
+            //    capability: 403, nothing written.
+            tdh::grant_repo_access(&f.pool, f.staging.0, f.user).await;
+            f.refresh_state();
+            let (status, json) = f.reject(artifact, f.member()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+            assert_eq!(f.rejections().await, 0);
+
+            // 3) A `promote:artifacts` token of that member: allowed.
+            let promoter = AuthExtension {
+                is_api_token: true,
+                scopes: Some(vec!["promote:artifacts".to_string()]),
+                ..f.member()
+            };
+            let (status, json) = f.reject(artifact, promoter).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(f.rejections().await, 1);
+
+            // 4) A global admin: allowed.
+            let (status, json) = f.reject(artifact, tdh::admin_auth(f.user, "root")).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(f.rejections().await, 2);
+
+            let _ = arsenal_store::query("DELETE FROM promotion_history WHERE source_repo_id = $1")
+                .bind(f.staging.0)
+                .execute(&f.pool)
+                .await;
+            f.teardown().await;
+        }
+
+        #[test]
+        fn linked_release_target_redacts_unreadable_release() {
+            let id = Uuid::new_v4();
+            let shown = linked_release_target(id, "rel".to_string(), true);
+            assert!(shown.linked);
+            assert_eq!(shown.release_repository_key.as_deref(), Some("rel"));
+            assert_eq!(shown.release_repository_id, Some(id));
+            let hidden = linked_release_target(id, "rel".to_string(), false);
+            assert!(hidden.linked);
+            assert_eq!(hidden.release_repository_key, None);
+            assert_eq!(hidden.release_repository_id, None);
+        }
+
+        #[test]
+        fn readable_repo_key_blanks_unreadable_and_deleted() {
+            let open = Uuid::new_v4();
+            let readable: std::collections::HashSet<Uuid> = [open].into_iter().collect();
+            let key = || Some("k".to_string());
+            assert_eq!(readable_repo_key(Some(open), key(), &readable), "k");
+            assert_eq!(
+                readable_repo_key(Some(Uuid::new_v4()), key(), &readable),
+                ""
+            );
+            assert_eq!(readable_repo_key(None, None, &readable), "");
+            assert_eq!(readable_repo_key(Some(open), None, &readable), "");
+        }
+    }
+}

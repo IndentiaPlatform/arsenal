@@ -1,0 +1,912 @@
+//! Auto-promotion rules CRUD and evaluation handlers.
+//!
+//! Manages rules that automatically promote artifacts from staging repositories
+//! to release repositories when all configured policies pass.
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, OpenApi, ToSchema};
+use uuid::Uuid;
+
+use crate::api::handlers::repositories::require_repo_id_visible;
+use crate::api::middleware::auth::AuthExtension;
+use crate::api::SharedState;
+use crate::error::Result;
+use crate::models::promotion::PromotionRule;
+use crate::models::security::AcceptedGradeStatus;
+use crate::services::promotion_rule_service::{
+    CreatePromotionRuleInput, PromotionRuleService, RuleEvaluationResult, UpdatePromotionRuleInput,
+};
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+pub fn router() -> Router<SharedState> {
+    Router::new()
+        .route("/", get(list_rules).post(create_rule))
+        .route("/{id}", get(get_rule).put(update_rule).delete(delete_rule))
+        .route("/{id}/evaluate", post(evaluate_rule))
+}
+
+// ---------------------------------------------------------------------------
+// Request / Response types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListRulesQuery {
+    pub source_repo_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateRuleRequest {
+    pub name: String,
+    pub source_repo_id: Uuid,
+    pub target_repo_id: Uuid,
+    #[serde(default = "default_true")]
+    pub is_enabled: bool,
+    // No serde default: omitting `max_cve_severity` leaves it unset (None / SQL
+    // NULL) so the rule does NOT impose a CVE-severity gate. Previously this
+    // defaulted to Some("medium"), which silently turned every rule (e.g. a
+    // staging-hours-only rule) into a "requires a clean, completed scan" rule
+    // once promotion_rules became enforced — falsely blocking legitimately
+    // unscanned promotions. A CVE bound is now enforced only when the caller
+    // explicitly sets one.
+    #[serde(default)]
+    pub max_cve_severity: Option<String>,
+    pub allowed_licenses: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_signature: bool,
+    pub min_staging_hours: Option<i32>,
+    pub max_artifact_age_days: Option<i32>,
+    pub min_health_score: Option<i32>,
+    // Safe default: a request that omits `auto_promote` parses to `false`. This
+    // rule governs the auto-flow gate from staging to release, so it must never
+    // be silently turned on by an omitted field — auto-promotion is enabled only
+    // when the caller explicitly opts in.
+    #[serde(default)]
+    pub auto_promote: bool,
+    /// The weakest grade status of the source repository `min_health_score`
+    /// accepts (#4994): `rated` (default: a repository whose scans failed,
+    /// cataloged nothing or assessed only in part fails the rule whatever the
+    /// score), `incomplete` (only a repository with nothing assessed fails)
+    /// or `any` (the score alone decides, the behaviour before 1.12). Not
+    /// checked when `min_health_score` is unset.
+    #[serde(default)]
+    #[schema(default = "rated")]
+    pub accepted_grade_status: AcceptedGradeStatus,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateRuleRequest {
+    pub name: Option<String>,
+    pub is_enabled: Option<bool>,
+    pub max_cve_severity: Option<String>,
+    pub allowed_licenses: Option<Vec<String>>,
+    pub require_signature: Option<bool>,
+    pub min_staging_hours: Option<i32>,
+    pub max_artifact_age_days: Option<i32>,
+    pub min_health_score: Option<i32>,
+    pub auto_promote: Option<bool>,
+    /// See [`CreateRuleRequest::accepted_grade_status`]; omitted leaves it as is.
+    #[serde(default)]
+    pub accepted_grade_status: Option<AcceptedGradeStatus>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PromotionRuleResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub source_repo_id: Uuid,
+    pub target_repo_id: Uuid,
+    pub is_enabled: bool,
+    pub max_cve_severity: Option<String>,
+    pub allowed_licenses: Option<Vec<String>>,
+    pub require_signature: bool,
+    pub min_staging_hours: Option<i32>,
+    pub max_artifact_age_days: Option<i32>,
+    pub min_health_score: Option<i32>,
+    pub auto_promote: bool,
+    /// The weakest grade status of the source repository `min_health_score`
+    /// accepts (#4994): `rated` (default: a repository whose scans failed,
+    /// cataloged nothing or assessed only in part fails the rule whatever the
+    /// score), `incomplete` (only a repository with nothing assessed fails)
+    /// or `any` (the score alone decides, the behaviour before 1.12). Not
+    /// checked when `min_health_score` is unset.
+    pub accepted_grade_status: AcceptedGradeStatus,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PromotionRuleListResponse {
+    pub items: Vec<PromotionRuleResponse>,
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RuleEvaluationResponse {
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub passed: bool,
+    pub violations: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BulkEvaluationResponse {
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub total_artifacts: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub results: Vec<ArtifactEvalEntry>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ArtifactEvalEntry {
+    pub artifact_id: Uuid,
+    pub passed: bool,
+    pub violations: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Defaults
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Authorization
+// ---------------------------------------------------------------------------
+
+/// Gate for authoring/mutating promotion rules.
+///
+/// Promotion rules govern the auto-flow gate from staging to release, so only
+/// admins may create, update, or delete them. Mirrors the admin gate on direct
+/// promotion (`promotion::ensure_promotion_authorized`) and on the approval
+/// workflow's approve/reject handlers. Non-admins still keep read and dry-run
+/// access (list/get/evaluate).
+///
+/// Split into a pure helper so the decision is shared by all three mutating
+/// handlers and can be unit tested without a DB or storage.
+fn ensure_rule_management_authorized(is_admin: bool) -> Result<()> {
+    if !is_admin {
+        return Err(crate::error::AppError::Authorization(
+            "Only admins can manage promotion rules".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Converters
+// ---------------------------------------------------------------------------
+
+fn rule_to_response(rule: PromotionRule) -> PromotionRuleResponse {
+    PromotionRuleResponse {
+        id: rule.id,
+        name: rule.name,
+        source_repo_id: rule.source_repo_id,
+        target_repo_id: rule.target_repo_id,
+        is_enabled: rule.is_enabled,
+        max_cve_severity: rule.max_cve_severity,
+        allowed_licenses: rule.allowed_licenses,
+        require_signature: rule.require_signature,
+        min_staging_hours: rule.min_staging_hours,
+        max_artifact_age_days: rule.max_artifact_age_days,
+        min_health_score: rule.min_health_score,
+        auto_promote: rule.auto_promote,
+        accepted_grade_status: AcceptedGradeStatus::from_db(&rule.accepted_grade_status),
+        created_at: rule.created_at,
+        updated_at: rule.updated_at,
+    }
+}
+
+#[allow(dead_code)]
+fn eval_to_response(eval: &RuleEvaluationResult) -> RuleEvaluationResponse {
+    RuleEvaluationResponse {
+        rule_id: eval.rule_id,
+        rule_name: eval.rule_name.clone(),
+        passed: eval.passed,
+        violations: eval.violations.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// List all promotion rules
+#[utoipa::path(
+    get,
+    path = "",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    params(ListRulesQuery),
+    responses(
+        (status = 200, description = "List of promotion rules", body = PromotionRuleListResponse),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn list_rules(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Query(query): Query<ListRulesQuery>,
+) -> Result<Json<PromotionRuleListResponse>> {
+    // Cross-repo authorization (#2443): a rule discloses its source/target repo
+    // pairing and gate config. When filtered by `source_repo_id`, gate on that
+    // repo's visibility (member/admin/public pass; others get an
+    // existence-hiding 404). The unfiltered form is a whole-instance aggregate
+    // over every repo, so it is admin-only (mirrors the health dashboard).
+    match query.source_repo_id {
+        Some(repo_id) => {
+            require_repo_id_visible(&state.db, &auth, repo_id, "Repository not found").await?
+        }
+        None => auth.require_admin()?,
+    }
+    let service = PromotionRuleService::new(state.db.clone());
+    let rules = service.list(query.source_repo_id).await?;
+    let items: Vec<PromotionRuleResponse> = rules.into_iter().map(rule_to_response).collect();
+    let total = items.len();
+    Ok(Json(PromotionRuleListResponse { items, total }))
+}
+
+/// Create a promotion rule
+#[utoipa::path(
+    post,
+    path = "",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    request_body = CreateRuleRequest,
+    responses(
+        (status = 200, description = "Promotion rule created", body = PromotionRuleResponse),
+        (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn create_rule(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Json(body): Json<CreateRuleRequest>,
+) -> Result<Json<PromotionRuleResponse>> {
+    ensure_rule_management_authorized(auth.is_admin)?;
+    let service = PromotionRuleService::new(state.db.clone());
+    let input = CreatePromotionRuleInput {
+        name: body.name,
+        source_repo_id: body.source_repo_id,
+        target_repo_id: body.target_repo_id,
+        is_enabled: body.is_enabled,
+        max_cve_severity: body.max_cve_severity,
+        allowed_licenses: body.allowed_licenses,
+        require_signature: body.require_signature,
+        min_staging_hours: body.min_staging_hours,
+        max_artifact_age_days: body.max_artifact_age_days,
+        min_health_score: body.min_health_score,
+        auto_promote: body.auto_promote,
+        accepted_grade_status: body.accepted_grade_status,
+    };
+    let rule = service.create(input).await?;
+    Ok(Json(rule_to_response(rule)))
+}
+
+/// Get a promotion rule by ID
+#[utoipa::path(
+    get,
+    path = "/{id}",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    params(
+        ("id" = Uuid, Path, description = "Promotion rule ID"),
+    ),
+    responses(
+        (status = 200, description = "Promotion rule details", body = PromotionRuleResponse),
+        (status = 404, description = "Rule not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_rule(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<PromotionRuleResponse>> {
+    let service = PromotionRuleService::new(state.db.clone());
+    let rule = service.get(id).await?;
+    // Cross-repo authorization (#2443): resolve the rule's source repo and gate
+    // before returning it. A caller who cannot see the source repo gets the
+    // SAME 404 as a missing rule so the id is not an existence oracle.
+    require_repo_id_visible(
+        &state.db,
+        &auth,
+        rule.source_repo_id,
+        "Promotion rule not found",
+    )
+    .await?;
+    Ok(Json(rule_to_response(rule)))
+}
+
+/// Update a promotion rule
+#[utoipa::path(
+    put,
+    path = "/{id}",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    params(
+        ("id" = Uuid, Path, description = "Promotion rule ID"),
+    ),
+    request_body = UpdateRuleRequest,
+    responses(
+        (status = 200, description = "Promotion rule updated", body = PromotionRuleResponse),
+        (status = 404, description = "Rule not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn update_rule(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateRuleRequest>,
+) -> Result<Json<PromotionRuleResponse>> {
+    ensure_rule_management_authorized(auth.is_admin)?;
+    let service = PromotionRuleService::new(state.db.clone());
+    let input = UpdatePromotionRuleInput {
+        name: body.name,
+        is_enabled: body.is_enabled,
+        max_cve_severity: body.max_cve_severity,
+        allowed_licenses: body.allowed_licenses,
+        require_signature: body.require_signature,
+        min_staging_hours: body.min_staging_hours,
+        max_artifact_age_days: body.max_artifact_age_days,
+        min_health_score: body.min_health_score,
+        auto_promote: body.auto_promote,
+        accepted_grade_status: body.accepted_grade_status,
+    };
+    let rule = service.update(id, input).await?;
+    Ok(Json(rule_to_response(rule)))
+}
+
+/// Delete a promotion rule
+#[utoipa::path(
+    delete,
+    path = "/{id}",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    params(
+        ("id" = Uuid, Path, description = "Promotion rule ID"),
+    ),
+    responses(
+        (status = 200, description = "Promotion rule deleted"),
+        (status = 404, description = "Rule not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn delete_rule(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>> {
+    ensure_rule_management_authorized(auth.is_admin)?;
+    let service = PromotionRuleService::new(state.db.clone());
+    service.delete(id).await?;
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+/// Dry-run evaluate a rule against all artifacts in its source repository
+#[utoipa::path(
+    post,
+    path = "/{id}/evaluate",
+    context_path = "/api/v1/promotion-rules",
+    tag = "promotion",
+    params(
+        ("id" = Uuid, Path, description = "Promotion rule ID to evaluate"),
+    ),
+    responses(
+        (status = 200, description = "Evaluation results", body = BulkEvaluationResponse),
+        (status = 404, description = "Rule not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn evaluate_rule(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<BulkEvaluationResponse>> {
+    let service = PromotionRuleService::new(state.db.clone());
+    let rule = service.get(id).await?;
+
+    // Cross-repo authorization (#2443): evaluation enumerates every artifact in
+    // the rule's source repo, so gate on that repo's visibility BEFORE the
+    // enumeration. Missing rule and hidden source repo return the SAME 404.
+    require_repo_id_visible(
+        &state.db,
+        &auth,
+        rule.source_repo_id,
+        "Promotion rule not found",
+    )
+    .await?;
+
+    // Get all non-deleted artifacts in the source repo
+    let artifact_ids: Vec<Uuid> = arsenal_store::query_scalar::<_, Uuid>(
+        r#"SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false ORDER BY created_at DESC"#,
+    )
+    .bind(rule.source_repo_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+
+    let mut entries = Vec::new();
+    let mut passed_count = 0;
+    let mut failed_count = 0;
+    let may_acknowledge = crate::api::handlers::promotion::promoter_may_acknowledge(
+        &state.db,
+        &auth,
+        rule.target_repo_id,
+    )
+    .await;
+
+    for artifact_id in &artifact_ids {
+        let eval = service
+            .evaluate_artifact(*artifact_id, &rule, may_acknowledge)
+            .await?;
+        if eval.passed {
+            passed_count += 1;
+        } else {
+            failed_count += 1;
+        }
+        entries.push(ArtifactEvalEntry {
+            artifact_id: *artifact_id,
+            passed: eval.passed,
+            violations: eval.violations,
+        });
+    }
+
+    Ok(Json(BulkEvaluationResponse {
+        rule_id: rule.id,
+        rule_name: rule.name,
+        total_artifacts: artifact_ids.len(),
+        passed: passed_count,
+        failed: failed_count,
+        results: entries,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI doc
+// ---------------------------------------------------------------------------
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        list_rules,
+        create_rule,
+        get_rule,
+        update_rule,
+        delete_rule,
+        evaluate_rule,
+    ),
+    components(schemas(
+        CreateRuleRequest,
+        UpdateRuleRequest,
+        PromotionRuleResponse,
+        PromotionRuleListResponse,
+        RuleEvaluationResponse,
+        BulkEvaluationResponse,
+        ArtifactEvalEntry,
+        AcceptedGradeStatus,
+    )),
+    tags((name = "promotion", description = "Staging-to-release artifact promotion"))
+)]
+pub struct PromotionRulesApiDoc;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_rule_request_deserialization_minimal() {
+        let json = r#"{
+            "name": "staging-to-prod",
+            "source_repo_id": "00000000-0000-0000-0000-000000000001",
+            "target_repo_id": "00000000-0000-0000-0000-000000000002"
+        }"#;
+        let req: CreateRuleRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.name, "staging-to-prod");
+        assert!(req.is_enabled);
+        // Safe default: an omitted `auto_promote` must parse to false so a rule
+        // is never silently created with auto-promotion enabled.
+        assert!(!req.auto_promote);
+        // Omitting max_cve_severity leaves it unset so the rule imposes no CVE
+        // gate (a staging-hours-only rule must not silently require a scan).
+        assert!(req.max_cve_severity.is_none());
+        assert!(!req.require_signature);
+        assert!(req.allowed_licenses.is_none());
+        assert!(req.min_staging_hours.is_none());
+        assert!(req.max_artifact_age_days.is_none());
+        assert!(req.min_health_score.is_none());
+    }
+
+    #[test]
+    fn test_create_rule_request_deserialization_full() {
+        let json = r#"{
+            "name": "strict-gate",
+            "source_repo_id": "00000000-0000-0000-0000-000000000001",
+            "target_repo_id": "00000000-0000-0000-0000-000000000002",
+            "is_enabled": false,
+            "max_cve_severity": "high",
+            "allowed_licenses": ["MIT", "Apache-2.0"],
+            "require_signature": true,
+            "min_staging_hours": 48,
+            "max_artifact_age_days": 90,
+            "min_health_score": 80,
+            "auto_promote": false
+        }"#;
+        let req: CreateRuleRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.name, "strict-gate");
+        assert!(!req.is_enabled);
+        assert_eq!(req.max_cve_severity, Some("high".to_string()));
+        assert_eq!(
+            req.allowed_licenses,
+            Some(vec!["MIT".to_string(), "Apache-2.0".to_string()])
+        );
+        assert!(req.require_signature);
+        assert_eq!(req.min_staging_hours, Some(48));
+        assert_eq!(req.max_artifact_age_days, Some(90));
+        assert_eq!(req.min_health_score, Some(80));
+        assert!(!req.auto_promote);
+    }
+
+    #[test]
+    fn test_update_rule_request_partial() {
+        let json = r#"{"name": "renamed-rule", "is_enabled": false}"#;
+        let req: UpdateRuleRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.name, Some("renamed-rule".to_string()));
+        assert_eq!(req.is_enabled, Some(false));
+        assert!(req.max_cve_severity.is_none());
+        assert!(req.require_signature.is_none());
+    }
+
+    #[test]
+    fn test_update_rule_request_empty() {
+        let json = r#"{}"#;
+        let req: UpdateRuleRequest = serde_json::from_str(json).unwrap();
+        assert!(req.name.is_none());
+        assert!(req.is_enabled.is_none());
+        assert!(req.auto_promote.is_none());
+    }
+
+    #[test]
+    fn test_promotion_rule_response_serialization() {
+        let resp = PromotionRuleResponse {
+            id: Uuid::nil(),
+            name: "test-rule".to_string(),
+            source_repo_id: Uuid::nil(),
+            target_repo_id: Uuid::nil(),
+            is_enabled: true,
+            max_cve_severity: Some("high".to_string()),
+            allowed_licenses: Some(vec!["MIT".to_string()]),
+            require_signature: false,
+            min_staging_hours: Some(24),
+            max_artifact_age_days: None,
+            min_health_score: Some(75),
+            auto_promote: true,
+            accepted_grade_status: AcceptedGradeStatus::Rated,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["name"], "test-rule");
+        assert_eq!(json["max_cve_severity"], "high");
+        assert_eq!(json["min_staging_hours"], 24);
+        assert!(json["max_artifact_age_days"].is_null());
+    }
+
+    #[test]
+    fn test_promotion_rule_response_all_fields_present() {
+        let resp = PromotionRuleResponse {
+            id: Uuid::nil(),
+            name: "contract-test".to_string(),
+            source_repo_id: Uuid::nil(),
+            target_repo_id: Uuid::nil(),
+            is_enabled: true,
+            max_cve_severity: None,
+            allowed_licenses: None,
+            require_signature: false,
+            min_staging_hours: None,
+            max_artifact_age_days: None,
+            min_health_score: None,
+            auto_promote: true,
+            accepted_grade_status: AcceptedGradeStatus::Rated,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        for field in [
+            "id",
+            "name",
+            "source_repo_id",
+            "target_repo_id",
+            "is_enabled",
+            "max_cve_severity",
+            "allowed_licenses",
+            "require_signature",
+            "min_staging_hours",
+            "max_artifact_age_days",
+            "min_health_score",
+            "auto_promote",
+            "accepted_grade_status",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(
+                json.get(field).is_some(),
+                "Missing field '{}' in PromotionRuleResponse JSON",
+                field
+            );
+        }
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 15, "PromotionRuleResponse should have 15 fields");
+    }
+
+    #[test]
+    fn test_list_response_serialization() {
+        let resp = PromotionRuleListResponse {
+            items: vec![],
+            total: 0,
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["total"], 0);
+        assert!(json["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_rule_evaluation_response_serialization() {
+        let resp = RuleEvaluationResponse {
+            rule_id: Uuid::nil(),
+            rule_name: "test".to_string(),
+            passed: false,
+            violations: vec!["CVE threshold exceeded".to_string()],
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["passed"], false);
+        assert_eq!(json["violations"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_bulk_evaluation_response_serialization() {
+        let resp = BulkEvaluationResponse {
+            rule_id: Uuid::nil(),
+            rule_name: "gate".to_string(),
+            total_artifacts: 3,
+            passed: 2,
+            failed: 1,
+            results: vec![
+                ArtifactEvalEntry {
+                    artifact_id: Uuid::nil(),
+                    passed: true,
+                    violations: vec![],
+                },
+                ArtifactEvalEntry {
+                    artifact_id: Uuid::nil(),
+                    passed: false,
+                    violations: vec!["too old".to_string()],
+                },
+            ],
+        };
+        let json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["total_artifacts"], 3);
+        assert_eq!(json["passed"], 2);
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["results"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_rule_to_response_mapping() {
+        let rule = PromotionRule {
+            id: Uuid::nil(),
+            name: "test".to_string(),
+            source_repo_id: Uuid::nil(),
+            target_repo_id: Uuid::nil(),
+            is_enabled: true,
+            max_cve_severity: Some("medium".to_string()),
+            allowed_licenses: None,
+            require_signature: false,
+            min_staging_hours: Some(12),
+            max_artifact_age_days: None,
+            min_health_score: None,
+            auto_promote: true,
+            accepted_grade_status: "rated".to_string(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let resp = rule_to_response(rule);
+        assert_eq!(resp.name, "test");
+        assert_eq!(resp.min_staging_hours, Some(12));
+        assert!(resp.is_enabled);
+    }
+
+    #[test]
+    fn test_eval_to_response_mapping() {
+        let eval = RuleEvaluationResult {
+            rule_id: Uuid::nil(),
+            rule_name: "eval-test".to_string(),
+            passed: false,
+            violations: vec!["v1".to_string(), "v2".to_string()],
+        };
+        let resp = eval_to_response(&eval);
+        assert_eq!(resp.rule_name, "eval-test");
+        assert!(!resp.passed);
+        assert_eq!(resp.violations.len(), 2);
+    }
+
+    #[test]
+    fn test_ensure_rule_management_authorized_admin_ok() {
+        assert!(ensure_rule_management_authorized(true).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_rule_management_authorized_non_admin_denied() {
+        let err = ensure_rule_management_authorized(false).unwrap_err();
+        // Non-admin rule management is an authorization failure (HTTP 403),
+        // matching the direct-promotion and approve/reject admin gates.
+        assert!(matches!(err, crate::error::AppError::Authorization(_)));
+        assert!(err.to_string().contains("admin"));
+    }
+
+    // ----------------------------------------------------------------------
+    // #2443 cross-repo authorization for list_rules / get_rule / evaluate_rule
+    // ----------------------------------------------------------------------
+
+    #[cfg(test)]
+    async fn seed_rule(pool: &arsenal_store::StorePool, source: Uuid, target: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
+            "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id) \
+             VALUES ('r2443', $1, $2) RETURNING id",
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(pool)
+        .await
+        .expect("seed rule")
+    }
+
+    // get_rule: a caller who cannot see the source repo gets the SAME 404 as a
+    // missing rule; a member of the source repo gets 200.
+    #[tokio::test]
+    async fn test_get_rule_authz_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (src, _sk, _sd) = tdh::create_repo(&pool, "local", "rpm").await;
+        let (tgt, _tk, _td) = tdh::create_repo(&pool, "local", "rpm").await;
+        let rule = seed_rule(&pool, src, tgt).await;
+        let (member, mname) = tdh::create_user(&pool).await;
+        let (outsider, oname) = tdh::create_user(&pool).await;
+        tdh::grant_repo_access(&pool, src, member).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        let denied = super::get_rule(
+            State(state.clone()),
+            Extension(tdh::make_auth(outsider, &oname)),
+            Path(rule),
+        )
+        .await;
+        assert!(
+            matches!(denied, Err(AppError::NotFound(_))),
+            "non-member of source repo must 404: {denied:?}"
+        );
+
+        let seen = super::get_rule(
+            State(state),
+            Extension(tdh::make_auth(member, &mname)),
+            Path(rule),
+        )
+        .await;
+        assert!(
+            seen.is_ok(),
+            "member of source repo must see rule: {seen:?}"
+        );
+
+        tdh::cleanup(&pool, src, member).await;
+        tdh::cleanup(&pool, tgt, outsider).await;
+    }
+
+    // evaluate_rule: gate runs BEFORE artifact enumeration — non-member 404.
+    #[tokio::test]
+    async fn test_evaluate_rule_non_member_404_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (src, _sk, _sd) = tdh::create_repo(&pool, "local", "rpm").await;
+        let (tgt, _tk, _td) = tdh::create_repo(&pool, "local", "rpm").await;
+        let rule = seed_rule(&pool, src, tgt).await;
+        let (outsider, oname) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let denied = super::evaluate_rule(
+            State(state),
+            Extension(tdh::make_auth(outsider, &oname)),
+            Path(rule),
+        )
+        .await;
+        assert!(
+            matches!(denied, Err(AppError::NotFound(_))),
+            "non-member must 404 before enumeration: {denied:?}"
+        );
+        tdh::cleanup(&pool, src, outsider).await;
+        tdh::cleanup(&pool, tgt, outsider).await;
+    }
+
+    // list_rules: unfiltered aggregate is admin-only (403 for non-admin, 200 for
+    // admin); the per-source-repo filter admits a member.
+    #[tokio::test]
+    async fn test_list_rules_aggregate_admin_only_and_filter_member_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::error::AppError;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (src, _sk, _sd) = tdh::create_repo(&pool, "local", "rpm").await;
+        let (tgt, _tk, _td) = tdh::create_repo(&pool, "local", "rpm").await;
+        let _rule = seed_rule(&pool, src, tgt).await;
+        let (member, mname) = tdh::create_user(&pool).await;
+        tdh::grant_repo_access(&pool, src, member).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        // Unfiltered aggregate: non-admin 403.
+        let denied = super::list_rules(
+            State(state.clone()),
+            Extension(tdh::make_auth(member, &mname)),
+            Query(ListRulesQuery {
+                source_repo_id: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(denied, Err(AppError::Authorization(_))),
+            "unfiltered list must be admin-only: {denied:?}"
+        );
+
+        // Unfiltered aggregate: admin 200.
+        let admin_ok = super::list_rules(
+            State(state.clone()),
+            Extension(tdh::admin_auth(member, &mname)),
+            Query(ListRulesQuery {
+                source_repo_id: None,
+            }),
+        )
+        .await;
+        assert!(admin_ok.is_ok(), "admin sees the aggregate: {admin_ok:?}");
+
+        // Filtered by the member's source repo: 200.
+        let member_ok = super::list_rules(
+            State(state),
+            Extension(tdh::make_auth(member, &mname)),
+            Query(ListRulesQuery {
+                source_repo_id: Some(src),
+            }),
+        )
+        .await;
+        assert!(
+            member_ok.is_ok(),
+            "member sees rules of their source repo: {member_ok:?}"
+        );
+
+        tdh::cleanup(&pool, src, member).await;
+        tdh::cleanup(&pool, tgt, member).await;
+    }
+}

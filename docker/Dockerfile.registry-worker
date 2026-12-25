@@ -1,0 +1,21 @@
+# Package the Node.js operator CLI and registry worker from the same explicit
+# allowlist used for the standalone runtime bundle.
+FROM node:22-alpine AS package
+WORKDIR /src
+COPY LICENSE LICENSE-MIT NOTICE THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES.rust THIRD_PARTY_NOTICES.npm ./
+COPY docs/indentiadb.md docs/model-hub.md docs/
+COPY registry ./registry
+COPY backend/src/api/handlers/supply_chain ./backend/src/api/handlers/supply_chain
+RUN sh registry/package.sh > /tmp/registry.tar.gz \
+    && mkdir /out \
+    && tar -xzf /tmp/registry.tar.gz -C /out
+
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=package /out/ ./
+# The native API uses UID 1001. Its private blobs are readable by their owner.
+RUN addgroup -S -g 1001 arsenal && adduser -S -D -u 1001 -G arsenal arsenal
+USER 1001:1001
+ENTRYPOINT ["node", "registry/cli.mjs"]
+CMD ["worker"]

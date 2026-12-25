@@ -1,0 +1,32 @@
+{{- $ports := list (int .Values.service.port) }}
+{{- range .Values.dockerConnectors }}
+{{- if has (int .port) $ports }}
+{{- fail (printf "dockerConnectors: port %v is used twice" .port) }}
+{{- end }}
+{{- $ports = append $ports (int .port) }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "arsenal.fullname" . }}
+  labels:
+    {{- include "arsenal.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+    {{- range .Values.dockerConnectors }}
+    - name: docker-{{ .port }}
+      port: {{ .port }}
+      targetPort: docker-{{ .port }}
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "arsenal.selectorLabels" . | nindent 4 }}

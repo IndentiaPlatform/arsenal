@@ -1,0 +1,4230 @@
+//! Arsenal - Main Entry Point
+
+// ---------------------------------------------------------------------------
+// Global allocator selection (non-Windows only)
+// ---------------------------------------------------------------------------
+// - `--features jemalloc`   -> use jemalloc
+// - `--features mimalloc`   -> use mimalloc
+// - `--features profiling`  -> use jemalloc with heap profiling enabled
+//   (profiling implies jemalloc)
+//
+// If both jemalloc and mimalloc features are enabled, jemalloc wins.
+// On Windows these features are unavailable; the system allocator is used.
+
+#[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::http::{header, HeaderName, Method};
+use axum::Router;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use rand::RngExt;
+
+// Gallery clients identify themselves and, when telemetry is enabled, carry a
+// per-machine/session identifier. CORS_ORIGINS remains the authority for which
+// browser origins may call the API.
+const X_MARKET_CLIENT_ID: HeaderName = HeaderName::from_static("x-market-client-id");
+const X_MARKET_USER_ID: HeaderName = HeaderName::from_static("x-market-user-id");
+const VSCODE_SESSION_ID: HeaderName = HeaderName::from_static("vscode-sessionid");
+const X_MARKET_SEARCH_ACTIVITY_ID: HeaderName =
+    HeaderName::from_static("x-market-search-activity-id");
+
+use arsenal_backend::{
+    api,
+    config::Config,
+    db,
+    error::Result,
+    grpc::{
+        generated::{
+            cve_history_service_server::CveHistoryServiceServer,
+            sbom_service_server::SbomServiceServer,
+            security_policy_service_server::SecurityPolicyServiceServer,
+        },
+        sbom_server::{CveHistoryGrpcServer, SbomGrpcServer, SecurityPolicyGrpcServer},
+    },
+    services::{
+        auth_service::AuthService,
+        cache_invalidation,
+        dependency_track_service::DependencyTrackService,
+        indentia_search_service::IndentiaSearchService,
+        metrics_service,
+        password_policy::{validate_password, PasswordPolicyConfig},
+        plugin_registry::PluginRegistry,
+        proxy_service::ProxyService,
+        scan_config_service::ScanConfigService,
+        scan_result_service::ScanResultService,
+        scanner_service::{AdvisoryClient, ScannerService},
+        scheduler_service,
+        smtp_service::SmtpService,
+        storage_service::StorageService,
+        wasm_plugin_service::WasmPluginService,
+    },
+};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Server as TonicServer;
+
+#[cfg(windows)]
+mod windows_service;
+
+/// Wait for a shutdown signal (Ctrl+C or SIGTERM).
+///
+/// Returns once either signal is received. This allows Kubernetes to send
+/// SIGTERM during pod termination while also supporting local Ctrl+C.
+async fn shutdown_signal() {
+    use tokio::signal;
+
+    let ctrl_c = async {
+        signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        signal::unix::signal(signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => { tracing::info!("received Ctrl+C, starting graceful shutdown"); },
+        _ = terminate => { tracing::info!("received SIGTERM, starting graceful shutdown"); },
+    }
+}
+
+/// Core server logic extracted so it can be called from both the normal entrypoint
+/// and the Windows Service entrypoint with an externally-managed shutdown token.
+pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()> {
+    // Install a rustls CryptoProvider before any TLS operations.
+    // Required by rustls 0.23+ when multiple providers (ring, aws-lc-rs)
+    // are compiled in via transitive dependencies (object_store, reqwest).
+    // Without this, IRSA/STS credential fetches panic at startup.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("Failed to install rustls CryptoProvider");
+
+    // Resolve the shutdown token early so background workers spawned during
+    // startup (email dispatcher, webhook producer) share the same
+    // cancellation source as the HTTP/gRPC servers spawned later. If the
+    // caller did not pass one (console mode) we create our own and bind it
+    // to the OS signal listener.
+    let runtime_shutdown_token = match shutdown_token {
+        Some(token) => token,
+        None => {
+            let token = CancellationToken::new();
+            let signal_token = token.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                signal_token.cancel();
+            });
+            token
+        }
+    };
+
+    // Both modes require IndentiaDB. The full registry includes all protocols and workers.
+    match std::env::var("ARSENAL_RUNTIME").as_deref() {
+        Ok("indentiadb") => {
+            return arsenal_indentiadb::serve(runtime_shutdown_token.cancelled_owned())
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()));
+        }
+        Ok("full") | Err(std::env::VarError::NotPresent) => {}
+        _ => {
+            return Err(arsenal_backend::error::AppError::Config(
+                "Invalid ARSENAL_RUNTIME".into(),
+            ))
+        }
+    }
+
+    // Load environment variables
+    if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
+        dotenvy::from_path(&env_file).ok();
+    } else {
+        dotenvy::dotenv().ok();
+    }
+
+    // Initialize tracing (with optional OpenTelemetry OTLP export).
+    // Read OTel config directly from env since Config::from_env() might fail
+    // and we want tracing available to log those errors.
+    let otel_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+    let otel_service_name =
+        std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "artifact-keeper".into());
+    let _otel_guard =
+        arsenal_backend::telemetry::init_tracing(otel_endpoint.as_deref(), &otel_service_name);
+
+    // Resolve LOG_PROBE_REQUESTS now so a typo warns at startup rather than on
+    // the first probe request.
+    arsenal_backend::api::middleware::tracing::init_probe_request_logging();
+
+    // Initialize the structured audit-event stream (#2413) from AUDIT_STREAM,
+    // following the same pre-Config env-read pattern as telemetry. Default
+    // `off`; `stdout` opts in to NDJSON audit records on stdout.
+    let _audit_stream_guard = arsenal_backend::services::audit_export::init_audit_stream_from_env();
+    tracing::info!(
+        audit_stream = _audit_stream_guard.mode().name(),
+        "audit event stream configured"
+    );
+
+    // Load configuration
+    let config = Config::from_env()?;
+    arsenal_backend::api::middleware::tracing::warn_if_trace_context_untrusted(&config);
+
+    // Log active allocator
+    #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
+    tracing::info!("Global allocator: jemalloc");
+    #[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
+    tracing::info!("Global allocator: mimalloc");
+    #[cfg(not(any(
+        all(feature = "jemalloc", not(target_os = "windows")),
+        all(feature = "mimalloc", not(feature = "jemalloc")),
+    )))]
+    tracing::info!("Global allocator: system");
+    #[cfg(feature = "profiling")]
+    tracing::info!("Jemalloc profiling enabled - set _RJEM_MALLOC_CONF=prof:true to activate");
+
+    tracing::info!(
+        version = arsenal_backend::build_info::VERSION,
+        git = arsenal_backend::build_info::short_sha(),
+        "Starting Arsenal"
+    );
+
+    // Install the Prometheus recorder before anything records a metric.
+    // `db::create_pool` counts failed initial connect attempts in
+    // `ak_db_pool_connection_failures_total{stage="startup"}`; with the
+    // recorder installed later those increments went to the `metrics`
+    // crate's no-op default and were never exported (#4828). The recorder
+    // needs nothing from the database or the rest of startup.
+    let metrics_handle = metrics_service::init_metrics();
+    tracing::info!("Prometheus metrics recorder initialized");
+
+    // Connect to database
+    let db_pool = db::create_pool(&config).await?;
+    tracing::info!("Connected to database");
+
+    // The relational view and schema validation are initialized by the
+    // tenant-scoped IndentiaDB store before any user or service is provisioned.
+    // Provision admin user on first boot; returns true when setup lock is needed
+    let setup_required = provision_admin_user(
+        &db_pool,
+        &config.storage_path,
+        &PasswordPolicyConfig::from_config(&config),
+    )
+    .await?;
+
+    // Log loudly at WARN level when setup is still required so log-based
+    // alerting and SIEM rules can surface "this server has not had its
+    // admin password changed". Before #889, the same condition surfaced
+    // implicitly via /readyz returning 503; that signal was load-bearing
+    // for some operators and we removed it (the 503 caused Kubernetes
+    // restart loops). Emitting a structured WARN here preserves the
+    // alert path without driving Kubernetes to restart the pod.
+    if setup_required {
+        tracing::warn!(
+            event = "setup_required",
+            "Default admin password has not been changed. API mutations are gated by the setup middleware until the change-password flow runs. See the deployment documentation for credential bootstrap details."
+        );
+    }
+
+    // Bootstrap OIDC config from environment variables when no DB configs exist yet.
+    // This bridges the gap between env-var-based deployment and the database-backed
+    // SSO config that the handlers actually use (fixes #238).
+    bootstrap_oidc_from_env(&db_pool).await?;
+
+    // Bootstrap LDAP config from environment variables when no DB configs exist yet.
+    // Same bridge as OIDC above: the SSO handlers and provider list read from the
+    // database, so LDAP_* env vars must be seeded into ldap_configs on first boot
+    // for env-only deployments to work (fixes #1434).
+    bootstrap_ldap_from_env(&db_pool).await?;
+
+    // Initialize peer identity for mesh networking
+    let peer_id = init_peer_identity(&db_pool, &config).await?;
+    tracing::info!("Peer identity: {} ({})", config.peer_instance_name, peer_id);
+    arsenal_backend::services::transfer_board::name_this_instance(&config.peer_instance_name);
+
+    // Note: a startup warning claiming "permission rules are stored but not
+    // consulted during request authorization (#794)" used to live here. That
+    // gap was closed — fine-grained `permissions` rules are now enforced on
+    // both the native-protocol path (`repo_visibility_middleware` in
+    // `api/middleware/auth.rs`, via `PermissionService::check_repository_action`
+    // for writes and `has_any_rules_for_target`/`check_permission` for reads)
+    // and the REST path (`require_repo_action` in `api/handlers/repositories.rs`).
+    // `/api/v1/system/config` reports `enforcement_enabled: true` accordingly.
+    // The warning was left behind after #817/#824/#826/#827/#819/#2603 landed and
+    // was misleading operators (#3185), so it has been removed. The regression
+    // test `permission_service::tests::permission_rule_is_consulted_during_authorization`
+    // pins the enforcement so this message and the behaviour cannot drift apart
+    // again.
+
+    let plugins_dir =
+        PathBuf::from(std::env::var("PLUGINS_DIR").unwrap_or_else(|_| "./plugins".to_string()));
+    let plugin_services =
+        initialize_wasm_plugins_if_enabled(&config, db_pool.clone(), plugins_dir).await?;
+
+    // Initialize IndentiaDB (optional, graceful fallback)
+    let search_service = match &config.indentiadb_search_url {
+        Some(url) => {
+            tracing::info!("Initializing IndentiaDB at {}", url);
+            match IndentiaSearchService::new_with_prefix(
+                url,
+                config.indentiadb_search_username.as_deref(),
+                config.indentiadb_search_password.as_deref(),
+                config.indentiadb_search_allow_invalid_certs,
+                &config.indentiadb_search_index_prefix,
+            ) {
+                Ok(s) => {
+                    let service = Arc::new(s);
+                    match service.configure_indexes().await {
+                        Ok(()) => {
+                            tracing::info!("IndentiaDB indexes configured");
+                            let svc = service.clone();
+                            let pool = db_pool.clone();
+                            tokio::spawn(async move {
+                                match svc.is_index_empty().await {
+                                    Ok(true) => {
+                                        // Singleton lease (cluster_work): on a
+                                        // fresh multi-replica deployment every
+                                        // replica sees an empty index and would
+                                        // otherwise start its own full reindex.
+                                        // The 6h TTL bounds a crashed holder;
+                                        // the heartbeat below keeps a live
+                                        // large-instance reindex from becoming
+                                        // reclaimable mid-stream. Release on
+                                        // completion lets a retry happen (via
+                                        // the admin endpoint or a restart)
+                                        // without waiting out the TTL.
+                                        let reindex_lease_ttl_secs = 6.0 * 3600.0;
+                                        let Some(lease) =
+                                            arsenal_backend::services::cluster_work::try_acquire_scheduler_lease_quiet(
+                                                &pool,
+                                                "indentiadb_search_bootstrap_reindex",
+                                                reindex_lease_ttl_secs,
+                                            )
+                                            .await
+                                        else {
+                                            tracing::info!(
+                                                "IndentiaDB index is empty but another replica owns the bootstrap reindex; skipping"
+                                            );
+                                            return;
+                                        };
+                                        tracing::info!(
+                                            "IndentiaDB index is empty, starting background reindex"
+                                        );
+                                        // The lease-loss token stops the
+                                        // reindex between batches if another
+                                        // replica reclaims the job (#3502).
+                                        let (lease_renewal, lease_lost) = lease
+                                            .spawn_renewal_with_cancellation(
+                                                pool.clone(),
+                                                reindex_lease_ttl_secs,
+                                            );
+                                        if let Err(e) =
+                                            svc.full_reindex(&pool, Some(&lease_lost)).await
+                                        {
+                                            tracing::error!("Background reindex failed: {}", e);
+                                        }
+                                        drop(lease_renewal);
+                                        lease.release(&pool).await;
+                                    }
+                                    Ok(false) => {
+                                        tracing::info!(
+                                            "IndentiaDB index already populated, skipping reindex"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "Failed to check IndentiaDB index status: {}",
+                                            e
+                                        );
+                                    }
+                                }
+                            });
+                            Some(service)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to configure IndentiaDB indexes, continuing without search: {}",
+                                e
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to initialize IndentiaDB client, continuing without search: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        }
+        _ => {
+            tracing::info!("IndentiaDB not configured, search indexing disabled");
+            None
+        }
+    };
+
+    // Issues #976, #1224: surface the upstream private-IP allowlist at
+    // boot so the posture is obvious in startup logs. Metadata IPs
+    // remain blocked unconditionally; the validator handles that. The
+    // warning is loud because relaxing the SSRF guard is a security
+    // tradeoff the operator owns.
+    if let Some(list) = arsenal_backend::api::validation::private_cidr_allowlist_value() {
+        tracing::warn!(
+            target: "security",
+            allowlist = %list,
+            "AK_SSRF_ALLOW_PRIVATE_CIDRS (or alias UPSTREAM_PRIVATE_IP_ALLOWLIST) \
+             is set; outbound targets (upstream and migration URLs, LDAP, \
+             SSO/OIDC, webhooks) may now be in the listed private CIDRs. Cloud \
+             metadata IPs and loopback remain blocked. SSRF risk surface \
+             widened (issues #976, #1224, #4638)."
+        );
+    } else {
+        if arsenal_backend::api::validation::upstream_allow_private_ips_enabled() {
+            tracing::warn!(
+                target: "security",
+                "UPSTREAM_ALLOW_PRIVATE_IPS=true; upstream / remote-proxy URLs \
+                 may now target ALL RFC1918 / unique-local addresses. Cloud \
+                 metadata IPs and loopback remain blocked. Prefer \
+                 AK_SSRF_ALLOW_PRIVATE_CIDRS with explicit CIDRs for a \
+                 narrower SSRF surface (issues #976, #1224, #1435)."
+            );
+        }
+        if arsenal_backend::api::validation::webhook_allow_private_ips_enabled() {
+            tracing::warn!(
+                target: "security",
+                "WEBHOOK_ALLOW_PRIVATE_IPS=true; webhook delivery URLs may \
+                 now target ALL RFC1918 / unique-local addresses, whether or \
+                 not AK_SSRF_ALLOW_PRIVATE_CIDRS is also set. Cloud \
+                 metadata IPs and loopback remain blocked. Unset it and use \
+                 AK_SSRF_ALLOW_PRIVATE_CIDRS with explicit CIDRs for a \
+                 narrower SSRF surface (issues #1435, #4428)."
+            );
+        }
+    }
+
+    // Create primary storage backend based on STORAGE_BACKEND config
+    let primary_storage: Arc<dyn arsenal_backend::storage::StorageBackend> = match config
+        .storage_backend
+        .as_str()
+    {
+        "s3" => {
+            let s3 = arsenal_backend::storage::s3::S3Backend::from_env().await?;
+            tracing::info!("S3 storage backend initialized");
+            // Issue #981: run a single connectivity probe so users see
+            // the root cause (TLS, DNS, 403, region mismatch) at boot
+            // instead of "storage probe timed out" minutes later in a
+            // health log. Probe failure is a *warning* only: the user's
+            // setup may rely on lazy bucket-creation or an offline boot
+            // sequence, so we do not refuse to start.
+            match s3.startup_probe().await {
+                Ok(()) => tracing::info!("S3 connectivity probe succeeded"),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "S3 connectivity probe failed at startup; the service will \
+                     continue starting but storage operations may fail until \
+                     this is fixed (issue #981)"
+                ),
+            }
+            Arc::new(s3)
+        }
+        "azure" => {
+            let azure_config = arsenal_backend::storage::azure::AzureConfig::from_env()?;
+            let azure = arsenal_backend::storage::azure::AzureBackend::new(azure_config).await?;
+            tracing::info!("Azure Blob storage backend initialized");
+            Arc::new(azure)
+        }
+        "gcs" => {
+            let gcs_config = arsenal_backend::storage::gcs::GcsConfig::from_env()?;
+            let gcs = arsenal_backend::storage::gcs::GcsBackend::new(gcs_config).await?;
+            tracing::info!("GCS storage backend initialized");
+            Arc::new(gcs)
+        }
+        _ => {
+            tracing::info!(
+                "Filesystem storage backend initialized at {}",
+                config.storage_path
+            );
+            Arc::new(
+                arsenal_backend::storage::filesystem::FilesystemStorage::new(&config.storage_path),
+            )
+        }
+    };
+
+    // Build the storage registry for per-repo backend routing.
+    // The registry maps backend names to initialized StorageBackend instances.
+    // "filesystem" is always available (handled dynamically by the registry).
+    let storage_registry = {
+        use std::collections::HashMap;
+        let mut backends: HashMap<String, Arc<dyn arsenal_backend::storage::StorageBackend>> =
+            HashMap::new();
+        // A backend that was configured but could not be initialized is
+        // recorded here as well as logged, so a repository on it answers a
+        // 503 naming the backend instead of a bare 500 STORAGE_ERROR (#4530).
+        let mut skipped_backends: HashMap<String, String> = HashMap::new();
+
+        // Register the primary backend under its type name if it is not filesystem
+        if config.storage_backend != "filesystem" {
+            backends.insert(config.storage_backend.clone(), primary_storage.clone());
+        }
+
+        // Try to register additional backends if credentials are available and
+        // they are not already the primary backend.
+        if config.storage_backend != "s3" {
+            match arsenal_backend::storage::s3::S3Backend::from_env().await {
+                Ok(s3) => {
+                    tracing::info!("Additional S3 storage backend registered");
+                    backends.insert("s3".to_string(), Arc::new(s3));
+                }
+                // Not configured (no S3_BUCKET, no credentials) is the normal
+                // case and stays silent; a malformed public endpoint is an
+                // operator mistake worth surfacing (#4417).
+                Err(e) if e.to_string().contains("S3_PUBLIC_ENDPOINT") => {
+                    // ERROR rather than WARN: the backend is dead until the
+                    // operator fixes its configuration, so it must be
+                    // distinguishable from a cosmetic warning (#4530).
+                    tracing::error!(error = %e, "Additional S3 storage backend skipped");
+                    skipped_backends.insert("s3".to_string(), e.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        if config.storage_backend != "azure" {
+            match arsenal_backend::storage::azure::AzureConfig::from_env() {
+                Ok(azure_cfg) => {
+                    match arsenal_backend::storage::azure::AzureBackend::new(azure_cfg).await {
+                        Ok(azure) => {
+                            tracing::info!("Additional Azure storage backend registered");
+                            backends.insert("azure".to_string(), Arc::new(azure));
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "Additional Azure storage backend skipped"
+                            );
+                            skipped_backends.insert("azure".to_string(), e.to_string());
+                        }
+                    }
+                }
+                Err(e) if e.to_string().contains("AZURE_STORAGE_PUBLIC_ENDPOINT") => {
+                    tracing::error!(error = %e, "Additional Azure storage backend skipped");
+                    skipped_backends.insert("azure".to_string(), e.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        if config.storage_backend != "gcs" {
+            match arsenal_backend::storage::gcs::GcsConfig::from_env() {
+                Ok(gcs_cfg) => {
+                    match arsenal_backend::storage::gcs::GcsBackend::new(gcs_cfg).await {
+                        Ok(gcs) => {
+                            tracing::info!("Additional GCS storage backend registered");
+                            backends.insert("gcs".to_string(), Arc::new(gcs));
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "Additional GCS storage backend skipped");
+                            skipped_backends.insert("gcs".to_string(), e.to_string());
+                        }
+                    }
+                }
+                // `GCS_BUCKET not set` is the ordinary "not configured" case
+                // and stays silent; any other configuration error means the
+                // operator asked for GCS and its configuration is broken.
+                Err(e) if !e.to_string().contains("GCS_BUCKET not set") => {
+                    tracing::error!(error = %e, "Additional GCS storage backend skipped");
+                    skipped_backends.insert("gcs".to_string(), e.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+
+        let available: Vec<String> = {
+            let mut names = vec!["filesystem".to_string()];
+            names.extend(backends.keys().cloned());
+            names
+        };
+        tracing::info!("Storage backends available: {:?}", available);
+        // The metric is a gauge because the set is fixed for the process
+        // lifetime: a scrape either sees 0 (everything configured works) or
+        // the number of dead backends to alert on (#4530). Set on every start
+        // so 0 is an observed value, not an absent series.
+        metrics::gauge!("ak_storage_backends_skipped").set(skipped_backends.len() as f64);
+        if !skipped_backends.is_empty() {
+            let mut skipped: Vec<String> = skipped_backends.keys().cloned().collect();
+            skipped.sort();
+            tracing::error!(
+                skipped = ?skipped,
+                "Storage backends configured but skipped at startup; repositories on them will \
+                 answer 503 until the configuration is fixed (#4530)"
+            );
+        }
+
+        let mut registry = arsenal_backend::storage::StorageRegistry::new(
+            backends,
+            config.storage_backend.clone(),
+        )
+        // #3368: filesystem locations are rooted at the repository's own
+        // directory (`<STORAGE_PATH>/<repo_key>`), but the proxy cache
+        // writes through a handle rooted at `STORAGE_PATH`. Hand the
+        // registry the global root so reserved bucket-root namespaces
+        // resolve to the same file through either handle.
+        .with_filesystem_bucket_root(&config.storage_path);
+        for (name, error) in skipped_backends {
+            registry.record_skipped_backend(name, error);
+        }
+        Arc::new(registry)
+    };
+
+    // One-shot backfill of oci_manifest_refs for index manifests that
+    // pre-date migration 092 (artifact-keeper#1179). Runs after the
+    // storage registry is wired up because it needs the registry to read
+    // the parent manifest bodies from per-repo backends. Failures are
+    // logged but do not block startup. On a fresh database or after the
+    // first successful run, the candidate query returns zero rows and
+    // this is a near-instant no-op.
+    let _refs_backfill_stats = arsenal_backend::services::oci_manifest_refs_backfill::run_backfill(
+        &db_pool,
+        storage_registry.clone(),
+    )
+    .await;
+
+    // One-shot backfill of manifest_blob_refs for image manifests that
+    // pre-date migration 120 (artifact-keeper#1635). GC prerequisite for
+    // #1408 / #1610: reconstructs the (manifest -> blob) edges for the
+    // existing corpus so a future blob GC can judge oci_blobs orphanhood
+    // safely. ADDITIVE ONLY -- no deletion. Runs after the storage
+    // registry is wired up because it reads manifest bodies from per-repo
+    // backends. Failures are logged but do not block startup; on a fresh
+    // database or after the first successful run the candidate query
+    // returns zero rows and this is a near-instant no-op.
+    // #1642: run the manifest_blob_refs backfill in the BACKGROUND rather than
+    // awaiting it here. On a large post-upgrade corpus this scans every image
+    // manifest serially (storage GET + parse + INSERT per manifest), which used
+    // to delay the HTTP listener bind below by minutes. Deferring it is safe:
+    // the backfill is additive-only (no deletion), and the blob-GC readiness
+    // gate (`any_live_manifest_missing_refs`) keeps blob GC OFF until every live
+    // manifest has its refs, so GC cannot act on a half-backfilled corpus. The
+    // scheduler escalates any failures per-tick thereafter (#1409).
+    {
+        let db_pool = db_pool.clone();
+        let storage_registry = storage_registry.clone();
+        tokio::spawn(async move {
+            let blob_refs_backfill_stats =
+                arsenal_backend::services::manifest_blob_refs_backfill::run_backfill(
+                    &db_pool,
+                    storage_registry,
+                )
+                .await;
+            // A failed candidate (body missing from storage, over-cap, DB write
+            // error) leaves that manifest ref-less, which keeps the blob-GC
+            // readiness gate closed — the feature stays OFF. This log is the
+            // earliest signal; the scheduler escalates per-tick thereafter.
+            if blob_refs_backfill_stats.candidates_failed > 0 {
+                tracing::error!(
+                    candidates_scanned = blob_refs_backfill_stats.candidates_scanned,
+                    edges_inserted = blob_refs_backfill_stats.edges_inserted,
+                    candidates_failed = blob_refs_backfill_stats.candidates_failed,
+                    "manifest_blob_refs backfill left {} live manifest(s) un-backfilled; \
+                     blob GC will stay gated off until they are resolved (re-pushed, or \
+                     the offending tag deleted)",
+                    blob_refs_backfill_stats.candidates_failed
+                );
+            } else {
+                tracing::info!(
+                    candidates_scanned = blob_refs_backfill_stats.candidates_scanned,
+                    edges_inserted = blob_refs_backfill_stats.edges_inserted,
+                    "manifest_blob_refs backfill complete"
+                );
+            }
+        });
+    }
+
+    // Maintenance of the first-class `oci_manifests` existence table (#1683 /
+    // #4433): at startup the backfill of manifests committed before migration
+    // 268 plus the reconcile that removes rows for manifests no longer
+    // addressable, then the reconcile again every
+    // `OCI_MANIFESTS_RECONCILE_INTERVAL_SECS`. Every push/cache records its
+    // row inline. Backgrounded: nothing reads the table yet, the pass is
+    // idempotent, and it reads bodies from storage, so it must not delay the
+    // HTTP listener bind. Failures are logged inside and retried next pass.
+    {
+        let db_pool = db_pool.clone();
+        let storage_registry = storage_registry.clone();
+        tokio::spawn(async move {
+            arsenal_backend::services::oci_manifests::run_maintenance(db_pool, storage_registry)
+                .await;
+        });
+    }
+
+    // One-shot repair for Docker/OCI artifacts imported by migration runs
+    // that pre-date #2457: those runs stored manifest/blob bytes under
+    // generic CAS keys with only `artifacts` rows, so migrated tags were
+    // unpullable (MANIFEST_UNKNOWN). The repair registers them in the OCI
+    // index (`oci_tags`/`oci_blobs`/refs) via the same code path a live
+    // push uses. Additive-only, idempotent (no-op once every candidate has
+    // its `oci_tags` row), and backgrounded so it never delays the HTTP
+    // listener bind (same rationale as the manifest_blob_refs backfill).
+    {
+        let db_pool = db_pool.clone();
+        let storage_registry = storage_registry.clone();
+        tokio::spawn(async move {
+            let repair_stats = arsenal_backend::services::oci_migration_reindex::run_repair(
+                &db_pool,
+                storage_registry,
+            )
+            .await;
+            if repair_stats.candidates_failed > 0 || repair_stats.hollow_tags_flagged > 0 {
+                tracing::warn!(
+                    candidates_scanned = repair_stats.candidates_scanned,
+                    manifests_registered = repair_stats.manifests_registered,
+                    blobs_registered = repair_stats.blobs_registered,
+                    children_registered = repair_stats.children_registered,
+                    candidates_skipped = repair_stats.candidates_skipped,
+                    candidates_failed = repair_stats.candidates_failed,
+                    hollow_tags_flagged = repair_stats.hollow_tags_flagged,
+                    orphan_tags_reconciled = repair_stats.orphan_tags_reconciled,
+                    "OCI migration reindex left {} candidate(s) unregistered and \
+                     flagged {} hollow tag(s); those images stay unpullable until \
+                     re-migrated (referenced blobs/child manifests were never \
+                     transferred). See the hollow-repositories WARN above.",
+                    repair_stats.candidates_failed,
+                    repair_stats.hollow_tags_flagged
+                );
+            } else {
+                tracing::info!(
+                    candidates_scanned = repair_stats.candidates_scanned,
+                    manifests_registered = repair_stats.manifests_registered,
+                    blobs_registered = repair_stats.blobs_registered,
+                    children_registered = repair_stats.children_registered,
+                    candidates_skipped = repair_stats.candidates_skipped,
+                    orphan_tags_reconciled = repair_stats.orphan_tags_reconciled,
+                    "OCI migration reindex complete"
+                );
+            }
+        });
+    }
+
+    // #3647 / #3912: enabling quarantine on a Virtual repository is refused
+    // at the API (a virtual has no cache of its own; the policy belongs on
+    // its member remotes), but rows written before that gate are dead state.
+    // Warn about them once per boot; the stored config is left untouched
+    // (see `warn_unsupported_virtual_quarantine`).
+    {
+        let db_pool = db_pool.clone();
+        tokio::spawn(async move {
+            arsenal_backend::services::quarantine_service::warn_unsupported_virtual_quarantine(
+                &db_pool,
+            )
+            .await;
+        });
+    }
+
+    // #5293: `pull` replication was accepted (and the default) but never
+    // replicated anything; it is refused now. Name the rows written before
+    // that once per boot, leaving them unchanged.
+    {
+        let db_pool = db_pool.clone();
+        tokio::spawn(async move {
+            arsenal_backend::services::peer_instance_service::warn_inactive_pull_replication(
+                &db_pool,
+            )
+            .await;
+        });
+    }
+
+    // Flag legacy lifecycle expressions that fail validation during startup.
+    // Leave the stored policy unchanged until an administrator updates it.
+    {
+        let db_pool = db_pool.clone();
+        tokio::spawn(async move {
+            arsenal_backend::services::lifecycle_service::warn_invalid_lifecycle_regexes(&db_pool)
+                .await;
+        });
+    }
+
+    // #4133: a CI OIDC provider whose audience is a Kubernetes API server's
+    // accepts every pod's default ServiceAccount token. Create and update
+    // refuse one now; name those stored before, once per boot, unchanged.
+    {
+        let db_pool = db_pool.clone();
+        tokio::spawn(async move {
+            arsenal_backend::services::ci_oidc_service::warn_kubernetes_api_server_audiences(
+                &db_pool,
+            )
+            .await;
+        });
+    }
+
+    // #1331: name every signing key that is bound to Debian/RPM metadata
+    // signing but cannot produce OpenPGP signatures (legacy PEM / X.509 keys),
+    // once per boot; with SIGNING_AUTO_MIGRATE_LEGACY_KEYS=true, replace each
+    // with a fresh key_type='gpg' key. Backgrounded: keygen is slow and this
+    // must never delay or fail startup.
+    {
+        let signing = arsenal_backend::services::signing_service::SigningService::new(
+            db_pool.clone(),
+            &config.jwt_secret,
+        );
+        let auto_migrate = config.signing_auto_migrate_legacy_keys;
+        tokio::spawn(async move {
+            signing.run_legacy_key_scan(auto_migrate).await;
+        });
+    }
+
+    // Initialize security scanner service
+    let advisory_client = {
+        let mut client = AdvisoryClient::new(env_secret_or_log(
+            "GITHUB_TOKEN",
+            "continuing without a GitHub token",
+        ));
+        // #4055: the client's answer cache is where new advisory data enters
+        // the system; report detected changes so the leased scheduler tick
+        // can re-evaluate stored environments against them.
+        client.set_delta_sink(std::sync::Arc::new(
+            arsenal_backend::services::environment_reeval::DbAdvisoryDeltaSink::new(
+                db_pool.clone(),
+            ),
+        ));
+        Arc::new(client)
+    };
+    let scan_result_service = Arc::new(ScanResultService::new(db_pool.clone()));
+    let scan_config_service = Arc::new(ScanConfigService::new(db_pool.clone()));
+
+    // #2093: token minter + scanner identity for private-repo image pulls.
+    // Load the dedicated `_ak_scanner` service account (migration 138). When it
+    // is present, the image/grype scanners mint short-lived, single-repo-scoped
+    // pull tokens so they can pull private images; when absent (not yet
+    // migrated), pulls fall back to anonymous — public repos only.
+    let scanner_auth = Arc::new(AuthService::new(db_pool.clone(), Arc::new(config.clone())));
+    let scanner_identity = match scanner_auth.load_scanner_identity().await {
+        Ok(Some(u)) => {
+            tracing::info!("Scanner service account loaded; private-repo image scanning enabled");
+            Some(u)
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "Scanner service account (_ak_scanner) not found; image scans will pull \
+                 anonymously (public repositories only). Run migrations to enable private-repo \
+                 scanning."
+            );
+            None
+        }
+        Err(e) => {
+            tracing::error!("Failed to load scanner service account: {}", e);
+            None
+        }
+    };
+
+    // #5946: the queue worker's scans may use their own adapter URL, so the
+    // scanner set is built once per URL.
+    let build_scanner_service = |trivy_adapter_url: Option<String>| {
+        ScannerService::new(
+            db_pool.clone(),
+            advisory_client.clone(),
+            scan_result_service.clone(),
+            scan_config_service.clone(),
+            config.trivy_url.clone(),
+            trivy_adapter_url,
+            config.incus_scanner_enabled,
+            config.trivy_ignore_embedded_pom_declarations,
+            primary_storage.clone(),
+            storage_registry.clone(),
+            config.storage_path.clone(),
+            config.scan_workspace_path.clone(),
+            config.openscap_url.clone(),
+            config.openscap_profile.clone(),
+            scanner_auth.clone(),
+            scanner_identity.clone(),
+            config.scan_token_ttl_seconds,
+        )
+    };
+    let mut scanner_service = build_scanner_service(config.trivy_adapter_url.clone());
+    let mut worker_scanner_service = match config.scan_worker_trivy_adapter_url.clone() {
+        Some(url) if config.scan_queue_enabled && config.scan_worker_enabled => {
+            tracing::info!(
+                adapter_url = %url,
+                "Queued scans on this instance use SCAN_WORKER_TRIVY_ADAPTER_URL"
+            );
+            Some(build_scanner_service(Some(url)))
+        }
+        _ => None,
+    };
+
+    // Initialize Dependency-Track integration (before wrapping scanner in Arc,
+    // so we can wire the DT service into the scan pipeline for SBOM submission).
+    let dt_service_arc: Option<Arc<DependencyTrackService>> =
+        match DependencyTrackService::from_env() {
+            Some(Ok(dt_service)) => {
+                tracing::info!("Dependency-Track integration enabled");
+                Some(Arc::new(dt_service))
+            }
+            Some(Err(e)) => {
+                tracing::warn!("Failed to initialize Dependency-Track: {}", e);
+                None
+            }
+            None => None,
+        };
+
+    if let Some(ref dt) = dt_service_arc {
+        scanner_service.set_dependency_track(dt.clone());
+        if let Some(worker) = worker_scanner_service.as_mut() {
+            worker.set_dependency_track(dt.clone());
+        }
+    }
+
+    let scanner_service = Arc::new(scanner_service);
+    let worker_scanner_service = worker_scanner_service.map(Arc::new);
+
+    let scheduler_storage = primary_storage.clone();
+    let mut app_state = match plugin_services {
+        Some((plugin_registry, wasm_plugin_service)) => api::AppState::with_wasm_plugins(
+            config.clone(),
+            db_pool.clone(),
+            primary_storage,
+            storage_registry.clone(),
+            plugin_registry,
+            wasm_plugin_service,
+        ),
+        None => api::AppState::new(
+            config.clone(),
+            db_pool.clone(),
+            primary_storage,
+            storage_registry.clone(),
+        ),
+    };
+    app_state.set_scanner_service(scanner_service);
+    app_state.shutdown_token = runtime_shutdown_token.clone();
+
+    // Initialize quality check service for health scoring and quality gates
+    let quality_check_service = Arc::new(
+        arsenal_backend::services::quality_check_service::QualityCheckService::new(db_pool.clone())
+            .with_storage_registry(storage_registry.clone()),
+    );
+    app_state.set_quality_check_service(quality_check_service);
+    if let Some(search) = search_service {
+        arsenal_backend::services::search_indexer::start_search_indexer(
+            app_state.event_bus.clone(),
+            app_state.db.clone(),
+            search.clone(),
+        );
+        app_state.set_search_service(search);
+    }
+    if let Some(dt) = dt_service_arc {
+        app_state.set_dependency_track(dt);
+    }
+
+    app_state.set_metrics_handle(metrics_handle);
+    // One reading a minute for the built-in dashboard's 24-hour history.
+    if let Some(handle) = app_state.metrics_handle.clone() {
+        arsenal_backend::services::metrics_history::spawn_sampler(handle);
+    }
+
+    // Per-deployment proxy-cache scope (#3454). Proxy-cache content is
+    // anchored at the storage ROOT rather than under `S3_PREFIX` (#3368), so
+    // before this segment existed two deployments sharing a bucket wrote the
+    // same `proxy-cache/<repo_key>/<path>` keys and served each other's cached
+    // upstream bytes. The scope defaults to this deployment's persistent peer
+    // instance id — the value seeded by `init_peer_identity` above, which is
+    // stable across restarts and upgrades, shared by every replica, and not
+    // rewritten when unrelated config (`PEER_INSTANCE_NAME`, endpoints) changes.
+    let proxy_cache_scope =
+        arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::from_env_and_identity(
+            std::env::var(arsenal_backend::services::proxy_cache_scope::PROXY_CACHE_SCOPE_ENV)
+                .ok()
+                .as_deref(),
+            peer_id,
+        )?;
+    tracing::info!(
+        "Proxy cache scope: {} (key root {})",
+        proxy_cache_scope.segment().unwrap_or("<unscoped>"),
+        proxy_cache_scope.root()
+    );
+
+    // Initialize proxy service for remote repository caching. A default
+    // backend without a proxy-cache arm (Azure) gets a filesystem facade under
+    // STORAGE_PATH instead of no proxy service at all (#3923): remote
+    // repositories pinned to `storage_backend: "filesystem"` are served, and
+    // repository creation rejects remote repositories the facade cannot serve
+    // (`remote_repository_backend_error`), so a single create can no longer
+    // turn the next restart into an outage.
+    let proxy_cache_backend = arsenal_backend::services::storage_service::proxy_cache_backend_for(
+        &config.storage_backend,
+    )
+    .to_string();
+    match StorageService::proxy_cache_from_config(&config).await {
+        Ok(storage_svc) => {
+            let proxy_service = Arc::new(
+                ProxyService::new(db_pool.clone(), Arc::new(storage_svc), proxy_cache_scope)
+                    .with_stale_if_error_grace_secs(config.proxy_stale_if_error_grace_secs)
+                    .with_upstream_settings(config.proxy_upstream)
+                    .with_upstream_fetch_audit(config.audit_upstream_fetches),
+            );
+            app_state.set_proxy_service(proxy_service);
+            tracing::info!(
+                proxy_cache_backend = %proxy_cache_backend,
+                "Proxy service initialized for remote repositories"
+            );
+            if proxy_cache_backend != config.storage_backend {
+                warn_unservable_remote_repositories(&db_pool, &config.storage_backend).await?;
+            }
+        }
+        Err(e) => {
+            // Historical graceful degrade (e.g. missing S3 credentials on a
+            // hosted-only deployment): remote repositories are disabled. The
+            // one exception is the filesystem fallback of a default without a
+            // proxy arm failing while remote repositories exist: booting
+            // without a proxy service would silently black-hole them, so
+            // startup stays fail-closed there (the #2670 guard).
+            if proxy_cache_backend != config.storage_backend {
+                let remote_repo_count = count_remote_repositories(&db_pool).await?;
+                if remote_repo_count > 0 {
+                    return Err(arsenal_backend::error::AppError::Config(format!(
+                        "STORAGE_BACKEND={} keeps the proxy cache on the local filesystem \
+                         under STORAGE_PATH, but that proxy cache could not be initialized \
+                         ({}), and {} remote repository(ies) are configured. Refusing to \
+                         start rather than silently black-hole their upstream traffic.",
+                        config.storage_backend, e, remote_repo_count
+                    )));
+                }
+            }
+            tracing::warn!(
+                "Failed to initialize proxy service, remote repositories disabled: {}",
+                e
+            );
+        }
+    }
+
+    let age_gate_service = Arc::new(
+        arsenal_backend::services::age_gate_service::AgeGateService::new(
+            db_pool.clone(),
+            app_state.event_bus.clone(),
+        ),
+    );
+    app_state.set_age_gate_service(age_gate_service);
+    // #4467: move age-gate state recorded under the pre-#4467 fingerprint of a
+    // credentialed upstream URL to the userinfo-free one, so the upgrade does
+    // not restart first-seen clocks or void approvals. Background, idempotent.
+    {
+        let pool = db_pool.clone();
+        tokio::spawn(async move {
+            match arsenal_backend::services::age_gate_service::rekey_all_legacy_fingerprints(&pool)
+                .await
+            {
+                Ok(0) => {}
+                Ok(moved) => {
+                    tracing::info!(moved, "age gate: re-keyed legacy upstream fingerprints")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "age gate: legacy upstream fingerprint re-key failed; retried on next start")
+                }
+            }
+        });
+    }
+
+    // Initialize SMTP service (optional, graceful no-op when SMTP_HOST is absent)
+    match SmtpService::new(&config) {
+        Ok(smtp) => {
+            if smtp.is_configured() {
+                tracing::info!("SMTP service initialized");
+            } else {
+                tracing::info!("SMTP not configured, email delivery disabled");
+            }
+            app_state.set_smtp_service(Arc::new(smtp));
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to initialize SMTP service, email delivery disabled: {}",
+                e
+            );
+        }
+    }
+
+    // Validate the webhook signing-secret encryption key at boot. We accept
+    // any common base64 alphabet (standard or URL-safe, padded or not) so
+    // operator-supplied keys generated by tools like `openssl rand -base64`
+    // or Kubernetes secret generators work regardless of which characters
+    // happen to land in the output (see #1350: a `_` byte from base64url
+    // tripped the standard-only decoder).
+    //
+    // If the operator has set AK_WEBHOOK_SECRET_KEY but it is still malformed
+    // after trying every alphabet, fail loud and early instead of letting
+    // create/rotate-secret return HTTP 500 hours later. A missing key is
+    // also fatal: webhooks v2 cannot create or rotate secrets without it.
+    // Operators who want to run the backend without webhook support entirely
+    // can omit the key by also disabling the producer
+    // (WEBHOOKS_V2_PRODUCER_ENABLED=false, the default).
+    match arsenal_backend::services::webhook_secret_crypto::ensure_configured() {
+        Ok(()) => tracing::info!("Webhook secret encryption key validated"),
+        Err(arsenal_backend::services::webhook_secret_crypto::WebhookSecretError::KeyMissing) => {
+            tracing::warn!(
+                "AK_WEBHOOK_SECRET_KEY is not configured; webhook create and \
+                 rotate-secret endpoints will return HTTP 500 until it is set"
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                "AK_WEBHOOK_SECRET_KEY is set but invalid: {}; refusing to start",
+                e
+            );
+            std::process::exit(1);
+        }
+    }
+
+    // Start email dispatcher (subscribes to EventBus for email_subscriptions delivery).
+    // Webhook delivery goes through the v2 webhook pipeline below; the legacy
+    // notification_dispatcher that combined both channels was removed in #920.
+    arsenal_backend::services::email_dispatcher::start_dispatcher(
+        app_state.event_bus.clone(),
+        app_state.db.clone(),
+        app_state.smtp_service.clone(),
+    );
+    tracing::info!("Email dispatcher started");
+
+    // #4336: recalculate a repository's grade status and coverage when an
+    // artifact is deleted from it, not only after the next scan.
+    arsenal_backend::services::scan_result_service::spawn_score_refresher(
+        app_state.event_bus.clone(),
+        app_state.db.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // Start webhooks v2 producer: subscribes to EventBus and enqueues rows
+    // into webhook_deliveries. The retry scheduler (every 30s) drives
+    // actual HTTP delivery. See backend/src/services/webhook_producer.rs.
+    //
+    // Gated behind WEBHOOKS_V2_PRODUCER_ENABLED (default off) so v1.1.9
+    // ships the dual-write code path dark. Operators flip the flag once
+    // they have rotated migrated webhook secrets and verified delivery.
+    let producer_enabled = std::env::var("WEBHOOKS_V2_PRODUCER_ENABLED")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    if producer_enabled {
+        arsenal_backend::services::webhook_producer::start_webhook_producer(
+            app_state.event_bus.clone(),
+            app_state.db.clone(),
+            runtime_shutdown_token.clone(),
+        );
+        tracing::info!("Webhook producer started (WEBHOOKS_V2_PRODUCER_ENABLED=true)");
+    } else {
+        tracing::info!(
+            "Webhook producer disabled (set WEBHOOKS_V2_PRODUCER_ENABLED=true to enable)"
+        );
+    }
+
+    // Start the bounded download-event dispatcher (#2522): a bounded queue +
+    // fixed pool of flush workers that batch-INSERT the download-path
+    // side-effect writes (download_statistics + ARTIFACT_DOWNLOADED audit).
+    // Replaces the per-request `tokio::spawn`s so a download flood against a
+    // slow/failing event store sheds telemetry (bounded, counted) instead of
+    // growing detached tasks + pool connections without bound. Started before
+    // the HTTP servers bind so no request can observe an uninstalled
+    // dispatcher. Sizing: DOWNLOAD_EVENT_QUEUE_DEPTH / DOWNLOAD_EVENT_FLUSH_WORKERS.
+    arsenal_backend::services::download_event_dispatch::start_download_event_dispatch(
+        app_state.db.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    app_state
+        .setup_required
+        .store(setup_required, std::sync::atomic::Ordering::Relaxed);
+    let state = Arc::new(app_state);
+    // H24 (compat wave rest): system repositories such as jfrog-support-bundle.
+    arsenal_backend::compat::later::system_repos::ensure(&state).await;
+
+    // Prime the runtime guest-access handle (#867) with a real read before
+    // serving anything. Refuse to start if it fails: an instance an admin
+    // locked down through the API must not come up on the default (open).
+    let guest_access = state.guest_access_policy.try_refresh().await.map_err(|e| {
+        arsenal_backend::error::AppError::Database(format!(
+            "failed to read the guest-access setting at startup: {e}"
+        ))
+    })?;
+
+    // Guest access is on by default for backward compatibility; a fresh install
+    // still exposes nothing because repositories are private unless marked
+    // public. Say so, loudly and once, when both are true (#3489).
+    {
+        use arsenal_backend::api::middleware::guest_access;
+        let public_repositories = guest_access::public_repository_count(&state.db).await?;
+        if let Some(message) =
+            guest_access::startup_notice(guest_access.enabled, public_repositories)
+        {
+            tracing::warn!(
+                event = "guest_access_public_repositories",
+                public_repositories,
+                "{message}"
+            );
+        }
+    }
+
+    // Flush stale entries at startup, then follow cache invalidations stored in
+    // the tenant revision history until shutdown.
+    let _cache_invalidation_task = cache_invalidation::start_cache_invalidation_listener(
+        db_pool.clone(),
+        cache_invalidation::CacheInvalidationHandles {
+            repo_cache: state.repo_cache.clone(),
+            repo_miss_cache: state.repo_miss_cache.clone(),
+            permission_service: state.permission_service.clone(),
+            npm_packument_cache: state.npm_packument_cache.clone(),
+        },
+        runtime_shutdown_token.clone(),
+    )
+    .await;
+
+    // #5288: install UPSTREAM_JOBS_PAUSED before the first scheduled upstream
+    // job can tick, and say once which jobs the switch holds off.
+    {
+        use arsenal_backend::services::upstream_pause;
+        upstream_pause::set_env_default(config.upstream_jobs_paused);
+        let pause_state = upstream_pause::state(&db_pool).await;
+        if let Some(message) = upstream_pause::startup_message(&pause_state) {
+            tracing::warn!(event = "upstream_jobs_paused", "{message}");
+        }
+    }
+
+    // #2249: proactive packument invalidation from npm's replication feed.
+    // Opt-in (NPM_UPSTREAM_FEED_ENABLED); one replica consumes cluster-wide
+    // via an advisory lock. Detached deliberately: lifecycle is governed by
+    // the shutdown token.
+    let _upstream_feed_task = arsenal_backend::services::upstream_feed::spawn_npm_feed_consumer(
+        &config,
+        db_pool.clone(),
+        state.npm_packument_cache.clone(),
+        runtime_shutdown_token.clone(),
+        state.upstream_feed_status.clone(),
+    );
+
+    // #4173: fill the stored CEP-16 shards of conda channels that held
+    // packages before the shard tables existed, in bounded, resumable
+    // batches. Exits once every repository is done. Detached deliberately:
+    // lifecycle is governed by the shutdown token.
+    arsenal_backend::api::handlers::conda::spawn_conda_shard_backfill(
+        db_pool.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // Instance quotas: add this replica's download transfer count to the
+    // shared monthly counter, and keep the quota gauges current.
+    let _transfer_quota_flusher = state.transfer_meter.spawn_flusher();
+    if state.config.quotas.storage_quota_bytes > 0 || state.config.quotas.transfer_quota_bytes > 0 {
+        tracing::info!(
+            storage_quota_bytes = state.config.quotas.storage_quota_bytes,
+            transfer_quota_bytes = state.config.quotas.transfer_quota_bytes,
+            transfer_grace_percent = state.config.quotas.transfer_grace_percent,
+            "instance quotas enabled"
+        );
+    }
+
+    // #4311: resume repository delete jobs that are pending or whose replica
+    // died mid-delete (their claim lapsed).
+    arsenal_backend::api::handlers::repositories::spawn_repository_delete_resumer(
+        state.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // #5284: resume proxy-cache seed jobs that are pending or whose replica
+    // died or restarted mid-seed (their claim lapsed).
+    arsenal_backend::api::handlers::repositories::spawn_cache_seed_resumer(
+        state.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // #4544: build the repodata of changed hosted RPM roots in the
+    // background and serve it from storage. Every replica ticks; a lease per
+    // root lets one of them build it. Detached deliberately: lifecycle is
+    // governed by the shutdown token.
+    arsenal_backend::services::rpm_repodata_builder::spawn(
+        state.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
+    // #5253: hourly upstream sync of Remote MCP registries. Every replica
+    // ticks; a scheduler lease picks one per tick and a per-repository
+    // cluster lock keeps a manual trigger from overlapping a run.
+    arsenal_backend::services::mcp_remote::spawn(state.clone(), runtime_shutdown_token.clone());
+
+    // #5253: the MCP registry's async package resolver (fills Remote backing
+    // repositories for versions published `resolving`). Every replica ticks;
+    // jobs are row-claimed.
+    arsenal_backend::services::mcp_resolver::spawn(state.clone(), runtime_shutdown_token.clone());
+
+    // Spawn background schedulers (metrics snapshots, health monitor, lifecycle)
+    scheduler_service::spawn_all(
+        db_pool.clone(),
+        config.clone(),
+        scheduler_storage,
+        storage_registry.clone(),
+        state.smtp_service.clone(),
+        state.event_bus.clone(),
+        advisory_client.clone(),
+        state.proxy_service.clone(),
+        state.npm_packument_cache.clone(),
+    );
+
+    // Drains the durable scan queue (migration 362) when SCAN_QUEUE_ENABLED and
+    // SCAN_WORKER_ENABLED are both on, before the listeners bind
+    arsenal_backend::services::scan_worker::spawn_scan_worker(
+        match worker_scanner_service {
+            Some(scanner) => {
+                arsenal_backend::services::scan_worker::state_with_worker_scanner(&state, scanner)
+            }
+            None => state.clone(),
+        },
+        runtime_shutdown_token.clone(),
+    );
+
+    // Keep a handle for the gRPC server before the sync worker consumes db_pool
+    let grpc_db_pool = db_pool.clone();
+    let migration_db_pool = db_pool.clone();
+
+    // Spawn background sync worker for peer replication
+    arsenal_backend::api::handlers::registry_distribution::spawn_worker(db_pool.clone());
+    arsenal_backend::services::sync_worker::spawn_sync_worker(db_pool, storage_registry.clone())
+        .await;
+    tracing::info!("Sync worker started");
+
+    // Conditionally clone state for the metrics listener before the router takes
+    // ownership. The clone only happens when METRICS_PORT is actually configured.
+    let metrics_state = config.metrics_port.map(|_| state.clone());
+
+    // Trusted-proxy ranges for the `http_request` span builder below (#4195),
+    // shared into the per-request closure without copying the list.
+    let trace_context_trusted_proxies: std::sync::Arc<
+        [arsenal_backend::api::middleware::rate_limit::CidrRange],
+    > = config.rate_limit_trusted_proxy_cidrs.clone().into();
+
+    // With trusted proxies configured but no XFF_TRUSTED_FOR_AUTHZ
+    // assertion, authorization-grade client-IP resolution fails closed:
+    // IP-conditioned permission rules (#1849) deny every proxied request and
+    // auth-audit rows record NULL for the client IP. That is the safe
+    // default — a proxy that does not append XFF leaves the chain wholly
+    // attacker-controlled — but it surprises operators whose topology IS
+    // appending, so say so loudly at startup.
+    if !config.rate_limit_trusted_proxy_cidrs.is_empty() && !config.xff_trusted_for_authz {
+        tracing::warn!(
+            "RATE_LIMIT_TRUSTED_PROXY_CIDRS is set but XFF_TRUSTED_FOR_AUTHZ is not: \
+             IP-conditioned permission rules (allowed_cidrs) and auth-audit IP attribution \
+             resolve the client as UNKNOWN for requests arriving through trusted proxies \
+             (fail closed). Set XFF_TRUSTED_FOR_AUTHZ=true only after confirming every \
+             trusted proxy APPENDS X-Forwarded-For (Caddy and ingress-nginx do; Envoy \
+             Gateway passes inbound XFF through unsanitized)."
+        );
+    }
+
+    // Compat system repositories (artifactory-build-info); idempotent.
+    if let Err(e) = arsenal_backend::compat::system_repos::ensure(&state).await {
+        tracing::warn!(error = %e, "compat system repositories not ensured");
+    }
+    arsenal_backend::compat::replication::exec::spawn_scheduler(state.clone());
+
+    // Build router
+    let app = Router::new()
+        .merge(api::routes::create_router(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.db.clone(),
+            api::handlers::registry_mode::guard,
+        ))
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::api::middleware::metrics::metrics_middleware,
+        ))
+        // Nexus `pathEnabled` docker repositories at `/v2/<repo>/` (compat hook).
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::compat::nexus::docker::path_form::intercept,
+        ))
+        // Nexus URL space runs without the instance CORS layer (compat hook).
+        // Elsewhere a plain OPTIONS (no Access-Control-Request-Method) skips
+        // CORS and reaches the routers, which answer it with `Allow`
+        // (compat/PLAN-access 0.6).
+        .layer(arsenal_backend::compat::nexus::cors::bypass(
+            arsenal_backend::compat::platform::options::PreflightOnly({
+                // In production the frontend is served from the same origin, so
+                // credentials + same-origin work without an explicit allow-origin.
+                // In development the Next.js dev server runs on a different port,
+                // so we must whitelist that origin and enable credentials.
+                // Private-network origins (192.168.x.x, 10.x.x.x, 172.16-31.x.x,
+                // 127.x.x.x) are always allowed in development mode.
+                if std::env::var("ENVIRONMENT").unwrap_or_default() == "development" {
+                    let explicit_origins: Vec<String> = std::env::var("CORS_ORIGINS")
+                        .unwrap_or_else(|_| "http://localhost:3000".into())
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .collect();
+                    CorsLayer::new()
+                        .allow_origin(AllowOrigin::predicate(
+                            move |origin: &axum::http::HeaderValue, _req| {
+                                let origin_str = origin.to_str().unwrap_or("");
+                                if explicit_origins.iter().any(|o| o == origin_str) {
+                                    return true;
+                                }
+                                // Allow any private-network / loopback origin
+                                if let Some(host) = origin_str
+                                    .strip_prefix("http://")
+                                    .or_else(|| origin_str.strip_prefix("https://"))
+                                {
+                                    let host = host.split(':').next().unwrap_or("");
+                                    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                                        return ip.is_private() || ip.is_loopback();
+                                    }
+                                    return host == "localhost";
+                                }
+                                false
+                            },
+                        ))
+                        .allow_methods([
+                            Method::GET,
+                            Method::POST,
+                            Method::PUT,
+                            Method::PATCH,
+                            Method::DELETE,
+                            Method::OPTIONS,
+                        ])
+                        .allow_headers([
+                            header::CONTENT_TYPE,
+                            header::AUTHORIZATION,
+                            header::ACCEPT,
+                            header::COOKIE,
+                            X_MARKET_CLIENT_ID,
+                            X_MARKET_USER_ID,
+                            VSCODE_SESSION_ID,
+                            X_MARKET_SEARCH_ACTIVITY_ID,
+                        ])
+                        .allow_credentials(true)
+                } else {
+                    // Production: use CORS_ORIGINS env var if set, otherwise same-origin only
+                    let origins_str = std::env::var("CORS_ORIGINS").unwrap_or_default();
+                    if origins_str.is_empty() {
+                        CorsLayer::new()
+                    } else {
+                        let origins: Vec<_> = origins_str
+                            .split(',')
+                            .map(|s| s.trim().parse().expect("invalid CORS origin"))
+                            .collect();
+                        CorsLayer::new()
+                            .allow_origin(AllowOrigin::list(origins))
+                            .allow_methods([
+                                Method::GET,
+                                Method::POST,
+                                Method::PUT,
+                                Method::PATCH,
+                                Method::DELETE,
+                                Method::OPTIONS,
+                            ])
+                            .allow_headers([
+                                header::CONTENT_TYPE,
+                                header::AUTHORIZATION,
+                                header::ACCEPT,
+                                X_MARKET_CLIENT_ID,
+                                X_MARKET_USER_ID,
+                                VSCODE_SESSION_ID,
+                                X_MARKET_SEARCH_ACTIVITY_ID,
+                            ])
+                    }
+                }
+            }),
+        ))
+        // #5253: a refusal the shared middleware gives on an `/mcp/` path is
+        // re-rendered as problem+json with `no-store` (and the read routes'
+        // CORS headers); every other path passes through untouched.
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::api::handlers::mcp::mcp_surface_guard,
+        ))
+        // #5253: MCP registry read routes answer cross-origin preflights
+        // themselves (any origin, GET only, no credentials); the instance CORS
+        // layer above would otherwise answer them same-origin.
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::api::handlers::mcp::mcp_cors_preflight,
+        ))
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::api::middleware::security_headers::security_headers_middleware,
+        ))
+        // #5623 / #5701: a deliberate 5xx (a member outage's 503, a quota
+        // 507) is not logged again as an ERROR `response failed` line.
+        .layer(
+            arsenal_backend::api::middleware::request_span::http_trace_layer()
+                .make_span_with(move |request: &axum::http::Request<axum::body::Body>| {
+                    // Inbound W3C trace context is adopted only from trusted
+                    // proxies once RATE_LIMIT_TRUSTED_PROXY_CIDRS is set (#4195).
+                    arsenal_backend::api::middleware::tracing::make_http_request_span(
+                        request,
+                        &trace_context_trusted_proxies,
+                    )
+                })
+                // Status, body size and 5xx error status onto the same span (#4455),
+                // then the default DEBUG "finished processing request" event.
+                .on_response(
+                    arsenal_backend::api::middleware::request_span::RecordResponseOnSpan::default(),
+                ),
+        );
+
+    // #5253: optional host-level MCP registry (`/v0.1/...`, `/v0/...`).
+    let app = arsenal_backend::api::handlers::mcp_edges::mount_default_repo(
+        app,
+        arsenal_backend::api::handlers::mcp_edges::default_repo_from_env(
+            std::env::var("MCP_DEFAULT_REPO").ok().as_deref(),
+        ),
+    );
+    // F0.5b: remotes whose upstream is this server are served in process.
+    arsenal_backend::compat::formats::selfupstream::install(app.clone(), &config.bind_address);
+
+    // The concrete shutdown token used by all servers and background tasks
+    // is resolved earlier in run_server (see `runtime_shutdown_token`) so
+    // that long-lived workers (email dispatcher, webhook producer)
+    // share the same cancellation source as the HTTP/gRPC servers.
+    let shutdown_token = runtime_shutdown_token.clone();
+
+    // Start HTTP server
+    let addr: SocketAddr = config.bind_address.parse()?;
+
+    // Start gRPC server on a separate port. A missing or unparseable
+    // GRPC_PORT falls back to 9090; only a valid explicit one counts as
+    // configured for the bind-failure rule below (#6213).
+    let grpc_port_configured = std::env::var("GRPC_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok());
+    let grpc_port = grpc_port_configured.unwrap_or(9090);
+    // `SocketAddr::new` rather than a `format!`ed string so an IPv6 bind IP
+    // (`::1`) needs no brackets (#2161).
+    let grpc_addr = SocketAddr::new(config.grpc_bind_ip, grpc_port);
+
+    // #6213: every listener is bound before anything is served. Two
+    // explicitly configured listeners on the same address refuse startup; the
+    // implicit gRPC default yields to HTTP or METRICS_PORT with an ERROR (see
+    // `plan_listeners`).
+    let listener_plan = api::serve::plan_listeners(
+        addr,
+        grpc_addr,
+        grpc_port_configured.is_some(),
+        config
+            .metrics_port
+            .map(|port| SocketAddr::new(config.metrics_bind_ip, port)),
+    )
+    .map_err(|e| {
+        arsenal_backend::error::AppError::Config(format!(
+            "Listener configuration: {e}; give each listener its own port"
+        ))
+    })?;
+    if let Some(msg) = &listener_plan.grpc_disabled {
+        tracing::error!("{msg}");
+    }
+
+    // METRICS_PORT binds before gRPC, so the implicit gRPC default loses any
+    // clash the planner missed. A metrics bind failure, or a gRPC one with
+    // GRPC_PORT set, fails startup; with GRPC_PORT unset gRPC is logged off,
+    // as before (#6213).
+    let metrics_listener_addr = listener_plan.metrics.clone();
+    let api::serve::BoundListeners {
+        grpc: grpc_listener,
+        metrics: metrics_listener,
+    } = api::serve::bind_planned_listeners(&listener_plan, grpc_port_configured.is_some())
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()))?;
+
+    // Reuse the existing pool instead of creating a second one (StorePool is Arc-backed)
+    let sbom_server = SbomGrpcServer::new(grpc_db_pool.clone());
+    let cve_history_server = CveHistoryGrpcServer::new(grpc_db_pool.clone());
+    let security_policy_server = SecurityPolicyGrpcServer::new(grpc_db_pool.clone());
+
+    // gRPC auth interceptor - validates JWT Bearer tokens. Pass the shared
+    // StorePool so the interceptor can consult the replica-safe credential-change
+    // watermark on every request (#1173 / PR #1190 review). Without the pool
+    // the interceptor would only see in-memory invalidations made on this
+    // replica, leaving a stale-token window equal to the JWT lifetime after a
+    // password reset / TOTP change on a peer replica.
+    let grpc_auth = arsenal_backend::grpc::auth_interceptor::AuthInterceptor::new(
+        &config.jwt_secret,
+        Some(grpc_db_pool),
+    );
+
+    // Info-disclosure hardening (#2226): gRPC server reflection lets an
+    // unauthenticated peer enumerate the entire service catalog + message
+    // schemas, so it is registered only when explicitly enabled
+    // (GRPC_REFLECTION_ENABLED). Data-plane RPCs stay protected by the auth
+    // interceptor either way.
+    let grpc_reflection_enabled = config.grpc_reflection_enabled;
+
+    let grpc_auth_sbom = grpc_auth.clone();
+    let grpc_auth_cve = grpc_auth.clone();
+    let grpc_auth_policy = grpc_auth;
+    let grpc_shutdown_token = shutdown_token.clone();
+    if let Some(grpc_listener) = grpc_listener {
+        tokio::spawn(async move {
+            // Logged once the port is bound (#6213).
+            tracing::info!("gRPC server listening on {}", grpc_addr);
+            #[allow(clippy::result_large_err)]
+            let sbom_interceptor = move |req| grpc_auth_sbom.intercept(req);
+            #[allow(clippy::result_large_err)]
+            let cve_interceptor = move |req| grpc_auth_cve.intercept(req);
+            #[allow(clippy::result_large_err)]
+            let policy_interceptor = move |req| grpc_auth_policy.intercept(req);
+            let mut server = TonicServer::builder()
+                .add_service(SbomServiceServer::with_interceptor(
+                    sbom_server,
+                    sbom_interceptor,
+                ))
+                .add_service(CveHistoryServiceServer::with_interceptor(
+                    cve_history_server,
+                    cve_interceptor,
+                ))
+                .add_service(SecurityPolicyServiceServer::with_interceptor(
+                    security_policy_server,
+                    policy_interceptor,
+                ));
+            if grpc_reflection_enabled {
+                // Include file descriptor for gRPC reflection
+                let reflection_service = tonic_reflection::server::Builder::configure()
+                    .register_encoded_file_descriptor_set(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/sbom_descriptor.bin"
+                    )))
+                    .build_v1()
+                    .expect("Failed to build reflection service");
+                server = server.add_service(reflection_service);
+                tracing::info!("gRPC server reflection enabled");
+            }
+            // TCP_NODELAY on, as `serve_with_shutdown` sets by default.
+            let incoming =
+                tonic::transport::server::TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+            if let Err(e) = server
+                .serve_with_incoming_shutdown(incoming, grpc_shutdown_token.cancelled())
+                .await
+            {
+                tracing::error!("gRPC server error: {}", e);
+            }
+            tracing::info!("gRPC server shut down");
+        });
+    }
+
+    // Optionally start an unauthenticated metrics-only listener on METRICS_PORT.
+    if let (Some(metrics_listener), Some(metrics_addr), Some(metrics_state)) = (
+        metrics_listener,
+        metrics_listener_addr.map(|l| l.addr),
+        metrics_state,
+    ) {
+        tracing::warn!(
+            port = metrics_addr.port(),
+            bind_ip = %metrics_addr.ip(),
+            "Starting unauthenticated metrics listener - \
+             ensure this port is not reachable from untrusted networks"
+        );
+        let metrics_shutdown = shutdown_token.clone();
+        let header_read_timeout = config.http_header_read_timeout();
+        tokio::spawn(async move {
+            let metrics_app = Router::new()
+                .route(
+                    "/metrics",
+                    axum::routing::get(api::handlers::health::metrics),
+                )
+                .with_state(metrics_state);
+            tracing::info!("Metrics listener on {}", metrics_addr);
+            if let Err(e) = arsenal_backend::api::serve::serve(
+                metrics_listener,
+                metrics_app.into_make_service(),
+                header_read_timeout,
+                async move { metrics_shutdown.cancelled().await },
+            )
+            .await
+            {
+                tracing::error!("Metrics listener error: {}", e);
+            }
+            tracing::info!("Metrics listener shut down");
+        });
+    }
+
+    let http_shutdown_token = shutdown_token.clone();
+    // #4647: the accept queue a CPU-starved process drains slowly. Logged so
+    // an operator can see what the kernel actually granted.
+    let listen_backlog = config.http_listen_backlog();
+    let somaxconn = arsenal_backend::api::serve::read_somaxconn();
+    let listener = arsenal_backend::api::serve::bind_listener(addr, listen_backlog).await?;
+    tracing::info!("HTTP server listening on {}", addr);
+    tracing::info!(
+        requested = ?listen_backlog,
+        somaxconn = ?somaxconn,
+        effective = ?arsenal_backend::api::serve::effective_listen_backlog(
+            listen_backlog,
+            somaxconn
+        ),
+        "HTTP listener accept backlog (HTTP_LISTEN_BACKLOG; unset = OS maximum)"
+    );
+    if let (Some(requested), Some(cap)) = (listen_backlog, somaxconn) {
+        if requested > cap {
+            tracing::warn!(
+                "HTTP_LISTEN_BACKLOG={requested} exceeds net.core.somaxconn={cap}; the kernel \
+                 caps the accept queue at {cap}. Raise the sysctl to use the larger value."
+            );
+        }
+    }
+    // Install `ConnectInfo<SocketAddr>` so the TCP peer address is available
+    // in request extensions. Without it, `extract_client_ip_addr` never sees
+    // a peer and the per-IP rate-limit key degenerates to the constant
+    // `ip:unknown` bucket for every unauthenticated request (direct-to-backend
+    // topology with no X-Forwarded-For), collapsing the login limiter into a
+    // single global counter that 429s every account at once. It is also load-
+    // bearing for the trusted-proxy X-Forwarded-For gate (#2023): the gate
+    // keys on the real TCP peer and only believes XFF when that peer is a
+    // configured trusted proxy.
+    //
+    // Boot-time guard (#2023): fail fast on startup if this wiring is ever
+    // dropped (e.g. a future refactor reverting to a plain
+    // `app.into_make_service()`), rather than silently degrading every
+    // per-IP / login limiter to a single shared bucket. The probe runs the
+    // EXACT `connect_info_make_service` adapter used by the serve call below,
+    // applied to a sentinel clone of the real router, so any change that stops
+    // injecting `ConnectInfo` fails here at startup. Gated to the serve path
+    // so unit tests that build the Router directly never trip it.
+    assert_connect_info_wired(app.clone()).await;
+    // Nexus docker connector ports (compat hook, PLAN-nexus N0.4).
+    arsenal_backend::compat::nexus::docker::connectors::start(
+        app.clone(),
+        migration_db_pool.clone(),
+        addr.ip(),
+        shutdown_token.clone(),
+    );
+    //
+    // Served through `api::serve` rather than `axum::serve` so slow clients
+    // are bounded by HTTP_HEADER_READ_TIMEOUT_SECS (#4665): axum 0.7 sets no
+    // hyper timer, so a client trickling its request head held the socket
+    // indefinitely.
+    arsenal_backend::api::serve::serve(
+        listener,
+        connect_info_make_service(app),
+        config.http_header_read_timeout(),
+        async move { http_shutdown_token.cancelled().await },
+    )
+    .await?;
+
+    tracing::info!("HTTP server shut down");
+
+    // #6253: a migration worker may be mid-transfer and never reach its next
+    // status check before the process exits
+    arsenal_backend::services::migration_service::pause_jobs_on_shutdown(
+        migration_db_pool,
+        arsenal_backend::services::cluster_work::WorkerIdentity::for_process().as_str(),
+    )
+    .await;
+
+    Ok(())
+}
+
+/// The single source of truth for installing `ConnectInfo<SocketAddr>` on the
+/// HTTP serve path (#2023). Both the real `api::serve::serve` call and the boot-time
+/// guard route through this adapter, so the guard validates exactly the wiring
+/// that is served — reverting it (e.g. to a plain `into_make_service()`) is a
+/// one-line change here that the guard then catches at startup.
+fn connect_info_make_service(
+    app: Router,
+) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<Router, std::net::SocketAddr> {
+    app.into_make_service_with_connect_info::<std::net::SocketAddr>()
+}
+
+/// Boot-time assertion that the serve-path `ConnectInfo<SocketAddr>` wiring
+/// actually injects the TCP peer address into request extensions (#2023).
+///
+/// Appends a sentinel `ConnectInfo`-reading route to the real router, wraps it
+/// with the SAME [`connect_info_make_service`] adapter the server uses, drives
+/// one synthetic connection through it, and panics if the handler does not
+/// observe the peer. A future change that stops wiring `ConnectInfo` (reverting
+/// to a plain `into_make_service()`) fails this probe at startup instead of
+/// silently collapsing every per-IP / login rate-limit bucket into one shared
+/// counter. Called only from the serve path, so unit tests that build the
+/// Router directly are unaffected.
+async fn assert_connect_info_wired(app: Router) {
+    use axum::extract::connect_info::Connected;
+    use std::net::SocketAddr;
+    use tower::Service;
+
+    const PROBE_PATH: &str = "/__connect_info_boot_probe__";
+
+    // A fake connected stream that reports a fixed peer address, mirroring how
+    // `axum::serve` feeds accepted TCP connections to the make-service.
+    #[derive(Clone)]
+    struct ProbeStream(SocketAddr);
+    impl Connected<ProbeStream> for SocketAddr {
+        fn connect_info(target: ProbeStream) -> Self {
+            target.0
+        }
+    }
+
+    let probe_peer: SocketAddr = "203.0.113.123:54321".parse().expect("probe peer parses");
+    // Sentinel route on the REAL router so the probe exercises the same
+    // make-service wiring that will serve production traffic.
+    let app = app.route(
+        PROBE_PATH,
+        axum::routing::get(
+            |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| async move {
+                peer.to_string()
+            },
+        ),
+    );
+
+    let mut make = connect_info_make_service(app);
+    // `MakeService::call` yields the per-connection service for this peer.
+    let mut svc = make
+        .call(ProbeStream(probe_peer))
+        .await
+        .expect("connect-info make-service must produce a per-connection service");
+    let request = axum::http::Request::builder()
+        .uri(PROBE_PATH)
+        .body(axum::body::Body::empty())
+        .expect("probe request builds");
+    let response = svc.call(request).await.expect("probe request must route");
+    let status = response.status();
+    assert!(
+        status.is_success(),
+        "ConnectInfo<SocketAddr> wiring is not active: boot probe returned {status} \
+         (expected the serve path's connect_info_make_service to inject the peer)"
+    );
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: 64-byte boot self-probe body; not an artifact path (#1608)
+    let body = axum::body::to_bytes(response.into_body(), 64)
+        .await
+        .expect("probe body");
+    let observed = String::from_utf8_lossy(&body);
+    assert_eq!(
+        observed,
+        probe_peer.to_string(),
+        "ConnectInfo<SocketAddr> wiring did not propagate the TCP peer to request \
+         extensions (observed {observed:?}); the per-IP / login rate-limit keying \
+         would silently collapse to a single shared bucket"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Platform-specific entrypoints
+// ---------------------------------------------------------------------------
+
+/// `arsenal healthcheck [URL]`: the image's HEALTHCHECK probe, run
+/// before any runtime or config is built (see `cli::healthcheck`). Exits the
+/// process when the subcommand is given; returns otherwise.
+fn run_healthcheck_subcommand_if_requested() {
+    use arsenal_backend::cli::healthcheck;
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--version") {
+        println!("Arsenal {}", arsenal_backend::build_info::VERSION);
+        std::process::exit(0);
+    }
+    if args.get(1).map(String::as_str) == Some(healthcheck::SUBCOMMAND) {
+        std::process::exit(healthcheck::run(&args[2..]));
+    }
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    run_healthcheck_subcommand_if_requested();
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to create tokio runtime")
+        .block_on(run_server(None));
+    arsenal_backend::telemetry::exit_code(result)
+}
+
+#[cfg(windows)]
+fn main() -> Result<()> {
+    use arsenal_backend::error::AppError;
+
+    run_healthcheck_subcommand_if_requested();
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--service") {
+        windows_service::run_as_service().map_err(|e| {
+            eprintln!("Service error: {e}");
+            AppError::Config(e.to_string())
+        })
+    } else if args.iter().any(|a| a == "--install") {
+        windows_service::install_service(&args).map_err(|e| {
+            eprintln!("Install error: {e}");
+            AppError::Config(e.to_string())
+        })
+    } else if args.iter().any(|a| a == "--uninstall") {
+        windows_service::uninstall_service().map_err(|e| {
+            eprintln!("Uninstall error: {e}");
+            AppError::Config(e.to_string())
+        })
+    } else {
+        // Console mode: same as Linux/macOS
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to create tokio runtime");
+        runtime.block_on(run_server(None))
+    }
+}
+
+/// Initialize the WASM plugin system (T068).
+///
+/// Creates the plugin registry, loads active plugins from the database,
+/// and returns both the registry and the plugin service.
+async fn initialize_wasm_plugins_if_enabled(
+    config: &Config,
+    db_pool: arsenal_store::StorePool,
+    plugins_dir: PathBuf,
+) -> Result<Option<(Arc<PluginRegistry>, Arc<WasmPluginService>)>> {
+    if !config.plugins_enabled {
+        tracing::info!(
+            event = "plugins_disabled_by_operator",
+            "WASM plugin runtime disabled by operator"
+        );
+        return Ok(None);
+    }
+
+    initialize_wasm_plugins(
+        db_pool,
+        plugins_dir,
+        config.plugins_require_signed,
+        config.plugins_trusted_pubkey.clone(),
+    )
+    .await
+    .map(Some)
+}
+
+async fn initialize_wasm_plugins(
+    db_pool: arsenal_store::StorePool,
+    plugins_dir: PathBuf,
+    require_signed: bool,
+    trusted_pubkey: Option<String>,
+) -> Result<(Arc<PluginRegistry>, Arc<WasmPluginService>)> {
+    tracing::info!("Initializing WASM plugin system");
+
+    // Create plugin registry
+    let registry = Arc::new(PluginRegistry::new().map_err(|e| {
+        arsenal_backend::error::AppError::Internal(format!(
+            "Failed to create plugin registry: {}",
+            e
+        ))
+    })?);
+
+    // Create WASM plugin service. The signature policy gates the install/reload
+    // ingress paths; startup loading below intentionally reuses already-trusted
+    // DB records and is not re-gated.
+    let wasm_service = Arc::new(WasmPluginService::new(
+        db_pool.clone(),
+        registry.clone(),
+        plugins_dir.clone(),
+        require_signed,
+        trusted_pubkey,
+    ));
+
+    // Ensure plugins directory exists
+    wasm_service.ensure_plugins_dir().await?;
+
+    // Project the compiled-in format handler registry into `format_handlers`
+    // so the table describes the handlers this binary actually provides
+    // (#3157). Idempotent; never overwrites an operator's enable/disable
+    // choice or a WASM plugin's own row.
+    match wasm_service.sync_core_format_handlers().await {
+        Ok(rows) => tracing::info!("Core format handlers synchronized ({} rows)", rows),
+        Err(e) => {
+            // The registry listing degrades to whatever is already in the
+            // table; that is not a reason to refuse to serve traffic.
+            tracing::error!("Failed to synchronize core format handlers: {}", e);
+        }
+    }
+
+    // Load active plugins from database
+    let active_plugins = load_active_plugins(&db_pool).await?;
+
+    let mut loaded_count = 0;
+    let mut error_count = 0;
+
+    for plugin in active_plugins {
+        if let Some(ref wasm_path) = plugin.wasm_path {
+            match wasm_service
+                .activate_plugin_at_startup(&plugin, std::path::Path::new(wasm_path))
+                .await
+            {
+                Ok(_) => {
+                    tracing::info!("Loaded plugin: {} v{}", plugin.name, plugin.version);
+                    loaded_count += 1;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to load plugin {}: {}. Marking as error state.",
+                        plugin.name,
+                        e
+                    );
+                    // Update plugin status to error
+                    let _ =
+                        arsenal_store::query("UPDATE plugins SET status = 'error' WHERE id = $1")
+                            .bind(plugin.id)
+                            .execute(&db_pool)
+                            .await;
+                    error_count += 1;
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        "WASM plugin system initialized: {} plugins loaded, {} errors",
+        loaded_count,
+        error_count
+    );
+
+    Ok((registry, wasm_service))
+}
+
+/// Initialize or retrieve the persistent peer identity for this instance.
+///
+/// The `is_local` row in `peer_instances` is reconciled from
+/// `PEER_INSTANCE_NAME` / `PEER_PUBLIC_ENDPOINT` on EVERY boot, exactly like
+/// `peer_instance_identity` — not only seeded at first boot — so env changes
+/// after the initial deployment reach the Peers UI instead of it showing the
+/// stale first-boot name/endpoint forever (#2832).
+async fn init_peer_identity(db: &arsenal_store::StorePool, config: &Config) -> Result<uuid::Uuid> {
+    // Check if identity already exists
+    let existing: Option<uuid::Uuid> =
+        arsenal_store::query_scalar("SELECT peer_instance_id FROM peer_instance_identity LIMIT 1")
+            .fetch_optional(db)
+            .await
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    let peer_instances =
+        arsenal_backend::services::peer_instance_service::PeerInstanceService::new(db.clone());
+
+    let id = match existing {
+        Some(id) => {
+            // Update name/endpoint in case config changed
+            arsenal_store::query(
+                "UPDATE peer_instance_identity SET name = $1, endpoint_url = $2, updated_at = NOW()",
+            )
+            .bind(&config.peer_instance_name)
+            .bind(&config.peer_public_endpoint)
+            .execute(db)
+            .await
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            id
+        }
+        None => {
+            // Generate new identity
+            let id = uuid::Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO peer_instance_identity (peer_instance_id, name, endpoint_url) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(&config.peer_instance_name)
+            .bind(&config.peer_public_endpoint)
+            .execute(db)
+            .await
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            id
+        }
+    };
+
+    peer_instances
+        .reconcile_local_instance(
+            &config.peer_instance_name,
+            &config.peer_public_endpoint,
+            &config.peer_api_key,
+        )
+        .await?;
+
+    Ok(id)
+}
+
+/// Bootstrap an OIDC provider from environment variables.  This lets operators
+/// configure OIDC entirely via env vars (OIDC_ISSUER, OIDC_CLIENT_ID,
+/// OIDC_CLIENT_SECRET, etc.) without needing admin API access first.
+///
+/// The provider named by OIDC_NAME (default `default`) is reconciled on every
+/// boot. If providers already exist but none carries that name, bootstrap skips
+/// creation and warns rather than duplicating a pre-existing provider.
+async fn bootstrap_oidc_from_env(db: &arsenal_store::StorePool) -> Result<()> {
+    use arsenal_backend::services::auth_config_service::{
+        plan_provider_reconcile, AuthConfigService, ReconcileAction, UpdateOidcConfigRequest,
+    };
+    use arsenal_backend::services::oidc_env_bootstrap::{
+        plan_admin_group_reconcile, plan_mapping_reconcile, warn_discarded_mapping_keys,
+        AdminGroupReconcile,
+    };
+
+    let req = match build_oidc_bootstrap_request() {
+        Some(r) => r,
+        None => {
+            // #2819: the OIDC_* env vars are absent (removed or never set).
+            // Any provider a previous boot seeded from the environment must
+            // not outlive its configuration: disable (never delete) rows the
+            // bootstrap owns, so the login page stops advertising a flow
+            // that can no longer complete and local login recovers once no
+            // enabled provider remains. Admin-created providers — and
+            // env-seeded rows an admin later edited or toggled (which clears
+            // the `env_seeded` marker) — are untouched.
+            for name in AuthConfigService::disable_env_seeded_oidc(db).await? {
+                tracing::warn!(
+                    "Disabled OIDC provider '{}': it was seeded from OIDC_* environment \
+                     variables that are no longer set. Re-set the env vars to re-enable it, \
+                     or re-enable it via the admin API to take manual ownership.",
+                    name
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    // Reconcile the env-managed provider (matched by name) on every boot so
+    // changing OIDC_* env and redeploying takes effect. Other (UI-created)
+    // providers are left untouched.
+    let existing = AuthConfigService::list_oidc(db).await?;
+    let pairs: Vec<(uuid::Uuid, String)> =
+        existing.iter().map(|c| (c.id, c.name.clone())).collect();
+
+    match plan_provider_reconcile(&req.name, &pairs) {
+        ReconcileAction::Create => {
+            let mut req = req;
+            // Record which mapping keys came from the environment (#3507) so
+            // the next boot can tell an env-set key (removable by unsetting
+            // the variable) from one an admin set through the admin API
+            // (preserved). Nothing exists to discard on a create.
+            req.attribute_mapping = Some(
+                plan_mapping_reconcile(&serde_json::json!({}), req.attribute_mapping.as_ref())
+                    .desired,
+            );
+            let config = AuthConfigService::create_oidc(db, req).await?;
+            // Record env ownership so removing the env vars later disables
+            // this row rather than leaving it advertised forever (#2819).
+            AuthConfigService::mark_oidc_env_seeded(db, config.id).await?;
+            tracing::info!(
+                "Bootstrapped OIDC provider '{}' (id={}) from environment variables",
+                config.name,
+                config.id
+            );
+        }
+        ReconcileAction::Update(id) => {
+            let name = req.name.clone();
+            let mut update: UpdateOidcConfigRequest = req.into();
+            // `OIDC_ADMIN_GROUP` is env-definitive like every other key the
+            // bootstrap writes: the conversion above replaces the whole
+            // attribute_mapping, so an unset variable clears a persisted admin
+            // group and group-based admin elevation stops (#3420). Log the
+            // transition either way — silently changing who is admin, in
+            // either direction, is the part operators cannot audit.
+            if let Some(current) = existing.iter().find(|c| c.id == id) {
+                // #3507: the replace above is applied to a *complete* desired
+                // mapping instead of the handful of keys OIDC_* derives, so
+                // admin-API-set keys the environment does not own survive the
+                // boot. Env-owned keys still win, and an env-owned key the
+                // environment stopped setting is still deleted.
+                let plan = plan_mapping_reconcile(
+                    &current.attribute_mapping,
+                    update.attribute_mapping.as_ref(),
+                );
+                warn_discarded_mapping_keys(&name, &plan.discarded);
+                update.attribute_mapping = Some(plan.desired);
+                match plan_admin_group_reconcile(
+                    update.admin_group.as_deref(),
+                    &current.attribute_mapping,
+                ) {
+                    AdminGroupReconcile::Set { from: None, to } => tracing::info!(
+                        "OIDC provider '{}': OIDC_ADMIN_GROUP sets the admin group to '{}'",
+                        name,
+                        to
+                    ),
+                    AdminGroupReconcile::Set {
+                        from: Some(from),
+                        to,
+                    } => tracing::info!(
+                        "OIDC provider '{}': OIDC_ADMIN_GROUP changes the admin group from \
+                         '{}' to '{}'",
+                        name,
+                        from,
+                        to
+                    ),
+                    AdminGroupReconcile::Cleared(previous) => tracing::warn!(
+                        "OIDC provider '{}': OIDC_ADMIN_GROUP is not set, so the persisted admin \
+                         group '{}' is being cleared and members of that group will no longer be \
+                         granted admin on login. Set OIDC_ADMIN_GROUP to keep it; the env \
+                         bootstrap owns this provider's attribute mapping.",
+                        name,
+                        previous
+                    ),
+                    AdminGroupReconcile::Unchanged => {}
+                }
+            }
+            let cfg = AuthConfigService::update_oidc(db, id, update).await?;
+            // `update_oidc` clears the env-ownership marker (admin updates
+            // take ownership); the bootstrap is the env, so re-assert it.
+            AuthConfigService::mark_oidc_env_seeded(db, cfg.id).await?;
+            tracing::info!(
+                "Reconciled env-managed OIDC provider '{}' (id={}) from environment variables",
+                name,
+                cfg.id
+            );
+        }
+        ReconcileAction::Skip(existing_name) => {
+            tracing::warn!(
+                "OIDC_* env set but an OIDC provider ('{}') already exists and none is named \
+                 '{}'; env bootstrap skipped to avoid creating a duplicate. Set OIDC_NAME to the \
+                 existing provider's name (or rename it to '{}') to let env vars manage it, or \
+                 unset OIDC_*.",
+                existing_name,
+                req.name,
+                req.name
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve a secret for a path where a broken `<NAME>_FILE` must not take the
+/// process down (#4142): log the error — naming the variable and the path,
+/// never the contents — and treat the secret as absent, exactly as if the
+/// variable were unset.
+fn env_secret_or_log(name: &str, on_error: &str) -> Option<String> {
+    match arsenal_backend::config::secret_or_env(name) {
+        Ok(secret) => secret,
+        Err(e) => {
+            tracing::error!(error = %e, "{name}_FILE is set but unusable; {on_error}");
+            None
+        }
+    }
+}
+
+/// Build a CreateOidcConfigRequest from OIDC_* environment variables.
+/// An explicit PKCE client can omit its secret. Configuration errors still stop bootstrap.
+///
+/// Reading the process environment is all this does; the assembly and every
+/// reconcile decision live in `services::oidc_env_bootstrap` so they are
+/// covered by the library's unit-test target (the binary target's tests are
+/// not built by `cargo test --lib`).
+fn build_oidc_bootstrap_request(
+) -> Option<arsenal_backend::services::auth_config_service::CreateOidcConfigRequest> {
+    use arsenal_backend::services::oidc_env_bootstrap::{
+        build_oidc_request_from_values, OidcEnvVars,
+    };
+
+    build_oidc_request_from_values(OidcEnvVars {
+        name: std::env::var("OIDC_NAME").ok(),
+        issuer: std::env::var("OIDC_ISSUER").ok(),
+        client_id: std::env::var("OIDC_CLIENT_ID").ok(),
+        client_secret: arsenal_backend::config::secret_or_env("OIDC_CLIENT_SECRET")
+            .map_err(|e| tracing::error!(error = %e, "not bootstrapping OIDC"))
+            .ok()?,
+        scopes: std::env::var("OIDC_SCOPES").ok(),
+        groups_claim: std::env::var("OIDC_GROUPS_CLAIM").ok(),
+        admin_group: std::env::var("OIDC_ADMIN_GROUP").ok(),
+        redirect_uri: std::env::var("OIDC_REDIRECT_URI").ok(),
+        username_claim: std::env::var("OIDC_USERNAME_CLAIM").ok(),
+        email_claim: std::env::var("OIDC_EMAIL_CLAIM").ok(),
+        map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
+        auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
+        pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
+    })
+}
+
+/// Bootstrap an LDAP provider from environment variables.  This lets operators
+/// configure LDAP entirely via env vars (LDAP_URL, LDAP_BASE_DN, LDAP_BIND_DN,
+/// etc.) without needing admin API access first.  Mirrors
+/// `bootstrap_oidc_from_env` (fixes #1434).
+///
+/// The provider named by LDAP_NAME (default `default`) is reconciled on every
+/// boot. If providers already exist but none carries that name, bootstrap skips
+/// creation and warns rather than duplicating a pre-existing provider (#1887).
+/// The reconcile writes only the fields the environment owns and preserves
+/// admin-API-set values for the rest (#3904); the rule lives in
+/// `services::ldap_env_bootstrap`.
+async fn bootstrap_ldap_from_env(db: &arsenal_store::StorePool) -> Result<()> {
+    use arsenal_backend::services::auth_config_service::AuthConfigService;
+    use arsenal_backend::services::ldap_env_bootstrap::{
+        reconcile_ldap_from_env, warn_discarded_fields, LdapEnvOutcome,
+    };
+
+    let req = match build_ldap_bootstrap_request() {
+        Some(r) => r,
+        None => {
+            // LDAP_* is not set: disable any provider the env bootstrap still
+            // manages (#4857, the #2819 OIDC pattern), so the login page
+            // stops offering only an LDAP form for a directory the operator
+            // removed and local login recovers once no enabled provider
+            // remains. Admin-created providers, and env-seeded ones an
+            // administrator re-enabled, are untouched.
+            for name in AuthConfigService::disable_env_managed_ldap(db).await? {
+                tracing::warn!(
+                    "Disabled LDAP provider '{}': it was seeded from LDAP_* environment \
+                     variables that are no longer set. Re-enable it via the admin API to keep \
+                     using it (that also takes manual ownership of it).",
+                    name
+                );
+            }
+            return Ok(());
+        }
+    };
+    let wanted = req.name.clone();
+
+    match reconcile_ldap_from_env(db, req).await? {
+        LdapEnvOutcome::Created { id, name } => tracing::info!(
+            "Bootstrapped LDAP provider '{}' (id={}) from environment variables",
+            name,
+            id
+        ),
+        LdapEnvOutcome::Reconciled {
+            id,
+            name,
+            discarded,
+        } => {
+            warn_discarded_fields(&name, &discarded);
+            tracing::info!(
+                "Reconciled env-managed LDAP provider '{}' (id={}) from environment variables",
+                name,
+                id
+            );
+        }
+        LdapEnvOutcome::Skipped { existing_name } => tracing::warn!(
+            "LDAP_* env set but an LDAP provider ('{}') already exists and none is named \
+             '{}'; env bootstrap skipped to avoid creating a duplicate. Set LDAP_NAME to the \
+             existing provider's name (or rename it to '{}') to let env vars manage it, or \
+             unset LDAP_*.",
+            existing_name,
+            wanted,
+            wanted
+        ),
+    }
+
+    Ok(())
+}
+
+/// Build a CreateLdapConfigRequest from LDAP_* environment variables.
+/// Returns None if any of the required env vars are missing or empty. The
+/// assembly itself lives in `services::ldap_env_bootstrap` so the library's
+/// unit-test target covers it.
+fn build_ldap_bootstrap_request(
+) -> Option<arsenal_backend::services::auth_config_service::CreateLdapConfigRequest> {
+    use arsenal_backend::services::ldap_env_bootstrap::{
+        build_ldap_request_from_values, LdapEnvVars,
+    };
+
+    build_ldap_request_from_values(LdapEnvVars {
+        name: std::env::var("LDAP_NAME").ok(),
+        url: std::env::var("LDAP_URL").ok(),
+        base_dn: std::env::var("LDAP_BASE_DN").ok(),
+        bind_dn: std::env::var("LDAP_BIND_DN").ok(),
+        bind_password: env_secret_or_log("LDAP_BIND_PASSWORD", "not bootstrapping LDAP"),
+        user_filter: std::env::var("LDAP_USER_FILTER").ok(),
+        username_attr: std::env::var("LDAP_USERNAME_ATTR").ok(),
+        email_attr: std::env::var("LDAP_EMAIL_ATTR").ok(),
+        display_name_attr: std::env::var("LDAP_DISPLAY_NAME_ATTR").ok(),
+        groups_attr: std::env::var("LDAP_GROUPS_ATTR").ok(),
+        group_base_dn: std::env::var("LDAP_GROUP_BASE_DN").ok(),
+        group_filter: std::env::var("LDAP_GROUP_FILTER").ok(),
+        admin_group_dn: std::env::var("LDAP_ADMIN_GROUP_DN").ok(),
+        use_starttls: std::env::var("LDAP_USE_STARTTLS").ok(),
+    })
+}
+
+/// Provision the initial admin user on first boot and determine setup mode.
+///
+/// Returns `true` when the API should be locked until the admin changes
+/// the default password (i.e. `must_change_password` is still set and no
+/// explicit `ADMIN_PASSWORD` env var was provided). A password preset via
+/// `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803) deliberately still returns `true`:
+/// it is a bootstrap credential, not a final one.
+///
+/// Uses a tenant-scoped IndentiaDB lease to prevent race conditions when multiple
+/// replicas start simultaneously.  The lock is held for the duration of the
+/// check-and-create sequence so only one replica performs the initial insert.
+async fn provision_admin_user(
+    db: &arsenal_store::StorePool,
+    storage_path: &str,
+    policy: &PasswordPolicyConfig,
+) -> Result<bool> {
+    use std::path::Path;
+
+    // Skip admin provisioning when SSO handles admin assignment (issue #211)
+    if std::env::var("SKIP_ADMIN_PROVISIONING")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("true")
+    {
+        tracing::info!(
+            "SKIP_ADMIN_PROVISIONING=true - skipping built-in admin user creation. \
+             Admin access must be granted via SSO group mapping."
+        );
+        return Ok(false);
+    }
+
+    // #4142: ADMIN_PASSWORD may also come from a mounted secret file
+    // (ADMIN_PASSWORD_FILE). Resolve it once so every read below sees the
+    // same value; a configured-but-unusable file aborts startup rather than
+    // silently degrading to a generated password.
+    let admin_password = arsenal_backend::config::secret_or_env("ADMIN_PASSWORD")
+        .map_err(arsenal_backend::error::AppError::Config)?;
+
+    // #2803: a password preset by the deployment (env var, or a mounted
+    // secret file) is consulted ONLY on the create branch below, so a restart
+    // can never reset an admin that already exists -- including one whose
+    // password was deliberately changed after the first boot.
+    let preset_password = resolve_initial_admin_password(
+        std::env::var(INITIAL_ADMIN_PASSWORD_ENV).ok(),
+        std::env::var(INITIAL_ADMIN_PASSWORD_FILE_ENV).ok(),
+    );
+    let preset_configured = preset_password.is_some();
+
+    let storage_dir = Path::new(storage_path);
+    let password_file = storage_dir.join("admin.password");
+
+    // Ensure the storage directory exists before we try to write anything.
+    // Docker named volumes normally create the mount point, but bind mounts,
+    // alternative runtimes (Podman rootless, Kubernetes emptyDir), and custom
+    // STORAGE_PATH values may not.  Creating it here avoids a silent failure
+    // when writing the admin password file later. (fixes #787)
+    if let Err(e) = std::fs::create_dir_all(storage_dir) {
+        tracing::warn!(
+            "Could not create storage directory {}: {}",
+            storage_dir.display(),
+            e
+        );
+    }
+
+    // Acquire a cluster-wide advisory lock so that concurrent replicas
+    // serialize their admin provisioning.  The lock key is a stable hash
+    // of a well-known string.  We use a transaction-scoped lock
+    // (registry_tx_lease) so it is automatically released when the
+    // transaction commits or rolls back.
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    arsenal_store::query("SELECT registry_tx_lease(hashtext('admin_password_init'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    // #2875: detect installs already affected by the pre-fix collision. A row
+    // that is `auth_provider = 'local'` yet still carries a federated
+    // `external_id` is the fingerprint of a federated identity that a prior
+    // build merged into the built-in local admin. We cannot safely un-merge it
+    // automatically (the original local-admin credentials were overwritten and
+    // the federated user's original username is lost), so surface it loudly for
+    // manual remediation. Read-only; never mutates.
+    let collided: Option<(i64,)> = arsenal_store::query_as(
+        "SELECT COUNT(*) FROM users WHERE auth_provider = 'local' AND external_id IS NOT NULL",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+    if let Some((n,)) = collided {
+        if n > 0 {
+            tracing::error!(
+                collided_accounts = n,
+                "SECURITY (#2875): {n} local account(s) still carry a federated external_id -- the \
+                 fingerprint of an SSO identity merged into a local account by a pre-fix build. \
+                 Review these rows: an operator should verify each account's true owner, reset the \
+                 built-in admin credential, and clear the stray external_id on any account that \
+                 should remain local. See the v1.6.3 advisory.",
+            );
+        }
+    }
+
+    // Re-check admin existence while holding the lock (double-check pattern).
+    //
+    // #2875: only a NON-FEDERATED admin counts as "the built-in admin exists".
+    // A federated (SSO) principal always carries `external_id`; if such a user
+    // happens to be admin (e.g. an OIDC user named `admin` under
+    // SKIP_ADMIN_PROVISIONING, or granted admin then demoted), it must NOT be
+    // mistaken for the built-in local admin here -- otherwise the maintenance
+    // branch below would flip its `auth_provider` to 'local' and stamp the
+    // built-in admin password onto it, merging the two identities. Excluding
+    // `external_id IS NOT NULL` routes that case to the create branch, whose
+    // upsert is itself guarded against clobbering a federated row.
+    //
+    // The row examined here is the built-in `admin` account and only that one
+    // (#4634). Everything that follows -- arming the setup gate, regenerating
+    // `admin.password`, rewriting the password hash -- is about that account
+    // (every write below is keyed on `username = 'admin'`, and the password
+    // file and the setup instructions name it). The lookup used to be
+    // `LIMIT 1` over EVERY local admin with no `ORDER BY`, so an unrelated
+    // admin created in the UI with a temporary password and not yet logged in
+    // could be the row returned: the gate armed on its flag and the real
+    // `admin`, with nothing pending, had its password replaced. Other admins
+    // with a pending change are still forced to rotate at their own login.
+    //
+    // `is_active` is read alongside, NOT filtered on (#3723): filtering would
+    // route a deactivated built-in admin to the create branch, whose upsert
+    // overwrites its hash and re-arms the gate on every boot.
+    let admin_row: Option<(bool, bool)> = arsenal_store::query_as(
+        "SELECT must_change_password, is_active FROM users \
+         WHERE username = 'admin' AND is_admin = true AND external_id IS NULL",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    // No built-in `admin`, but another local admin exists (the operator renamed
+    // or removed it): an admin account is already provisioned, so there is
+    // nothing to create, no password to regenerate and no gate to arm. This is
+    // the "an admin exists" half of the old lookup, kept as a plain existence
+    // check that cannot depend on row order.
+    if admin_row.is_none() {
+        let other_local_admin: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE is_admin = true AND external_id IS NULL)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+        if other_local_admin {
+            tx.commit()
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            return Ok(false);
+        }
+    }
+
+    let demo_mode = matches!(std::env::var("DEMO_MODE").as_deref(), Ok("true" | "1"));
+
+    if let Some((must_change, is_active)) = admin_row {
+        // Ensure existing admin user always has auth_provider = 'local' so
+        // password-based login works.  This is a no-op when the column is
+        // already correct but fixes installs that ended up with a wrong value.
+        arsenal_store::query(
+            "UPDATE users SET auth_provider = 'local' \
+             WHERE username = 'admin' AND auth_provider != 'local' \
+               AND external_id IS NULL",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+        // #4313: say so when ADMIN_PASSWORD no longer matches the account.
+        // It only seeds the admin on first boot, so editing it afterwards (a
+        // quickstart user trying to "set" the password in .env) used to
+        // change nothing and leave no trace of why the login kept failing.
+        admin_password_env_ignored(&mut tx, admin_password.clone()).await?;
+
+        if !must_change && !demo_mode {
+            if let Some(env_pw) = admin_password.as_deref() {
+                if is_insecure_default_password(env_pw) {
+                    tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
+                    arsenal_store::query(
+                        "UPDATE users SET must_change_password = true WHERE username = 'admin'",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        if must_change {
+            // #3723: a deactivated built-in admin cannot log in (local auth
+            // filters on `is_active`), so nobody could complete the
+            // change-password flow the gate points at. Arming it would lock
+            // the whole instance -- anonymous reads included -- with no
+            // in-band way out, and regenerating a password for the account
+            // would advertise a credential that can never be accepted.
+            if !is_active {
+                tracing::warn!(
+                    "Built-in admin user is deactivated; not arming the setup gate \
+                     because nobody could complete the password change. Set \
+                     SKIP_ADMIN_PROVISIONING=true for SSO-only deployments."
+                );
+                tx.commit()
+                    .await
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+                return Ok(false);
+            }
+            tracing::warn!(
+                "Admin user has not changed default password. \
+                 API is locked until password is changed."
+            );
+            // R46: ids of encrypted passwords revoked by a regeneration
+            // below, marked in the token cache once `tx` commits.
+            let mut revoked_encrypted = Vec::new();
+            if password_file.exists() {
+                tracing::info!("Admin password file: {}", password_file.display());
+            } else if preset_configured {
+                // #2803: when the initial password was preset, no password
+                // file was ever written -- the credential lives in the
+                // deployment's secret store, not in this volume. A missing
+                // file therefore does not mean the plaintext was lost, and
+                // regenerating would invalidate the credential the operator
+                // still holds on every single restart.
+                tracing::info!(
+                    "Initial admin password was preset via {} (or its _FILE variant); \
+                     no admin.password file is written for that path and none is \
+                     regenerated. The preset password stays valid until it is changed.",
+                    INITIAL_ADMIN_PASSWORD_ENV
+                );
+            } else {
+                // The password file is missing (deleted, volume recreated, or
+                // the initial write failed).  Generate a new password, write
+                // the file FIRST, then update the DB hash.  If the file write
+                // fails we skip the DB update so the old hash remains usable
+                // on retry.
+                tracing::warn!(
+                    "Admin password file missing at {}. Regenerating password.",
+                    password_file.display()
+                );
+                let password = generate_random_password();
+                if let Err(e) = write_admin_password_file(&password_file, &password) {
+                    tracing::error!("Failed to write admin password file: {}", e);
+                    tracing::error!(
+                        "Admin password could not be persisted. \
+                         Re-run the server or check file permissions for: {}",
+                        password_file.display()
+                    );
+                } else {
+                    // File written successfully, now update the DB hash to match.
+                    let password_hash = AuthService::hash_password(&password).await?;
+                    // #2875: never write the built-in admin password onto a
+                    // federated row; scope strictly to the local, non-federated
+                    // built-in admin.
+                    let rotated: Option<uuid::Uuid> = arsenal_store::query_scalar(
+                        "UPDATE users SET password_hash = $1 \
+                         WHERE username = 'admin' AND auth_provider = 'local' \
+                           AND external_id IS NULL \
+                         RETURNING id",
+                    )
+                    .bind(&password_hash)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+                    // R42: the compat encrypted password is derived from the
+                    // hash just replaced; revoke it in the same transaction.
+                    if let Some(admin_id) = rotated {
+                        revoked_encrypted =
+                            arsenal_backend::compat::system::revoke_encrypted_passwords(
+                                &mut tx, admin_id,
+                            )
+                            .await?;
+                    }
+                    log_admin_setup_banner(&password_file, Some(&password));
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            arsenal_backend::compat::system::mark_encrypted_passwords_revoked(&revoked_encrypted);
+            return Ok(true);
+        }
+        tx.commit()
+            .await
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+        return Ok(false);
+    }
+
+    // --- No admin user exists yet: create one. ---
+
+    let InitialAdminCredential {
+        password,
+        must_change,
+        preset_from,
+    } = match decide_initial_admin_credential(
+        admin_password.clone(),
+        preset_password,
+        demo_mode,
+        policy,
+    ) {
+        Ok(cred) => cred,
+        Err(e) => {
+            // Release the advisory lock before aborting startup so a replica
+            // that is configured correctly is not blocked behind us.
+            tx.rollback()
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            return Err(e);
+        }
+    };
+
+    // Write the password file BEFORE updating the database.  If the file
+    // write fails, we abort without inserting the DB row so the next startup
+    // can retry cleanly.  This avoids the scenario where the hash is in the
+    // DB but the plaintext is lost.
+    // A preset password is never written to disk: it is already held by the
+    // deployment, and copying it into the storage volume would spread a secret
+    // that a `_FILE` secret mount exists precisely to keep out of it (#2803).
+    if must_change && preset_from.is_none() {
+        if let Err(e) = write_admin_password_file(&password_file, &password) {
+            tracing::error!("Failed to write admin password file: {}", e);
+            tracing::error!(
+                "Admin password could not be persisted. \
+                 Re-run the server or check file permissions for: {}",
+                password_file.display()
+            );
+            // Roll back the transaction (advisory lock released).  The next
+            // replica or restart will retry.
+            tx.rollback()
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            return Err(arsenal_backend::error::AppError::Config(format!(
+                "Cannot persist admin password file at {}. \
+                 Fix file permissions and restart.",
+                password_file.display()
+            )));
+        }
+    }
+
+    let password_hash = AuthService::hash_password(&password).await?;
+
+    // #2875: the built-in admin is keyed on username='admin'. If a FEDERATED
+    // (SSO) user already holds that username, the ON CONFLICT upsert must NOT
+    // clobber it -- doing so would stamp the built-in admin password onto the
+    // federated account and flip it to a local login, merging the two
+    // identities into one admin account. The WHERE on DO UPDATE restricts the
+    // update to a genuine local, non-federated row; when the conflicting row is
+    // federated the update is skipped (no row returned) and we refuse to
+    // provision rather than hijack the identity.
+    let provisioned: Option<uuid::Uuid> = arsenal_store::query_scalar(
+        r#"
+        INSERT INTO users (username, email, password_hash, is_admin, must_change_password, auth_provider)
+        VALUES ('admin', 'admin@localhost', $1, true, $2, 'local')
+        ON CONFLICT (username) DO UPDATE
+            SET password_hash = EXCLUDED.password_hash,
+                must_change_password = EXCLUDED.must_change_password,
+                auth_provider = 'local'
+            WHERE users.auth_provider = 'local' AND users.external_id IS NULL
+        RETURNING id
+        "#,
+    )
+    .bind(&password_hash)
+    .bind(must_change)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    let Some(admin_id) = provisioned else {
+        // The 'admin' username is held by a federated (external_id IS NOT NULL)
+        // account. Refuse to overwrite it. Do NOT abort startup (the federated
+        // account may legitimately be the SSO-managed admin); log loudly and
+        // continue without a built-in local admin.
+        tx.rollback()
+            .await
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+        tracing::error!(
+            "Refusing to provision the built-in 'admin' user: the username 'admin' is already held \
+             by a federated (SSO) account. Overwriting it would merge that identity with the local \
+             admin (#2875). Rename or remove the federated account, or set \
+             SKIP_ADMIN_PROVISIONING=true to let SSO manage admin access. Continuing without a \
+             built-in local admin."
+        );
+        return Ok(false);
+    };
+    // R42: when the upsert replaced the hash of an existing local `admin` row,
+    // an encrypted password derived from the old hash must not outlive it. A
+    // freshly inserted row has none, so this is a no-op there.
+    let revoked_encrypted =
+        arsenal_backend::compat::system::revoke_encrypted_passwords(&mut tx, admin_id).await?;
+
+    tx.commit()
+        .await
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+    arsenal_backend::compat::system::mark_encrypted_passwords_revoked(&revoked_encrypted);
+
+    if must_change {
+        if let Some(var) = preset_from {
+            // Name the variable, never the value: the whole point of the
+            // `_FILE` form is that the password stays out of anything that
+            // reads the environment, and a log line would undo that.
+            tracing::info!(
+                "Initial admin user 'admin' created with the password supplied via {}. \
+                 No admin.password file was written -- the credential is held by the \
+                 deployment. The API is LOCKED until that password is changed on first \
+                 login.",
+                var
+            );
+            return Ok(true);
+        }
+        // Only echo the plaintext when we generated it ourselves. If the
+        // password came from ADMIN_PASSWORD but matched an insecure default,
+        // it was already supplied by the operator and is presumably logged
+        // elsewhere; we still force a change but don't re-emit it.
+        let echo = admin_password.is_none();
+        log_admin_setup_banner(&password_file, echo.then_some(password.as_str()));
+        Ok(true)
+    } else {
+        tracing::info!("Admin user created with password from ADMIN_PASSWORD env var");
+        Ok(false)
+    }
+}
+
+/// Whether `ADMIN_PASSWORD` is set but no longer matches the built-in admin
+/// account that already exists, logging a warning when it does not (#4313).
+///
+/// `ADMIN_PASSWORD` is applied only when the admin account is created; a
+/// restart never resets an existing password (#2803). An operator who edits
+/// the variable after the first boot therefore logs in with a password the
+/// account never had, and nothing said why. The value is compared, never
+/// logged.
+async fn admin_password_env_ignored(
+    tx: &mut arsenal_store::StoreConnection,
+    admin_password: Option<String>,
+) -> Result<bool> {
+    let Some(env_pw) = admin_password.filter(|p| !p.is_empty()) else {
+        return Ok(false);
+    };
+    let hash: Option<String> = arsenal_store::query_scalar(
+        "SELECT password_hash FROM users \
+         WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
+           AND auth_provider = 'local'",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?
+    .flatten();
+    let Some(hash) = hash else {
+        return Ok(false);
+    };
+    if AuthService::verify_password(&env_pw, &hash)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    tracing::warn!(
+        "ADMIN_PASSWORD is set but does not match the existing 'admin' account, so it is \
+         being ignored: it only sets the password when the account is first created, and a \
+         restart never resets it. Log in with the password from the first boot (an \
+         installer-generated .env records it; otherwise see admin.password in the storage \
+         volume) and change it in the UI. For a fresh evaluation stack, remove the volumes \
+         (docker compose down -v) and start again."
+    );
+    Ok(true)
+}
+
+/// Generate a random 20-character password for the admin user.
+fn generate_random_password() -> String {
+    const CHARSET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*";
+    let mut rng = rand::rng();
+    (0..20)
+        .map(|_| {
+            let idx = rng.random_range(0..CHARSET.len());
+            CHARSET[idx] as char
+        })
+        .collect()
+}
+
+/// Write the admin password and setup instructions to a file.
+///
+/// Returns `Ok(())` on success.  On failure the error is propagated so that
+/// callers can avoid updating the database hash (preventing the "hash in DB
+/// but plaintext lost" scenario).
+fn write_admin_password_file(
+    password_file: &std::path::Path,
+    password: &str,
+) -> std::io::Result<()> {
+    let file_contents = format!(
+        "{}\n\n\
+        # ONE-TIME SETUP -- this password must be changed before the API unlocks.\n\
+        #\n\
+        # Step 1: Login to get a JWT token:\n\
+        #   curl -s -X POST http://localhost:8080/api/v1/auth/login \\\n\
+        #     -H 'Content-Type: application/json' \\\n\
+        #     -d '{{\"username\":\"admin\",\"password\":\"<password-above>\"}}'\n\
+        #\n\
+        # Step 2: Change the password (use the access_token from step 1):\n\
+        #   curl -s -X POST http://localhost:8080/api/v1/users/me/password \\\n\
+        #     -H 'Authorization: Bearer <access_token>' \\\n\
+        #     -H 'Content-Type: application/json' \\\n\
+        #     -d '{{\"current_password\":\"<password-above>\",\"new_password\":\"<your-new-password>\"}}'\n\
+        #\n\
+        # The API is LOCKED until you complete these steps.\n\
+        # Do NOT use this password directly in API calls -- you must login first.\n",
+        password
+    );
+    write_file_private(password_file, file_contents.as_bytes())?;
+    tracing::info!("Admin password written to: {}", password_file.display());
+    Ok(())
+}
+
+/// Write `contents` to `path` so that the file is never observable at
+/// world-readable permissions.
+///
+/// The bytes go to a freshly created sibling temp file (same directory, so the
+/// final `rename` is atomic), which on unix is opened with mode 0o600 via
+/// `O_CREAT | O_EXCL`. Only after the data is flushed to disk is the temp file
+/// renamed over the target. This closes the TOCTOU window that a
+/// `write()`-then-`set_permissions()` sequence leaves open, during which the
+/// file exists at the process umask (typically world-readable) before the
+/// follow-up chmod. The temp file is removed if any step fails.
+fn write_file_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    // A random suffix keeps the temp name unpredictable (so a co-tenant can't
+    // pre-create it) and avoids collisions with a leftover temp from a crash.
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}.{:016x}",
+        file_name,
+        std::process::id(),
+        rand::rng().random::<u64>(),
+    ));
+
+    let mut file = open_private_new(&tmp)?;
+    let result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Create a brand-new file for writing, private to the owner where the platform
+/// supports it. `create_new` (O_EXCL) guarantees we are not following a symlink
+/// or clobbering an attacker-planted file.
+#[cfg(unix)]
+fn open_private_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    // Non-unix build (e.g. the Windows service): there is no umask/0o600, so
+    // fall back to a plain exclusive create. The temp+rename still avoids the
+    // partially-written-file window; file ACLs inherit from the parent dir.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Build the banner's password line.
+///
+/// By default the plaintext is NOT echoed to logs -- only a pointer to the file
+/// is shown -- so the initial admin password does not leak into log
+/// aggregators. Operators who want the old behaviour can opt in explicitly with
+/// `ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD=true`.
+fn admin_banner_password_line(password_file: &std::path::Path, password: Option<&str>) -> String {
+    let log_password = std::env::var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("true");
+
+    match (password, log_password) {
+        (Some(pw), true) => format!("  Password:  {}\n", pw),
+        _ => format!("  Password:  see file {}\n", password_file.display()),
+    }
+}
+
+/// Log the setup banner with instructions for the admin user.
+///
+/// The banner points operators at the password file rather than echoing the
+/// plaintext: the file is written 0o600 and the password is single-use anyway
+/// (the API is locked behind `must_change_password = true` and the first login
+/// forces a rotation). Set `ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD=true` to also
+/// echo the plaintext into logs (not recommended on shared log aggregators;
+/// issue #1009).
+fn log_admin_setup_banner(password_file: &std::path::Path, password: Option<&str>) {
+    let password_line = admin_banner_password_line(password_file, password);
+
+    tracing::info!(
+        "\n\
+        ===========================================================\n\
+        \n\
+          Initial admin user created.\n\
+        \n\
+          Username:  admin\n\
+        {}\
+        \n\
+          File:      {}\n\
+          The password is the file's first line. Read it with:\n\
+            Docker:      docker exec arsenal-backend head -n1 {}\n\
+            Kubernetes:  kubectl exec deploy/arsenal-backend -- head -n1 {}\n\
+        \n\
+          The API is LOCKED until you change this password.\n\
+          Open the web UI and log in -- you will be redirected to\n\
+          the forced-change-password screen. Alternatively call\n\
+          POST /api/v1/auth/login then POST /api/v1/users/me/password.\n\
+        \n\
+          The password is written only to the file above and is NOT\n\
+          logged. Rotate it on first login. Set\n\
+          ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD=true to also echo it here.\n\
+        \n\
+        ===========================================================",
+        password_line,
+        password_file.display(),
+        password_file.display(),
+        password_file.display(),
+    );
+}
+
+fn is_insecure_default_password(password: &str) -> bool {
+    const INSECURE_DEFAULTS: &[&str] = &[
+        "admin",
+        "password",
+        "changeme",
+        "admin123",
+        "Password1",
+        "letmein",
+        "welcome",
+        "123456",
+        "admin1234",
+        "default",
+    ];
+    INSECURE_DEFAULTS
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(password))
+}
+
+/// Env var carrying the preset initial admin password (#2803).
+const INITIAL_ADMIN_PASSWORD_ENV: &str = "INITIAL_ADMIN_PASSWORD";
+
+/// Env var carrying the *path* to a file holding the preset initial admin
+/// password (#2803). Prefer this one: a value in `INITIAL_ADMIN_PASSWORD` is
+/// visible to anything that can read the process environment -- `docker
+/// inspect`, the Kubernetes pod spec, `/proc/<pid>/environ` -- whereas a
+/// mounted secret file is not.
+const INITIAL_ADMIN_PASSWORD_FILE_ENV: &str = "INITIAL_ADMIN_PASSWORD_FILE";
+
+/// Resolve the preset initial admin password from either a direct
+/// `INITIAL_ADMIN_PASSWORD` value or a path in `INITIAL_ADMIN_PASSWORD_FILE`,
+/// returning the password together with the name of the variable it came from
+/// (for diagnostics that must never contain the password itself).
+///
+/// Mirrors the `*_FILE` secret-mounting convention this codebase already uses
+/// for `DEPENDENCY_TRACK_API_KEY_FILE` (issue #2084), including its
+/// precedence: the direct value wins when both are set. File contents are
+/// trimmed of surrounding whitespace/newlines. A blank variable, an empty
+/// path, a missing file, or an empty/whitespace-only file all yield `None`.
+///
+/// Trimming means a password with leading or trailing whitespace cannot be
+/// delivered by either form. That matches `resolve_api_key` and is the lesser
+/// evil: `echo secret > /run/secrets/pw` appends a newline, and silently
+/// seeding an admin whose password ends in `\n` -- unreachable from any login
+/// form -- is far more likely than an operator deliberately choosing
+/// surrounding whitespace.
+fn resolve_initial_admin_password(
+    direct: Option<String>,
+    password_file: Option<String>,
+) -> Option<(String, &'static str)> {
+    if let Some(pw) = direct {
+        let pw = pw.trim();
+        if !pw.is_empty() {
+            return Some((pw.to_string(), INITIAL_ADMIN_PASSWORD_ENV));
+        }
+    }
+
+    let path = password_file?;
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+
+    match std::fs::read_to_string(path) {
+        Ok(contents) => {
+            let pw = contents.trim();
+            if pw.is_empty() {
+                None
+            } else {
+                Some((pw.to_string(), INITIAL_ADMIN_PASSWORD_FILE_ENV))
+            }
+        }
+        Err(e) => {
+            // Do not fail startup here: the create branch below falls back to
+            // a generated password, which is strictly better than refusing to
+            // boot. The path is safe to log; its contents are not.
+            tracing::warn!(
+                "Could not read {}={}: {}. Falling back to a generated initial admin password.",
+                INITIAL_ADMIN_PASSWORD_FILE_ENV,
+                path,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// The credential a first-boot provisioning run installs on the built-in admin.
+///
+/// Deliberately has **no** `Debug` (nor `Clone`/`Serialize`): a derived one
+/// would print `password` verbatim into any diagnostic that formatted it.
+struct InitialAdminCredential {
+    password: String,
+    must_change: bool,
+    /// `Some(var)` when the password was preset by the operator through
+    /// [`INITIAL_ADMIN_PASSWORD_ENV`] / [`INITIAL_ADMIN_PASSWORD_FILE_ENV`];
+    /// `None` when it was generated here or supplied via `ADMIN_PASSWORD`.
+    /// Carries the variable *name*, never the value.
+    preset_from: Option<&'static str>,
+}
+
+/// Decide which credential a *newly created* built-in admin gets.
+///
+/// Pure so the precedence and validation rules can be tested without a
+/// database or process-global env (the DB-backed provisioning test is
+/// quarantined on a shared database, see #3796).
+///
+/// Precedence, highest first:
+/// 1. `ADMIN_PASSWORD` -- pre-existing behaviour, unchanged: the operator
+///    asserts a final password and the setup gate is skipped unless the value
+///    is a well-known default.
+/// 2. `INITIAL_ADMIN_PASSWORD` / `INITIAL_ADMIN_PASSWORD_FILE` (#2803) -- a
+///    *bootstrap* credential for unattended deployments. The account is still
+///    created with `must_change_password = true`, so the setup gate stays
+///    armed and the value is single-use.
+/// 3. A generated random password, written to the admin password file.
+///
+/// The preset password is held to the same policy as any user-chosen password
+/// (`PASSWORD_*` settings) plus the well-known-default list, and a violation
+/// is a hard startup error rather than a warning: silently seeding a weak
+/// admin is the failure mode this feature exists to avoid, and the operator
+/// is present at deploy time to fix it. `ADMIN_PASSWORD` keeps its historical
+/// warn-and-arm-the-gate behaviour -- tightening it would break existing
+/// deployments on upgrade.
+fn decide_initial_admin_credential(
+    admin_password: Option<String>,
+    preset: Option<(String, &'static str)>,
+    demo_mode: bool,
+    policy: &PasswordPolicyConfig,
+) -> Result<InitialAdminCredential> {
+    if let Some(p) = admin_password.filter(|p| !p.is_empty()) {
+        if let Some((_, var)) = preset {
+            tracing::warn!(
+                "Both ADMIN_PASSWORD and {} are set; using ADMIN_PASSWORD and ignoring {}.",
+                var,
+                var
+            );
+        }
+        let must_change = if is_insecure_default_password(&p) && !demo_mode {
+            tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
+            true
+        } else {
+            false
+        };
+        return Ok(InitialAdminCredential {
+            password: p,
+            must_change,
+            preset_from: None,
+        });
+    }
+
+    if let Some((p, var)) = preset {
+        let mut violations: Vec<String> = Vec::new();
+        if is_insecure_default_password(&p) {
+            violations.push("Password matches a well-known default".to_string());
+        }
+        if let Err(errs) = validate_password(&p, policy) {
+            violations.extend(errs);
+        }
+        if !violations.is_empty() {
+            // The violation strings describe the *rules*, never the value.
+            return Err(arsenal_backend::error::AppError::Config(format!(
+                "{} does not satisfy the password policy: {}. Refusing to seed a weak built-in \
+                 admin; supply a stronger value (the password itself is never logged).",
+                var,
+                violations.join("; ")
+            )));
+        }
+        return Ok(InitialAdminCredential {
+            password: p,
+            must_change: true,
+            preset_from: Some(var),
+        });
+    }
+
+    Ok(InitialAdminCredential {
+        password: generate_random_password(),
+        must_change: true,
+        preset_from: None,
+    })
+}
+
+/// Load active plugins from the database.
+async fn load_active_plugins(
+    db_pool: &arsenal_store::StorePool,
+) -> Result<Vec<arsenal_backend::models::plugin::Plugin>> {
+    use arsenal_backend::models::plugin::Plugin;
+
+    let plugins = arsenal_store::query_as::<_, Plugin>(
+        r#"
+        SELECT
+            id, name, version, display_name, description, author, homepage, license,
+            status, plugin_type, source_type,
+            source_url, source_ref, wasm_path, manifest,
+            capabilities, resource_limits,
+            config, config_schema, error_message,
+            installed_at, enabled_at, updated_at
+        FROM plugins
+        WHERE status = 'active' AND wasm_path IS NOT NULL
+        ORDER BY name
+        "#,
+    )
+    .fetch_all(db_pool)
+    .await
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+
+    Ok(plugins)
+}
+
+/// Number of remote/proxy repositories configured on this instance.
+async fn count_remote_repositories(db_pool: &arsenal_store::StorePool) -> Result<i64> {
+    Ok(arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM repositories WHERE repo_type = 'remote'::repository_type",
+    )
+    .fetch_one(db_pool)
+    .await?)
+}
+
+/// Log, at error level, the remote repositories a proxy-cache fallback facade
+/// cannot serve faithfully (#3923).
+///
+/// When the default backend has no proxy-cache arm the facade is the
+/// filesystem under `STORAGE_PATH` (see
+/// `storage_service::proxy_cache_backend_for`), which matches only remote
+/// repositories pinned to `filesystem`. Creation rejects any other pin, so
+/// such rows predate that check. They are reported rather than made fatal:
+/// the proxy service is up and still fetches upstream for them, so there is
+/// no silent black hole to fail closed on, and refusing to start took the
+/// whole instance down over one repository.
+async fn warn_unservable_remote_repositories(
+    db_pool: &arsenal_store::StorePool,
+    default_backend: &str,
+) -> Result<()> {
+    let keys: Vec<String> = arsenal_store::query_scalar(
+        "SELECT key FROM repositories \
+         WHERE repo_type = 'remote'::repository_type AND storage_backend <> 'filesystem' \
+         ORDER BY key",
+    )
+    .fetch_all(db_pool)
+    .await?;
+    if count_remote_repositories(db_pool).await? > 0 {
+        tracing::warn!(
+            backend = %default_backend,
+            "Remote repositories cache upstream content on the local filesystem under \
+             STORAGE_PATH because STORAGE_BACKEND={default_backend} has no proxy-cache \
+             support. With more than one replica, STORAGE_PATH must be shared storage \
+             (e.g. a ReadWriteMany volume): otherwise each replica keeps its own cache while \
+             cache records are shared, so purges, quarantine and scans reach only one \
+             replica's copy (#3923)."
+        );
+    }
+    if !keys.is_empty() {
+        tracing::error!(
+            backend = %default_backend,
+            repositories = ?keys,
+            "Remote repositories are pinned to a storage backend the proxy cache cannot use \
+             (STORAGE_BACKEND={default_backend} has no proxy-cache support, so the cache is kept \
+             under STORAGE_PATH). Their upstream content is still proxied, but cached copies are \
+             written to the local filesystem; recreate them with storage_backend \"filesystem\" (#3923)."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3723: a deactivated built-in admin still flagged
+    /// `must_change_password` must not arm the setup gate at boot -- nobody
+    /// can complete the flow -- and must not have a fresh password generated
+    /// and written for it, since that credential could never be accepted.
+    ///
+    /// QUARANTINED (#3796), surfaced by #3494 turning the bin-target tests on
+    /// for the first time. The precondition below -- zero local admin rows in
+    /// the whole `users` table -- cannot hold in the unit-test job, which runs
+    /// ~16k tests at 8 threads against one shared registry tenant in which many of
+    /// them create local admins (measured: 5 present by the time this runs).
+    /// It passes alone against a clean database. The `db-serial` group does
+    /// not help: it serializes group members, not the hundreds of admin-
+    /// creating tests outside it. Un-ignore with the fix in #3796.
+    #[tokio::test]
+    async fn provision_admin_user_does_not_arm_gate_for_inactive_admin_3723() {
+        // Runs on its own freshly-migrated database (#3796): the shared
+        // unit-test database, where hundreds of tests create admins, could
+        // never guarantee the precondition this test needs.
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        // The function keys its writes on `username = 'admin'`, so the row
+        // under test has to carry that name. Clear a leftover from an aborted
+        // run, then refuse to run against a DB holding a real admin.
+        const MARKER_EMAIL: &str = "admin-3723@test.local";
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
+            .bind(MARKER_EMAIL)
+            .execute(&pool)
+            .await
+            .expect("clear leftover");
+        // Any other local admin row (a leftover from an aborted run of another
+        // DB-backed test) would change which branch runs. Say so up front
+        // rather than failing a later assertion for an unrelated reason.
+        arsenal_store::query(
+            "INSERT INTO users (username, email, password_hash, auth_provider, is_admin,                                 must_change_password, is_active)              VALUES ('admin', $1, 'seed-hash-3723', 'local', true, true, false)",
+        )
+        .bind(MARKER_EMAIL)
+        .execute(&pool)
+        .await
+        .expect("seed inactive admin");
+
+        let dir = std::env::temp_dir().join(format!("ak-provision-3723-{}", uuid::Uuid::new_v4()));
+        let password_file = dir.join("admin.password");
+        let hash_of = |pool: arsenal_store::StorePool| async move {
+            arsenal_store::query_scalar::<_, String>(
+                "SELECT password_hash FROM users WHERE username = 'admin'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read admin hash")
+        };
+
+        let armed = provision_admin_user(
+            &pool,
+            dir.to_str().unwrap(),
+            &PasswordPolicyConfig::default(),
+        )
+        .await
+        .expect("provision_admin_user");
+        assert!(
+            !armed,
+            "a deactivated built-in admin must not arm the setup gate"
+        );
+        assert_eq!(
+            hash_of(pool.clone()).await,
+            "seed-hash-3723",
+            "must not rotate the hash of an account that cannot log in"
+        );
+        assert!(
+            !password_file.exists(),
+            "must not write a credential for an account that cannot log in"
+        );
+
+        // Control: reactivated, the same row arms the gate and regenerates
+        // the missing password file exactly as before.
+        arsenal_store::query(
+            "UPDATE users SET is_active = true WHERE username = 'admin' AND email = $1",
+        )
+        .bind(MARKER_EMAIL)
+        .execute(&pool)
+        .await
+        .expect("reactivate admin");
+        let armed = provision_admin_user(
+            &pool,
+            dir.to_str().unwrap(),
+            &PasswordPolicyConfig::default(),
+        )
+        .await
+        .expect("provision_admin_user (active)");
+        let file_written = password_file.exists();
+        let hash_after = hash_of(pool.clone()).await;
+
+        // Clean up BEFORE asserting: the row is now an active admin with a
+        // pending change, i.e. exactly what arms the gate for every other
+        // DB-backed test, and must not outlive a failed assertion.
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
+            .bind(MARKER_EMAIL)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            armed,
+            "an active admin with a pending change still arms the gate"
+        );
+        assert!(file_written, "the missing password file is regenerated");
+        assert_ne!(hash_after, "seed-hash-3723");
+    }
+
+    /// Seed a live encrypted-password token and a live ordinary token for
+    /// `user_id`; returns `(encrypted, other)` ids.
+    async fn seed_r42_tokens(
+        pool: &arsenal_store::StorePool,
+        user_id: uuid::Uuid,
+    ) -> (uuid::Uuid, uuid::Uuid) {
+        let insert = |name: &'static str, prefix: &'static str| {
+            let pool = pool.clone();
+            async move {
+                arsenal_store::query_scalar::<_, uuid::Uuid>(
+                    "INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes) \
+                     VALUES ($1, $2, 'r42-hash', $3, ARRAY['*']) RETURNING id",
+                )
+                .bind(user_id)
+                .bind(name)
+                .bind(prefix)
+                .fetch_one(&pool)
+                .await
+                .expect("seed token")
+            }
+        };
+        (
+            insert(
+                arsenal_backend::compat::system::ENCRYPTED_PASSWORD_TOKEN_NAME,
+                "r42encpw",
+            )
+            .await,
+            insert("r42-ordinary-token", "r42ordin").await,
+        )
+    }
+
+    async fn r42_revoked(pool: &arsenal_store::StorePool, id: uuid::Uuid) -> bool {
+        arsenal_store::query_scalar::<_, bool>(
+            "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read token")
+    }
+
+    /// R42: both boot paths that replace the built-in admin's password hash
+    /// (regeneration of a missing `admin.password`, and the create-branch
+    /// upsert over an existing local `admin` row) revoke the encrypted
+    /// password derived from the old hash, and only that token.
+    #[tokio::test]
+    async fn boot_time_admin_password_change_revokes_encrypted_passwords_r42() {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        const MARKER_EMAIL: &str = "admin-r42@test.local";
+        let seed = |is_admin: bool| {
+            let pool = pool.clone();
+            async move {
+                arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
+                    .execute(&pool)
+                    .await
+                    .expect("clear admin");
+                arsenal_store::query_scalar::<_, uuid::Uuid>(
+                    "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+                                        must_change_password, is_active) \
+                     VALUES ('admin', $1, 'seed-hash-r42', 'local', $2, true, true) RETURNING id",
+                )
+                .bind(MARKER_EMAIL)
+                .bind(is_admin)
+                .fetch_one(&pool)
+                .await
+                .expect("seed admin")
+            }
+        };
+        let policy = PasswordPolicyConfig::default();
+
+        // 1. Regeneration path: an active admin with a pending change and no
+        //    password file.
+        let dir = std::env::temp_dir().join(format!("ak-provision-r42-{}", uuid::Uuid::new_v4()));
+        let admin_id = seed(true).await;
+        let (enc, other) = seed_r42_tokens(&pool, admin_id).await;
+        let armed = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("provision (regenerate)");
+        let regen = (
+            armed,
+            dir.join("admin.password").exists(),
+            r42_revoked(&pool, enc).await,
+            r42_revoked(&pool, other).await,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Create-branch upsert: a local `admin` row that is not (yet) an
+        //    admin, so no built-in admin exists and the upsert overwrites it.
+        let dir = std::env::temp_dir().join(format!("ak-provision-r42-{}", uuid::Uuid::new_v4()));
+        let row_id = seed(false).await;
+        let (enc2, other2) = seed_r42_tokens(&pool, row_id).await;
+        provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("provision (upsert)");
+        let hash_after: String =
+            arsenal_store::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(row_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read hash");
+        let upsert = (
+            hash_after != "seed-hash-r42",
+            r42_revoked(&pool, enc2).await,
+            r42_revoked(&pool, other2).await,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(&pool)
+            .await;
+
+        assert_eq!(
+            regen,
+            (true, true, true, false),
+            "regeneration: gate armed, file written, encrypted password revoked, other token kept"
+        );
+        assert_eq!(
+            upsert,
+            (true, true, false),
+            "upsert: hash replaced, encrypted password revoked, other token kept"
+        );
+    }
+
+    /// #4634: an unrelated admin that still holds a temporary password must
+    /// not arm the setup gate or cause the built-in `admin`'s password to be
+    /// regenerated. The pending admin is inserted FIRST, so a sequential scan
+    /// (what the old `LIMIT 1` lookup did on a table this small) returns it
+    /// before `admin`.
+    #[tokio::test]
+    async fn provision_admin_user_ignores_other_admins_pending_change_4634() {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        for (username, hash, must_change) in [
+            ("pending-4634", "seed-hash-pending", true),
+            ("admin", "seed-hash-admin", false),
+        ] {
+            arsenal_store::query(
+                "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+                                    must_change_password) \
+                 VALUES ($1, $2, $3, 'local', true, $4)",
+            )
+            .bind(username)
+            .bind(format!("{username}@test.local"))
+            .bind(hash)
+            .bind(must_change)
+            .execute(&pool)
+            .await
+            .expect("seed admin");
+        }
+        async fn hash_of(pool: &arsenal_store::StorePool, username: &str) -> Option<String> {
+            arsenal_store::query_scalar::<_, String>(
+                "SELECT password_hash FROM users WHERE username = $1",
+            )
+            .bind(username)
+            .fetch_optional(pool)
+            .await
+            .expect("read hash")
+        }
+
+        let dir = std::env::temp_dir().join(format!("ak-provision-4634-{}", uuid::Uuid::new_v4()));
+        let password_file = dir.join("admin.password");
+        let policy = PasswordPolicyConfig::default();
+
+        let armed = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("provision_admin_user");
+        let admin_hash = hash_of(&pool, "admin").await;
+        let pending_hash = hash_of(&pool, "pending-4634").await;
+        let file_written = password_file.exists();
+
+        // No built-in `admin` at all (renamed or removed), another admin still
+        // pending: nothing is created, regenerated or armed either.
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(&pool)
+            .await
+            .expect("remove built-in admin");
+        let armed_without_builtin = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("provision_admin_user (no built-in admin)");
+        let recreated = hash_of(&pool, "admin").await;
+        let file_written_without_builtin = password_file.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !armed,
+            "another admin's pending change must not arm the gate"
+        );
+        assert_eq!(
+            admin_hash.as_deref(),
+            Some("seed-hash-admin"),
+            "the built-in admin's password must not be regenerated"
+        );
+        assert_eq!(pending_hash.as_deref(), Some("seed-hash-pending"));
+        assert!(!file_written, "no admin.password may be written");
+        assert!(
+            !armed_without_builtin,
+            "a missing built-in admin with another admin present arms nothing"
+        );
+        assert_eq!(recreated, None, "an existing admin means no new admin");
+        assert!(!file_written_without_builtin);
+    }
+
+    // -----------------------------------------------------------------
+    // #2803: presetting the initial admin password
+    // -----------------------------------------------------------------
+
+    /// The `*_FILE` half is the one a real deployment should use, so it has to
+    /// behave exactly like the `DEPENDENCY_TRACK_API_KEY_FILE` convention it
+    /// copies: direct value wins, contents trimmed, every degenerate input
+    /// yields `None` rather than an empty password.
+    #[test]
+    fn resolve_initial_admin_password_env_and_file_2803() {
+        // Direct value.
+        assert_eq!(
+            resolve_initial_admin_password(Some("  Bootstrap-2803!x  ".into()), None),
+            Some(("Bootstrap-2803!x".to_string(), INITIAL_ADMIN_PASSWORD_ENV))
+        );
+
+        // File value, trailing newline tolerated (`echo secret > file`).
+        let dir = std::env::temp_dir().join(format!("ak-2803-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret_file = dir.join("initial-admin-password");
+        std::fs::write(&secret_file, "Bootstrap-2803!x\n").expect("write secret");
+        assert_eq!(
+            resolve_initial_admin_password(None, Some(secret_file.to_string_lossy().into_owned())),
+            Some((
+                "Bootstrap-2803!x".to_string(),
+                INITIAL_ADMIN_PASSWORD_FILE_ENV
+            ))
+        );
+
+        // Direct value wins when both are set.
+        let empty_file = dir.join("blank");
+        std::fs::write(&empty_file, "   \n").expect("write blank");
+        assert_eq!(
+            resolve_initial_admin_password(
+                Some("Direct-Wins-2803!".into()),
+                Some(secret_file.to_string_lossy().into_owned())
+            ),
+            Some(("Direct-Wins-2803!".to_string(), INITIAL_ADMIN_PASSWORD_ENV))
+        );
+
+        // Degenerate inputs never produce an empty password.
+        assert_eq!(resolve_initial_admin_password(None, None), None);
+        assert_eq!(
+            resolve_initial_admin_password(Some("   ".into()), None),
+            None
+        );
+        assert_eq!(
+            resolve_initial_admin_password(None, Some("  ".into())),
+            None
+        );
+        assert_eq!(
+            resolve_initial_admin_password(None, Some(empty_file.to_string_lossy().into_owned())),
+            None
+        );
+        assert_eq!(
+            resolve_initial_admin_password(
+                None,
+                Some(dir.join("does-not-exist").to_string_lossy().into_owned())
+            ),
+            None
+        );
+        // A blank direct value still falls through to the file.
+        assert_eq!(
+            resolve_initial_admin_password(
+                Some("".into()),
+                Some(secret_file.to_string_lossy().into_owned())
+            ),
+            Some((
+                "Bootstrap-2803!x".to_string(),
+                INITIAL_ADMIN_PASSWORD_FILE_ENV
+            ))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset password seeds the account but must NOT clear the setup gate:
+    /// it is a bootstrap credential delivered through a deployment channel,
+    /// so `must_change_password` stays set exactly as the issue asks.
+    #[test]
+    fn preset_initial_admin_password_still_requires_a_change_2803() {
+        let cred = decide_initial_admin_credential(
+            None,
+            Some(("Bootstrap-2803!x".into(), INITIAL_ADMIN_PASSWORD_ENV)),
+            false,
+            &PasswordPolicyConfig::default(),
+        )
+        .expect("preset accepted");
+        assert_eq!(cred.password, "Bootstrap-2803!x");
+        assert!(
+            cred.must_change,
+            "a preset initial password must still force a change on first login"
+        );
+        assert_eq!(cred.preset_from, Some(INITIAL_ADMIN_PASSWORD_ENV));
+    }
+
+    /// `ADMIN_PASSWORD` predates this feature and asserts a *final* password;
+    /// it keeps precedence and its `must_change = false` semantics so no
+    /// existing deployment changes behaviour on upgrade.
+    #[test]
+    fn admin_password_keeps_precedence_over_preset_2803() {
+        let cred = decide_initial_admin_credential(
+            Some("Final-Admin-2803!".into()),
+            Some(("Bootstrap-2803!x".into(), INITIAL_ADMIN_PASSWORD_ENV)),
+            false,
+            &PasswordPolicyConfig::default(),
+        )
+        .expect("ADMIN_PASSWORD accepted");
+        assert_eq!(cred.password, "Final-Admin-2803!");
+        assert!(!cred.must_change);
+        assert_eq!(cred.preset_from, None);
+    }
+
+    /// With neither variable set the historical behaviour is untouched: a
+    /// generated password, gate armed, and nothing marked as preset (so the
+    /// password file is still written).
+    #[test]
+    fn generated_password_path_is_unchanged_2803() {
+        let cred =
+            decide_initial_admin_credential(None, None, false, &PasswordPolicyConfig::default())
+                .expect("generated");
+        assert_eq!(cred.password.len(), 20);
+        assert!(cred.must_change);
+        assert_eq!(cred.preset_from, None);
+    }
+
+    /// A weak preset fails startup loudly rather than silently seeding a weak
+    /// admin -- and the diagnostic names the rule, never the password.
+    #[test]
+    fn weak_preset_initial_admin_password_is_rejected_2803() {
+        let policy = PasswordPolicyConfig::default();
+
+        // Well-known default.
+        // NB: `expect_err` is deliberately not used anywhere here --
+        // `InitialAdminCredential` has no `Debug`, precisely so a derived one
+        // cannot print the password into a panic message or a log line.
+        let err = match decide_initial_admin_credential(
+            None,
+            Some(("changeme".into(), INITIAL_ADMIN_PASSWORD_ENV)),
+            false,
+            &policy,
+        ) {
+            Ok(_) => panic!("a well-known default must be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(INITIAL_ADMIN_PASSWORD_ENV), "{msg}");
+        assert!(
+            !msg.contains("changeme"),
+            "the rejected password must never appear in the error: {msg}"
+        );
+
+        // Too short for the configured policy.
+        let err = match decide_initial_admin_credential(
+            None,
+            Some(("s3cr3t".into(), INITIAL_ADMIN_PASSWORD_FILE_ENV)),
+            false,
+            &policy,
+        ) {
+            Ok(_) => panic!("a password below min_length must be refused"),
+            Err(e) => e,
+        };
+        assert!(!err.to_string().contains("s3cr3t"), "{err}");
+
+        // And the operator's own strictness is honoured: the same value that
+        // passes the default policy is refused once zxcvbn is turned up.
+        let strict = PasswordPolicyConfig {
+            min_strength: 4,
+            ..PasswordPolicyConfig::default()
+        };
+        assert!(decide_initial_admin_credential(
+            None,
+            Some(("Summer2026".into(), INITIAL_ADMIN_PASSWORD_ENV)),
+            false,
+            &PasswordPolicyConfig::default(),
+        )
+        .is_ok());
+        assert!(decide_initial_admin_credential(
+            None,
+            Some(("Summer2026".into(), INITIAL_ADMIN_PASSWORD_ENV)),
+            false,
+            &strict,
+        )
+        .is_err());
+    }
+
+    /// #4313: an ADMIN_PASSWORD edited after the first boot is reported as
+    /// ignored instead of silently doing nothing; the first-boot value, an
+    /// unset or empty variable, and a missing account are not.
+    #[tokio::test]
+    async fn changed_admin_password_env_is_reported_as_ignored_4313() {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let mut conn = pool.acquire().await.expect("conn");
+        assert!(
+            !admin_password_env_ignored(&mut conn, Some("Anything-4313!".into()))
+                .await
+                .expect("no admin yet"),
+            "no account yet: nothing to compare"
+        );
+        let hash = AuthService::hash_password("First-Boot-4313!")
+            .await
+            .expect("hash");
+        arsenal_store::query(
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+             auth_provider) VALUES ('admin', 'admin@localhost', $1, true, false, 'local')",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("seed admin");
+
+        for (value, ignored) in [
+            (Some("Edited-Later-4313!"), true),
+            (Some("First-Boot-4313!"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                admin_password_env_ignored(&mut conn, value.map(str::to_string))
+                    .await
+                    .expect("compare"),
+                ignored,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// End-to-end over the real provisioning path: first boot installs the
+    /// preset password (and the admin can authenticate with it), the gate is
+    /// armed, no plaintext is copied into the storage volume -- and a restart
+    /// with the variable STILL SET does not touch an admin that already
+    /// exists, so a deliberate password change is never silently undone and a
+    /// leaked variable does not become permanent access.
+    ///
+    /// QUARANTINED for the same reason as
+    /// `provision_admin_user_does_not_arm_gate_for_inactive_admin_3723`
+    /// above (#3796): it needs a database with no other local admin row,
+    /// which cannot hold in the shared unit-test database. Passes alone
+    /// against a clean one.
+    #[tokio::test]
+    async fn preset_initial_admin_password_is_first_boot_only_2803() {
+        // Own database, see the #3723 test above for why.
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        const PRESET: &str = "Bootstrap-2803!x";
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(&pool)
+            .await
+            .expect("clear leftover");
+
+        let dir = std::env::temp_dir().join(format!("ak-provision-2803-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret_file = dir.join("initial-admin-password");
+        std::fs::write(&secret_file, format!("{PRESET}\n")).expect("write secret");
+        let password_file = dir.join("admin.password");
+
+        // nextest runs one process per test, so setting process-global env
+        // here cannot race another test.
+        std::env::set_var(INITIAL_ADMIN_PASSWORD_FILE_ENV, &secret_file);
+        std::env::remove_var(INITIAL_ADMIN_PASSWORD_ENV);
+        std::env::remove_var("ADMIN_PASSWORD");
+        std::env::remove_var("SKIP_ADMIN_PROVISIONING");
+
+        let policy = PasswordPolicyConfig::default();
+        let armed = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("first boot");
+
+        let row: (String, bool) = arsenal_store::query_as(
+            "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read seeded admin");
+        let logs_in = AuthService::verify_password(PRESET, &row.0)
+            .await
+            .expect("verify");
+        let leaked_file = password_file.exists();
+
+        // Second boot with the preset still configured and no admin.password
+        // file on the volume (none is ever written for a preset). Before
+        // #2803 a missing file meant "plaintext lost" and triggered a
+        // regeneration, which would have invalidated the operator's preset
+        // on every restart. The hash must be untouched and the gate stays
+        // armed because the password has not been changed yet.
+        let armed_restart = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("restart before rotation");
+        let unchanged: (String, bool) = arsenal_store::query_as(
+            "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read admin after restart");
+        assert!(
+            armed_restart,
+            "gate stays armed until the preset is changed"
+        );
+        assert_eq!(
+            unchanged.0, row.0,
+            "restart must not regenerate a preset password"
+        );
+        assert!(unchanged.1, "must_change_password survives a restart");
+        assert!(
+            !password_file.exists(),
+            "a preset never produces admin.password"
+        );
+
+        // Second boot with the variable still set, after the admin has
+        // changed the password (the state a leaked variable would otherwise
+        // be able to overwrite).
+        let rotated = AuthService::hash_password("Rotated-By-The-Admin-2803!")
+            .await
+            .expect("hash");
+        arsenal_store::query(
+            "UPDATE users SET password_hash = $1, must_change_password = false \
+             WHERE username = 'admin'",
+        )
+        .bind(&rotated)
+        .execute(&pool)
+        .await
+        .expect("rotate");
+        let armed_again = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
+            .await
+            .expect("second boot");
+        let after: (String, bool) = arsenal_store::query_as(
+            "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read admin after restart");
+
+        // Clean up BEFORE asserting: an 'admin' row must not outlive a failed
+        // assertion, it is what arms the gate for every other DB-backed test.
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(&pool)
+            .await;
+        std::env::remove_var(INITIAL_ADMIN_PASSWORD_FILE_ENV);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            logs_in,
+            "the admin must be able to log in with the preset password"
+        );
+        assert!(
+            row.1,
+            "the preset password must still be flagged must-change"
+        );
+        assert!(armed, "the setup gate stays armed for a preset password");
+        assert!(
+            !leaked_file,
+            "the preset password must not be copied into the storage volume"
+        );
+        assert_eq!(
+            after.0, rotated,
+            "a restart with the variable still set must not reset a changed password"
+        );
+        assert!(
+            !after.1,
+            "a restart must not re-arm the setup gate on a rotated admin"
+        );
+        assert!(!armed_again);
+    }
+
+    #[test]
+    fn test_insecure_default_admin() {
+        assert!(is_insecure_default_password("admin"));
+    }
+
+    #[test]
+    fn test_insecure_default_case_insensitive() {
+        assert!(is_insecure_default_password("ADMIN"));
+        assert!(is_insecure_default_password("PASSWORD"));
+    }
+
+    #[test]
+    fn test_secure_password_not_flagged() {
+        assert!(!is_insecure_default_password("xK9#mP2$vL5nQ8"));
+    }
+
+    #[test]
+    fn test_all_insecure_defaults_detected() {
+        let defaults = [
+            "admin",
+            "password",
+            "changeme",
+            "admin123",
+            "Password1",
+            "letmein",
+            "welcome",
+            "123456",
+            "admin1234",
+            "default",
+        ];
+        for pw in defaults {
+            assert!(
+                is_insecure_default_password(pw),
+                "{pw} should be flagged as insecure"
+            );
+        }
+    }
+
+    #[test]
+    fn test_insecure_defaults_mixed_case_variations() {
+        assert!(is_insecure_default_password("ChAnGeMe"));
+        assert!(is_insecure_default_password("LETMEIN"));
+        assert!(is_insecure_default_password("Welcome"));
+        assert!(is_insecure_default_password("Default"));
+        assert!(is_insecure_default_password("ADMIN123"));
+        assert!(is_insecure_default_password("password1"));
+    }
+
+    #[test]
+    fn test_empty_password_not_flagged() {
+        assert!(!is_insecure_default_password(""));
+    }
+
+    #[test]
+    fn test_near_miss_passwords_not_flagged() {
+        // Passwords similar to but not matching the insecure list
+        assert!(!is_insecure_default_password("admin2"));
+        assert!(!is_insecure_default_password("password!"));
+        assert!(!is_insecure_default_password("changeme1"));
+        assert!(!is_insecure_default_password("1234567"));
+        assert!(!is_insecure_default_password("defaults"));
+    }
+
+    #[test]
+    fn test_long_secure_password_not_flagged() {
+        assert!(!is_insecure_default_password("my-secure-p@ssw0rd-2026"));
+        assert!(!is_insecure_default_password(
+            "correct-horse-battery-staple"
+        ));
+        assert!(!is_insecure_default_password("Tr0ub4dor&3"));
+    }
+
+    #[test]
+    fn test_whitespace_password_not_flagged() {
+        // Passwords with leading/trailing whitespace are not in the list
+        assert!(!is_insecure_default_password(" admin"));
+        assert!(!is_insecure_default_password("admin "));
+        assert!(!is_insecure_default_password(" password "));
+    }
+
+    // -----------------------------------------------------------------------
+    // run_server signature check
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_run_server_accepts_none_token() {
+        // Verify that run_server compiles with None (console mode).
+        // We cannot actually run it in a unit test because it needs a database,
+        // but confirming the function signature accepts Option<CancellationToken>
+        // ensures the refactor is correct.
+        fn _assert_callable(token: Option<CancellationToken>) {
+            drop(run_server(token));
+        }
+    }
+
+    #[test]
+    fn test_run_server_accepts_some_token() {
+        // Verify that run_server compiles with Some(token) (Windows Service mode).
+        fn _assert_callable_with_token() {
+            let token = CancellationToken::new();
+            drop(run_server(Some(token)));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // AK_ENV_FILE logic
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_ak_env_file_var_is_checked() {
+        // The AK_ENV_FILE environment variable should be read by the startup
+        // logic. We verify the env var lookup works (the actual file loading
+        // is tested implicitly by dotenvy).
+        let saved = std::env::var("AK_ENV_FILE").ok();
+
+        std::env::set_var("AK_ENV_FILE", "/tmp/nonexistent-test-env-file");
+        assert_eq!(
+            std::env::var("AK_ENV_FILE").unwrap(),
+            "/tmp/nonexistent-test-env-file"
+        );
+
+        // dotenvy::from_path on a nonexistent file returns Err, which is
+        // handled gracefully by the .ok() call in run_server.
+        let result = dotenvy::from_path("/tmp/nonexistent-test-env-file");
+        assert!(result.is_err());
+
+        // Restore
+        if let Some(v) = saved {
+            std::env::set_var("AK_ENV_FILE", v);
+        } else {
+            std::env::remove_var("AK_ENV_FILE");
+        }
+    }
+
+    // NOTE: windows_service.rs is behind #[cfg(windows)] and cannot be
+    // unit-tested on macOS/Linux. It is compile-checked on Windows CI and
+    // tested manually via `--install` / `--uninstall` / `--service` flags.
+
+    // -----------------------------------------------------------------------
+    // GHSA-8523 -- the initial admin password must NOT be echoed to logs by
+    // default (it lands in log aggregators); operators opt IN explicitly.
+    // -----------------------------------------------------------------------
+
+    // These two tests mutate the same process-wide env var; serialize them so
+    // parallel execution can't observe each other's toggle.
+    static LOG_PW_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn admin_banner_hides_password_by_default() {
+        let _guard = LOG_PW_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD").ok();
+        std::env::remove_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD");
+
+        let secret = "S3cr3t-Plaintext-Pw!";
+        let line =
+            admin_banner_password_line(std::path::Path::new("/data/admin.password"), Some(secret));
+        assert!(
+            !line.contains(secret),
+            "default banner must NOT contain the plaintext password, got: {line:?}"
+        );
+        assert!(
+            line.contains("see file"),
+            "default banner should point at the file instead"
+        );
+
+        if let Some(v) = saved {
+            std::env::set_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD", v);
+        }
+    }
+
+    #[test]
+    fn admin_banner_echoes_password_when_opted_in() {
+        let _guard = LOG_PW_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD").ok();
+        std::env::set_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD", "true");
+
+        let secret = "S3cr3t-Plaintext-Pw!";
+        let line =
+            admin_banner_password_line(std::path::Path::new("/data/admin.password"), Some(secret));
+        assert!(
+            line.contains(secret),
+            "opt-in banner must echo the plaintext password, got: {line:?}"
+        );
+        // Case-insensitive toggle, matching the other env flags.
+        std::env::set_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD", "TRUE");
+        assert!(admin_banner_password_line(
+            std::path::Path::new("/data/admin.password"),
+            Some(secret)
+        )
+        .contains(secret));
+
+        if let Some(v) = saved {
+            std::env::set_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD", v);
+        } else {
+            std::env::remove_var("ARTIFACT_KEEPER_LOG_ADMIN_PASSWORD");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // GHSA-8523 -- the admin password file is created private (0o600) with no
+    // world-readable TOCTOU window (atomic temp-create + rename).
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_password_file_is_written_private_and_atomic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("admin.password");
+        let secret = "unit-test-generated-pw";
+
+        write_admin_password_file(&target, secret).unwrap();
+
+        // Final file exists at exactly mode 0o600 -- never world/group readable.
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "admin password file must be 0o600, got {mode:o}"
+        );
+
+        let contents = std::fs::read_to_string(&target).unwrap();
+        assert!(contents.contains(secret), "file must contain the password");
+        assert!(
+            contents.contains("ONE-TIME SETUP"),
+            "file must keep the setup instructions"
+        );
+
+        // The temp file was renamed (not left behind): the only entry is target.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("admin.password")],
+            "no leftover temp file should remain in the directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_private_replaces_existing_target_at_0o600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.txt");
+        // Seed a pre-existing, world-readable file at the target path.
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_file_private(&target, b"new-private-bytes").unwrap();
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "replacement must be 0o600, got {mode:o}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-private-bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    #[test]
+    fn registry_preserves_account_lockout_fields() {
+        let schema = include_str!("../store/src/schema.sql");
+        for name in [
+            "failed_login_attempts",
+            "locked_until",
+            "last_failed_login_at",
+        ] {
+            assert!(schema.contains(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_plugins_skip_runtime_directory_and_database_loading() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let plugins_dir = temp_dir.path().join("must-not-be-created");
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
+        let config = Config {
+            plugins_enabled: false,
+            ..Default::default()
+        };
+        let services = initialize_wasm_plugins_if_enabled(&config, pool, plugins_dir.clone())
+            .await
+            .expect("disabled plugins must not initialize runtime state");
+        assert!(services.is_none());
+        assert!(!plugins_dir.exists());
+    }
+
+    /// The default (`PLUGINS_ENABLED` unset) still builds the runtime: the
+    /// registry and service come back and the plugins directory is created,
+    /// exactly as before the gate existed (#4650).
+    #[tokio::test]
+    async fn enabled_plugins_initialize_runtime_and_create_directory() {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let plugins_dir = temp_dir.path().join("plugins");
+        let config = Config::default();
+        assert!(config.plugins_enabled, "the runtime is on by default");
+        let services =
+            initialize_wasm_plugins_if_enabled(&config, iso.pool.clone(), plugins_dir.clone())
+                .await
+                .expect("enabled plugins initialize the runtime");
+        assert!(services.is_some());
+        assert!(plugins_dir.is_dir());
+    }
+}
+// warm cache benchmark
+// coverage benchmark

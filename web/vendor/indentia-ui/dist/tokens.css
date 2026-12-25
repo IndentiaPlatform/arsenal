@@ -1,0 +1,342 @@
+/* =============================================================
+ * @indentia/ui — Design tokens
+ * Sources of truth for color, type, spacing, radius, shadow.
+ * Two parallel namespaces:
+ *  - --iu-*           internal tokens (use in @indentia/ui components)
+ *  - --indentia-*,    semantic aliases consumed directly by frontends
+ *    --slate-*, etc.  (matches the Indentia design system spec)
+ *
+ * NOTE: consumers must load Space Grotesk / Inter / JetBrains Mono
+ * themselves (e.g. via next/font or an explicit @import url(...)
+ * at the top of their globals.css). We do NOT @import url() here
+ * because nested CSS imports order it AFTER consumer rules, which
+ * violates the spec ("@import must precede non-@layer rules").
+ * ============================================================= */
+
+:root {
+  /* ─── Brand ───────────────────────────────────────────── */
+  --iu-teal: #059669;
+  --iu-teal-700: #047857;
+  --iu-teal-600: #059669;
+  --iu-teal-500: #10b981;
+  --iu-teal-400: #10b981;
+  --iu-teal-300: #34d399;
+  --iu-teal-100: #d1fae5;
+  --iu-teal-50: #ecfdf5;
+
+  --iu-cyan: #06b6d4;
+  --iu-cyan-700: #0e7490;
+  --iu-cyan-500: #06b6d4;
+  --iu-cyan-400: #22d3ee;
+  --iu-cyan-300: #67e8f9;
+  --iu-cyan-100: #cffafe;
+
+  --iu-violet: #8b5cf6;
+  --iu-violet-700: #6d28d9;
+  --iu-violet-100: #ede9fe;
+
+  /* ─── Slate scale ─────────────────────────────────────── */
+  --iu-slate-50: #f8fafc;
+  --iu-slate-100: #f1f5f9;
+  --iu-slate-200: #e2e8f0;
+  --iu-slate-300: #cbd5e1;
+  --iu-slate-400: #94a3b8;
+  --iu-slate-500: #64748b;
+  --iu-slate-600: #475569;
+  --iu-slate-700: #334155;
+  --iu-slate-800: #1e293b;
+  --iu-slate-900: #0f172a;
+  --iu-white: #ffffff;
+
+  /* ─── Semantic — light surface ────────────────────────── */
+  --iu-workspace-canvas: var(--iu-white);
+  --iu-workspace-sidebar: #f6f7f8;
+  --iu-bg: var(--iu-white);
+  --iu-bg-subtle: var(--iu-slate-50);
+  --iu-bg-muted: var(--iu-slate-100);
+  --iu-fg: var(--iu-slate-900);
+  --iu-fg-muted: var(--iu-slate-600);
+  --iu-border: var(--iu-slate-200);
+  --iu-border-strong: var(--iu-slate-300);
+  --iu-focus: var(--iu-teal);
+  /* Chevron for native <select>; see the baseline at the end of this file. */
+  --iu-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --iu-select-chevron-disabled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* ─── Status ──────────────────────────────────────────── */
+  --iu-success: var(--iu-teal-500);
+  --iu-warning: #f59e0b;
+  --iu-danger: #ef4444;
+  --iu-info: var(--iu-cyan);
+
+  /* ─── Status on-tint foregrounds ──────────────────────────
+   * Tekstkleur op de zachte 15%-tint badges/chips. Gekozen op
+   * WCAG 1.4.3: ≥ 4.5:1 op wit én op de eigen tint-achtergrond.
+   * ────────────────────────────────────────────────────────── */
+  --iu-tone-teal-fg: #047857;
+  --iu-tone-cyan-fg: #0e7490;
+  --iu-tone-violet-fg: #6d28d9;
+  --iu-tone-amber-fg: #92400e;
+  --iu-tone-red-fg: #b91c1c;
+  --iu-tone-slate-fg: #475569;
+
+  /* ─── Gradients ───────────────────────────────────────── */
+  --iu-gradient-brand: linear-gradient(135deg, var(--iu-teal) 0%, var(--iu-cyan) 100%);
+  --iu-gradient-brand-soft: linear-gradient(135deg, rgba(5,150,105,0.12) 0%, rgba(6,182,212,0.12) 100%);
+  --iu-gradient-hero-glow:
+    radial-gradient(60% 50% at 20% 20%, rgba(5,150,105,0.25) 0%, transparent 60%),
+    radial-gradient(50% 40% at 80% 30%, rgba(6,182,212,0.20) 0%, transparent 60%);
+
+  /* ─── Type families ───────────────────────────────────── */
+  --iu-font-display: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --iu-font-body: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --iu-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* ─── Type scale ──────────────────────────────────────── */
+  --iu-text-xs: 0.75rem;
+  --iu-text-sm: 0.875rem;
+  --iu-text-base: 1rem;
+  --iu-text-lg: 1.125rem;
+  --iu-text-xl: 1.25rem;
+  --iu-text-2xl: 1.5rem;
+  --iu-text-3xl: 1.875rem;
+  --iu-text-4xl: 2.25rem;
+  --iu-text-5xl: 3rem;
+  --iu-text-6xl: 3.75rem;
+
+  /* ─── Tracking + leading ──────────────────────────────── */
+  --iu-tracking-display: -0.02em;
+  --iu-tracking-tight: -0.025em;
+  --iu-tracking-normal: 0em;
+  --iu-tracking-wide: 0.08em;
+  --iu-leading-tight: 1.1;
+  --iu-leading-snug: 1.25;
+  --iu-leading-normal: 1.5;
+  --iu-leading-relaxed: 1.65;
+
+  /* ─── Spacing (4px base) ──────────────────────────────── */
+  --iu-space-1: 4px;
+  --iu-space-2: 8px;
+  --iu-space-3: 12px;
+  --iu-space-4: 16px;
+  --iu-space-5: 20px;
+  --iu-space-6: 24px;
+  --iu-space-8: 32px;
+  --iu-space-10: 40px;
+  --iu-space-12: 48px;
+  --iu-space-16: 64px;
+  --iu-space-20: 80px;
+  --iu-space-24: 96px;
+
+  /* ─── Radius ──────────────────────────────────────────── */
+  --iu-radius-sm: 6px;
+  --iu-radius-md: 10px;
+  --iu-radius-lg: 14px;
+  --iu-radius-xl: 20px;
+  --iu-radius-2xl: 28px;
+  --iu-radius-pill: 9999px;
+
+  /* ─── Shadows ─────────────────────────────────────────── */
+  --iu-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --iu-shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.05);
+  --iu-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06);
+  --iu-shadow-lg: 0 16px 48px rgba(15, 23, 42, 0.08);
+  --iu-shadow-teal-glow: 0 12px 40px rgba(5, 150, 105, 0.22);
+  --iu-shadow-cyan-glow: 0 12px 40px rgba(6, 182, 212, 0.22);
+
+  /* ─── Public design-system aliases ─────────────────────
+   * These match the Indentia design spec verbatim and are
+   * what frontends (and any pasted CSS from designers) use.
+   * ────────────────────────────────────────────────────── */
+  --indentia-teal: var(--iu-teal);
+  --indentia-teal-700: var(--iu-teal-700);
+  --indentia-teal-600: var(--iu-teal-600);
+  --indentia-teal-500: var(--iu-teal-500);
+  --indentia-teal-400: var(--iu-teal-400);
+  --indentia-teal-300: var(--iu-teal-300);
+  --indentia-teal-100: var(--iu-teal-100);
+  --indentia-teal-50: var(--iu-teal-50);
+  --indentia-cyan: var(--iu-cyan);
+  --indentia-cyan-700: var(--iu-cyan-700);
+  --indentia-cyan-400: var(--iu-cyan-400);
+  --indentia-cyan-300: var(--iu-cyan-300);
+  --indentia-cyan-100: var(--iu-cyan-100);
+  --indentia-ink: var(--iu-slate-900);
+  --indentia-ink-800: var(--iu-slate-800);
+  --indentia-ink-700: var(--iu-slate-700);
+  --indentia-ink-600: var(--iu-slate-600);
+
+  --slate-50: var(--iu-slate-50);
+  --slate-100: var(--iu-slate-100);
+  --slate-200: var(--iu-slate-200);
+  --slate-300: var(--iu-slate-300);
+  --slate-400: var(--iu-slate-400);
+  --slate-500: var(--iu-slate-500);
+  --slate-600: var(--iu-slate-600);
+  --slate-700: var(--iu-slate-700);
+  --slate-800: var(--iu-slate-800);
+  --slate-900: var(--iu-slate-900);
+  --white: var(--iu-white);
+
+  --bg: var(--iu-white);
+  --bg-subtle: var(--iu-slate-50);
+  --bg-muted: var(--iu-slate-100);
+  --bg-inverse: var(--iu-slate-900);
+
+  --fg1: var(--iu-slate-900);
+  --fg2: var(--iu-slate-700);
+  /* Ook kleine secundaire tekst moet op de lichte surfaces 4.5:1 halen. */
+  --fg3: var(--iu-slate-600);
+  --fg-inverse: var(--iu-white);
+  --fg-accent: var(--iu-teal);
+
+  --border: var(--iu-slate-200);
+  --border-strong: var(--iu-slate-300);
+  --border-focus: var(--iu-teal);
+
+  --success: var(--iu-success);
+  --warning: var(--iu-warning);
+  --danger: var(--iu-danger);
+  --info: var(--iu-info);
+
+  --gradient-signature: var(--iu-gradient-brand);
+  --gradient-signature-soft: var(--iu-gradient-brand-soft);
+  --gradient-hero-glow: var(--iu-gradient-hero-glow);
+
+  --font-display: var(--iu-font-display);
+  --font-body: var(--iu-font-body);
+  --font-mono: var(--iu-font-mono);
+
+  --text-xs: var(--iu-text-xs);
+  --text-sm: var(--iu-text-sm);
+  --text-base: var(--iu-text-base);
+  --text-lg: var(--iu-text-lg);
+  --text-xl: var(--iu-text-xl);
+  --text-2xl: var(--iu-text-2xl);
+  --text-3xl: var(--iu-text-3xl);
+  --text-4xl: var(--iu-text-4xl);
+  --text-5xl: var(--iu-text-5xl);
+  --text-6xl: var(--iu-text-6xl);
+
+  --tracking-display: var(--iu-tracking-display);
+  --tracking-tight: var(--iu-tracking-tight);
+  --tracking-normal: var(--iu-tracking-normal);
+  --tracking-wide: var(--iu-tracking-wide);
+  --leading-tight: var(--iu-leading-tight);
+  --leading-snug: var(--iu-leading-snug);
+  --leading-normal: var(--iu-leading-normal);
+  --leading-relaxed: var(--iu-leading-relaxed);
+
+  --space-1: var(--iu-space-1);
+  --space-2: var(--iu-space-2);
+  --space-3: var(--iu-space-3);
+  --space-4: var(--iu-space-4);
+  --space-5: var(--iu-space-5);
+  --space-6: var(--iu-space-6);
+  --space-8: var(--iu-space-8);
+  --space-10: var(--iu-space-10);
+  --space-12: var(--iu-space-12);
+  --space-16: var(--iu-space-16);
+  --space-20: var(--iu-space-20);
+  --space-24: var(--iu-space-24);
+
+  --radius-sm: var(--iu-radius-sm);
+  --radius-md: var(--iu-radius-md);
+  --radius-lg: var(--iu-radius-lg);
+  --radius-xl: var(--iu-radius-xl);
+  --radius-2xl: var(--iu-radius-2xl);
+  --radius-pill: var(--iu-radius-pill);
+
+  --shadow-xs: var(--iu-shadow-xs);
+  --shadow-sm: var(--iu-shadow-sm);
+  --shadow-md: var(--iu-shadow-md);
+  --shadow-lg: var(--iu-shadow-lg);
+  --shadow-teal-glow: var(--iu-shadow-teal-glow);
+  --shadow-cyan-glow: var(--iu-shadow-cyan-glow);
+}
+
+/* =============================================================
+ * Dark theme — operationele (Foundry/AIP-achtige) surfaces.
+ * Activeer met data-iu-theme="dark" op <html> of een subtree,
+ * of met de shadcn-conventie .dark. Near-black/navy achtergronden
+ * met teal/cyan/violet accenten.
+ * ============================================================= */
+[data-iu-theme="dark"],
+.dark {
+  --iu-workspace-canvas: #0d0d0e;
+  --iu-workspace-sidebar: #101011;
+  --iu-bg: #0b0e14;
+  --iu-bg-subtle: #11151d;
+  --iu-bg-muted: #1a1f2a;
+  --iu-fg: #e6e9ef;
+  --iu-fg-muted: #8b93a3;
+  --iu-border: #232936;
+  --iu-border-strong: #2f3747;
+  --iu-focus: var(--iu-teal-400);
+  --iu-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  --iu-select-chevron-disabled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  --iu-tone-teal-fg: #6ee7b7;
+  --iu-tone-cyan-fg: #67e8f9;
+  --iu-tone-violet-fg: #c4b5fd;
+  --iu-tone-amber-fg: #fcd34d;
+  --iu-tone-red-fg: #fca5a5;
+  --iu-tone-slate-fg: #cbd5e1;
+
+  --iu-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --iu-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.45);
+  --iu-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --iu-shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.55);
+
+  --iu-gradient-hero-glow:
+    radial-gradient(60% 50% at 20% 20%, rgba(16, 185, 129, 0.14) 0%, transparent 60%),
+    radial-gradient(50% 40% at 80% 30%, rgba(34, 211, 238, 0.10) 0%, transparent 60%);
+
+  /* Public aliases follow the same surface flip */
+  --bg: var(--iu-bg);
+  --bg-subtle: var(--iu-bg-subtle);
+  --bg-muted: var(--iu-bg-muted);
+  --bg-inverse: var(--iu-slate-50);
+  --fg1: var(--iu-fg);
+  --fg2: #c2c8d4;
+  --fg3: var(--iu-fg-muted);
+  --fg-inverse: var(--iu-slate-900);
+  --border: var(--iu-border);
+  --border-strong: var(--iu-border-strong);
+}
+
+/* =============================================================
+ * Native <select> baseline.
+ * Lives here because every entry point loads tokens.css (directly
+ * or through components.css). Chrome and Edge draw the native arrow
+ * a few pixels from the border and ignore padding, so a plain
+ * <select class="h-9 rounded-md border px-3"> looks jammed against
+ * its right edge. Swap it for the chevron NativeSelect uses, inset
+ * 0.625rem, and reserve 2rem of end padding for it.
+ *  - Unlayered with specificity (0,2,1) on purpose: it has to win
+ *    over Tailwind utilities (px-3) and over app rules such as
+ *    `.form select { background: ...; padding: 8px }`.
+ *  - Skipped where the select owns its arrow (`.appearance-none`,
+ *    as NativeSelect and the vendored selects do), for list boxes
+ *    ([multiple], [size] > 1) and for data-iu-select="native".
+ *  - Colour per theme via --iu-select-chevron(-disabled).
+ * ============================================================= */
+select:not([multiple], [size]:not([size="1"]), .appearance-none, [data-iu-select="native"]) {
+  -webkit-appearance: none;
+  appearance: none;
+  background-image: var(--iu-select-chevron);
+  background-position: right 0.625rem center;
+  background-repeat: no-repeat;
+  background-size: 1rem 1rem;
+  padding-inline-end: 2rem;
+}
+select:not([multiple], [size]:not([size="1"]), .appearance-none, [data-iu-select="native"]):disabled {
+  background-image: var(--iu-select-chevron-disabled);
+}
+@media (forced-colors: active) {
+  select:not([multiple], [size]:not([size="1"]), .appearance-none, [data-iu-select="native"]) {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+  }
+}

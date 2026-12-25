@@ -1,0 +1,73 @@
+# cargo-deny configuration — enforced by `scripts/ci/check-licenses.sh` and the
+# CI license-check job.
+#
+# Licence policy: every crate linked into the shipped binaries must be under a
+# permissive licence, or a weak-copyleft licence we can comply with while
+# distributing the binaries (see THIRD_PARTY_NOTICES.rust for the generated
+# per-crate notice bundle that travels with the release archives and images).
+#
+# Notes on the non-obvious entries:
+# - MPL-2.0 (option-ext, via rattler -> dirs): file-level copyleft only; the
+#   crate is unmodified and its licence text and source link are in
+#   THIRD_PARTY_NOTICES.rust.
+# - GPL-2.0-only OR BSD-3-Clause (ittapi / ittapi-sys) and
+#   MIT OR Apache-2.0 OR LGPL-2.1-or-later (r-efi): dual-licensed; the
+#   permissive arm is the one we rely on. cargo-deny accepts an OR expression
+#   when at least one arm is allowed, so GPL/LGPL are deliberately not in the
+#   allow list.
+# - OpenSSL (aws-lc-fips-sys, optional FIPS build): permissive OpenSSL
+#   licence. Not reached by the default feature graph, hence the unused
+#   allowance below.
+# - bzip2-1.0.6 (bzip2-sys): permissive, BSD-style.
+# - CDLA-Permissive-2.0 (webpki-roots, webpki-root-certs): permissive data
+#   licence for the Mozilla CA root bundle.
+#
+# sigstore-protobuf-specs-derive ships no `license` field in its Cargo.toml
+# (only a LICENSE file, which is Apache-2.0), hence the explicit exception.
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+exceptions = [
+    # Cargo.toml declares no licence expression; the crate ships an Apache-2.0
+    # LICENSE file. Tracked upstream: the crate is only a derive macro for
+    # sigstore's protobuf specs.
+    { name = "sigstore-protobuf-specs-derive", allow = ["Apache-2.0"] },
+]
+
+# Advisory / ban / source policy is unchanged from upstream; these sections
+# exist only so `cargo deny check` has a complete configuration.
+[advisories]
+version = 2
+ignore = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,364 @@
+/* =============================================================
+ * @indentia/ui — Tailwind v4 theme bridge
+ * Maps the --iu-* design tokens (tokens.css) onto the shadcn-style
+ * semantic variables used by src/primitives, src/ops and src/x, and
+ * registers them as Tailwind theme values.
+ *
+ * Dark mode: both the shadcn convention (.dark) and the Indentia
+ * convention ([data-iu-theme="dark"]) activate the dark palette and
+ * the `dark:` variant.
+ *
+ * Cinematic: [data-iu-theme="cinematic"] (set by <CinematicTheme> from
+ * ops/cinematic) is a dark scope of its own, defined at the end of this
+ * file. It also activates `dark:`, unless it carries
+ * [data-iu-scheme="light"] (<CinematicTheme scheme="light">, a paper look).
+ * ============================================================= */
+
+@custom-variant dark (&:where(.dark, .dark *, [data-iu-theme="dark"], [data-iu-theme="dark"] *, [data-iu-theme="cinematic"]:not([data-iu-scheme="light"]), [data-iu-theme="cinematic"]:not([data-iu-scheme="light"]) *));
+
+@theme {
+  --animate-iu-accordion-expand: iu-accordion-expand 200ms ease-out;
+  --animate-iu-accordion-collapse: iu-accordion-collapse 200ms ease-out;
+
+  @keyframes iu-accordion-expand {
+    from { height: 0; }
+    to { height: var(--radix-accordion-content-height); }
+  }
+
+  @keyframes iu-accordion-collapse {
+    from { height: var(--radix-accordion-content-height); }
+    to { height: 0; }
+  }
+
+  /* RunWaypoints (src/ops/agentic/run-waypoints.tsx). Timings measured from the reference recording. */
+  --animate-iu-wp-in: iu-wp-in 180ms ease-out;
+  --animate-iu-wp-pop: iu-wp-pop 240ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  --animate-iu-wp-row-in: iu-wp-row-in 260ms cubic-bezier(0.4, 0, 0.2, 1);
+  --animate-iu-wp-sheen: iu-wp-sheen 700ms cubic-bezier(0.4, 0, 0.2, 1) both;
+  --animate-iu-wp-shimmer: iu-wp-shimmer 2s linear infinite;
+  --animate-iu-wp-caret: iu-wp-caret 1s steps(1) infinite;
+  --animate-iu-wp-draw: iu-wp-draw 320ms ease-out both;
+
+  @keyframes iu-wp-in {
+    from { opacity: 0; filter: blur(2px); transform: translateY(2px); }
+    to { opacity: 1; filter: blur(0); transform: none; }
+  }
+
+  @keyframes iu-wp-pop {
+    from { opacity: 0; transform: scale(0.6); }
+    to { opacity: 1; transform: scale(1); }
+  }
+
+  @keyframes iu-wp-row-in {
+    from { grid-template-rows: 0fr; opacity: 0; }
+    to { grid-template-rows: 1fr; opacity: 1; }
+  }
+
+  @keyframes iu-wp-sheen {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(100%); }
+  }
+
+  @keyframes iu-wp-shimmer {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(250%); }
+  }
+
+  @keyframes iu-wp-caret {
+    0% { opacity: 1; }
+    50% { opacity: 0; }
+  }
+
+  @keyframes iu-wp-draw {
+    from { stroke-dashoffset: 1; }
+    to { stroke-dashoffset: 0; }
+  }
+}
+
+:root {
+  --radius: 0.625rem;
+
+  --background: var(--iu-bg, #ffffff);
+  --foreground: var(--iu-fg, #0f172a);
+  --card: var(--iu-bg, #ffffff);
+  --card-foreground: var(--iu-fg, #0f172a);
+  --popover: var(--iu-bg, #ffffff);
+  --popover-foreground: var(--iu-fg, #0f172a);
+  --primary: var(--iu-teal, #059669);
+  --primary-foreground: var(--iu-white, #ffffff);
+  --secondary: var(--iu-slate-100, #f1f5f9);
+  --secondary-foreground: var(--iu-slate-900, #0f172a);
+  --muted: var(--iu-slate-100, #f1f5f9);
+  --muted-foreground: var(--iu-slate-600, #475569);
+  --accent: var(--iu-slate-100, #f1f5f9);
+  --accent-foreground: var(--iu-slate-900, #0f172a);
+  --destructive: var(--iu-danger, #ef4444);
+  --destructive-foreground: var(--iu-white, #ffffff);
+  --border: var(--iu-border, #e2e8f0);
+  --input: var(--iu-border, #e2e8f0);
+  --ring: var(--iu-focus, #059669);
+
+  /* Motion scale — shared by src/motion components (see motion-tokens.ts).
+     Theme-independent; inherited by dark mode. */
+  --motion-dur-instant: 50ms;
+  --motion-dur-fast: 120ms;
+  --motion-dur-base: 200ms;
+  --motion-dur-slow: 320ms;
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  --chart-1: var(--iu-teal, #059669);
+  --chart-2: var(--iu-cyan, #06b6d4);
+  --chart-3: var(--iu-violet, #8b5cf6);
+  --chart-4: var(--iu-warning, #f59e0b);
+  --chart-5: var(--iu-slate-500, #64748b);
+
+  --tone-teal-fg: var(--iu-tone-teal-fg, #047857);
+  --tone-cyan-fg: var(--iu-tone-cyan-fg, #0e7490);
+  --tone-violet-fg: var(--iu-tone-violet-fg, #6d28d9);
+  --tone-amber-fg: var(--iu-tone-amber-fg, #92400e);
+  --tone-red-fg: var(--iu-tone-red-fg, #b91c1c);
+  --tone-slate-fg: var(--iu-tone-slate-fg, #475569);
+
+  --sidebar: var(--iu-bg-subtle, #f8fafc);
+  --sidebar-foreground: var(--iu-fg, #0f172a);
+  --sidebar-primary: var(--iu-teal, #059669);
+  --sidebar-primary-foreground: var(--iu-white, #ffffff);
+  --sidebar-accent: var(--iu-slate-100, #f1f5f9);
+  --sidebar-accent-foreground: var(--iu-slate-900, #0f172a);
+  --sidebar-border: var(--iu-border, #e2e8f0);
+  --sidebar-ring: var(--iu-focus, #059669);
+}
+
+.dark,
+[data-iu-theme="dark"] {
+  --background: var(--iu-bg, #0b0e14);
+  --foreground: var(--iu-fg, #e6e9ef);
+  --card: var(--iu-bg-subtle, #11151d);
+  --card-foreground: var(--iu-fg, #e6e9ef);
+  --popover: var(--iu-bg-subtle, #11151d);
+  --popover-foreground: var(--iu-fg, #e6e9ef);
+  --primary: var(--iu-teal-400, #10b981);
+  --primary-foreground: #052e22;
+  --secondary: var(--iu-bg-muted, #1a1f2a);
+  --secondary-foreground: var(--iu-fg, #e6e9ef);
+  --muted: var(--iu-bg-muted, #1a1f2a);
+  --muted-foreground: var(--iu-fg-muted, #8b93a3);
+  --accent: var(--iu-bg-muted, #1a1f2a);
+  --accent-foreground: var(--iu-fg, #e6e9ef);
+  --destructive: #f87171;
+  --destructive-foreground: #2a0b0b;
+  --border: var(--iu-border, #232936);
+  --input: var(--iu-border, #232936);
+  --ring: var(--iu-teal-400, #10b981);
+
+  --chart-1: var(--iu-teal-400, #10b981);
+  --chart-2: var(--iu-cyan-400, #22d3ee);
+  --chart-3: var(--iu-violet, #8b5cf6);
+  --chart-4: var(--iu-warning, #f59e0b);
+  --chart-5: var(--iu-slate-400, #94a3b8);
+
+  --tone-teal-fg: var(--iu-tone-teal-fg, #6ee7b7);
+  --tone-cyan-fg: var(--iu-tone-cyan-fg, #67e8f9);
+  --tone-violet-fg: var(--iu-tone-violet-fg, #c4b5fd);
+  --tone-amber-fg: var(--iu-tone-amber-fg, #fcd34d);
+  --tone-red-fg: var(--iu-tone-red-fg, #fca5a5);
+  --tone-slate-fg: var(--iu-tone-slate-fg, #cbd5e1);
+
+  --sidebar: var(--iu-bg-subtle, #11151d);
+  --sidebar-foreground: var(--iu-fg, #e6e9ef);
+  --sidebar-primary: var(--iu-teal-400, #10b981);
+  --sidebar-primary-foreground: #052e22;
+  --sidebar-accent: var(--iu-bg-muted, #1a1f2a);
+  --sidebar-accent-foreground: var(--iu-fg, #e6e9ef);
+  --sidebar-border: var(--iu-border, #232936);
+  --sidebar-ring: var(--iu-teal-400, #10b981);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --color-tone-teal-fg: var(--tone-teal-fg);
+  --color-tone-cyan-fg: var(--tone-cyan-fg);
+  --color-tone-violet-fg: var(--tone-violet-fg);
+  --color-tone-amber-fg: var(--tone-amber-fg);
+  --color-tone-red-fg: var(--tone-red-fg);
+  --color-tone-slate-fg: var(--tone-slate-fg);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --font-sans: var(--iu-font-body, "Inter", ui-sans-serif, system-ui, sans-serif);
+  --font-display: var(--iu-font-display, "Space Grotesk", ui-sans-serif, system-ui, sans-serif);
+  --font-mono: var(--iu-font-mono, "JetBrains Mono", ui-monospace, monospace);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+/* =============================================================
+ * Cinematic theme (ops/cinematic)
+ * Near-black surfaces, hairline borders, one luminous accent.
+ * <CinematicTheme> writes the --cine-* values inline from its palette;
+ * the values below are the same defaults, for markup that sets the
+ * attribute without the component. Keep both in sync.
+ * ============================================================= */
+
+[data-iu-theme="cinematic"] {
+  color-scheme: dark;
+
+  --cine-bg: #070708;
+  --cine-surface: #0c0d0e;
+  --cine-surface-2: #121314;
+  --cine-surface-3: #1a1b1d;
+  --cine-line: rgba(255, 255, 255, 0.06);
+  --cine-line-strong: rgba(255, 255, 255, 0.11);
+  --cine-fg: #f4f3ef;
+  --cine-fg-2: #a3a29d;
+  --cine-fg-3: #6b6a66;
+  --cine-fg-4: #45443f;
+  --cine-accent: #e9c583;
+  --cine-accent-bright: #fff1cf;
+  --cine-accent-dim: #8a7146;
+  --cine-accent-fg: #171106;
+  --cine-positive: #86d6a4;
+  --cine-negative: #ee8a7c;
+  --cine-warning: #e9b25f;
+  --cine-info: #7fb7e6;
+  --cine-glow: rgba(233, 197, 131, 0.35);
+  --cine-radius: 10px;
+
+  --radius: var(--cine-radius);
+
+  --background: var(--cine-bg);
+  --foreground: var(--cine-fg);
+  --card: var(--cine-surface);
+  --card-foreground: var(--cine-fg);
+  --popover: var(--cine-surface-2);
+  --popover-foreground: var(--cine-fg);
+  --primary: var(--cine-accent);
+  --primary-foreground: var(--cine-accent-fg);
+  --secondary: var(--cine-surface-2);
+  --secondary-foreground: var(--cine-fg);
+  --muted: var(--cine-surface-2);
+  --muted-foreground: var(--cine-fg-2);
+  --accent: var(--cine-surface-3);
+  --accent-foreground: var(--cine-fg);
+  --destructive: var(--cine-negative);
+  --destructive-foreground: #2a0b0b;
+  --border: var(--cine-line);
+  --input: var(--cine-line-strong);
+  --ring: var(--cine-accent);
+
+  --chart-1: var(--cine-accent);
+  --chart-2: var(--cine-info);
+  --chart-3: var(--cine-positive);
+  --chart-4: var(--cine-warning);
+  --chart-5: var(--cine-fg-3);
+
+  --sidebar: var(--cine-bg);
+  --sidebar-foreground: var(--cine-fg-2);
+  --sidebar-primary: var(--cine-accent);
+  --sidebar-primary-foreground: var(--cine-accent-fg);
+  --sidebar-accent: var(--cine-surface-2);
+  --sidebar-accent-foreground: var(--cine-fg);
+  --sidebar-border: var(--cine-line);
+  --sidebar-ring: var(--cine-accent);
+}
+
+/* Light cinematic scope (<CinematicTheme scheme="light">): the palette comes
+   from the component; only the scheme-bound values differ. */
+[data-iu-theme="cinematic"][data-iu-scheme="light"] {
+  color-scheme: light;
+  --destructive-foreground: #ffffff;
+}
+
+/* Primitives use a bare `border` and expect the theme's border colour, the
+   shadcn base convention. Tailwind v4 defaults to currentColor, which would
+   draw every hairline at full text brightness. Scoped to the cinematic theme
+   so existing consumers are unaffected. */
+@layer base {
+  [data-iu-theme="cinematic"],
+  [data-iu-theme="cinematic"] *,
+  [data-iu-theme="cinematic"] ::before,
+  [data-iu-theme="cinematic"] ::after {
+    border-color: var(--border);
+    outline-color: color-mix(in oklab, var(--ring) 50%, transparent);
+  }
+}
+
+@theme inline {
+  --color-cine-bg: var(--cine-bg);
+  --color-cine-surface: var(--cine-surface);
+  --color-cine-surface-2: var(--cine-surface-2);
+  --color-cine-surface-3: var(--cine-surface-3);
+  --color-cine-line: var(--cine-line);
+  --color-cine-line-strong: var(--cine-line-strong);
+  --color-cine-fg: var(--cine-fg);
+  --color-cine-fg-2: var(--cine-fg-2);
+  --color-cine-fg-3: var(--cine-fg-3);
+  --color-cine-fg-4: var(--cine-fg-4);
+  --color-cine-accent: var(--cine-accent);
+  --color-cine-accent-bright: var(--cine-accent-bright);
+  --color-cine-accent-dim: var(--cine-accent-dim);
+  --color-cine-accent-fg: var(--cine-accent-fg);
+  --color-cine-positive: var(--cine-positive);
+  --color-cine-negative: var(--cine-negative);
+  --color-cine-warning: var(--cine-warning);
+  --color-cine-info: var(--cine-info);
+  --color-cine-glow: var(--cine-glow);
+
+  --animate-cine-fade-in: cine-fade-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-cine-rise: cine-rise 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-cine-pulse: cine-pulse 2.4s ease-in-out infinite;
+  --animate-cine-ping: cine-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+
+  @keyframes cine-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes cine-rise {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes cine-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+  @keyframes cine-ping {
+    0% { transform: scale(1); opacity: 0.7; }
+    80%, 100% { transform: scale(2.4); opacity: 0; }
+  }
+}

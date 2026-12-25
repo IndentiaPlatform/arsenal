@@ -1,0 +1,16 @@
+node_modules/
+dist/
+# The vendored @indentia/ui is a built package: its dist/ is the source the
+# web build compiles against (scripts/vendor-indentia-ui.mjs).
+!/vendor/indentia-ui/dist/
+# The root .gitignore drops every data/ directory (local storage).
+!/vendor/indentia-ui/dist/ops/data/
+playwright-report/
+test-results/
+*.tsbuildinfo
+
+/arsenal-web.tar.gz
+/arsenal-web.tar.gz.sha256
+dist-stack/
+/arsenal-web-stack.tar.gz
+/arsenal-web-stack.tar.gz.sha256

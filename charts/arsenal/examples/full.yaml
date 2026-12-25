@@ -1,0 +1,13 @@
+runtime: full
+database:
+  url: https://indentiadb.example.org:7001
+  tokenSecret:
+    name: arsenal-database
+backend:
+  jwtSecret:
+    name: arsenal-backend
+ingress:
+  enabled: true
+  host: arsenal.example.org
+  tls:
+    secretName: arsenal-tls

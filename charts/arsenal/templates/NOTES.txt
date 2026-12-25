@@ -1,0 +1,29 @@
+Arsenal {{ .Values.runtime }} is installed.
+
+{{- if .Values.ingress.enabled }}
+Open {{ default (printf "http://%s" .Values.ingress.host) (include "arsenal.externalUrl" .) }}.
+{{- if .Values.ingress.tls.enabled }}
+The Ingress uses the TLS Secret {{ .Values.ingress.tls.secretName }}.
+{{- end }}
+{{- else }}
+Forward the service to localhost with:
+
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ include "arsenal.fullname" . }} 8080:{{ .Values.service.port }}
+
+The HTTP endpoint is http://localhost:8080.
+{{- if eq .Values.runtime "indentiadb" }}
+Use an HTTPS origin for browser sign-in with native session cookies.
+{{- end }}
+{{- end }}
+
+{{- if and (eq .Values.runtime "indentiadb") .Values.accountBootstrap.enabled }}
+The account bootstrap checks this login on every Pod start and skips creation
+when the account exists. Disable bootstrap in a Helm upgrade before removing
+the bootstrap Secret.
+{{- else if eq .Values.runtime "indentiadb" }}
+Create an initial administrator with the registry CLI before using the native
+API. See charts/arsenal/README.md.
+{{- else }}
+If no administrator password was configured, read the generated first-start
+password from /data/storage/admin.password in the backend container.
+{{- end }}

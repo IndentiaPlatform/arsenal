@@ -1,0 +1,238 @@
+name: Publish Images
+
+# Builds the Compose images (backend, openscap and web) and the native Helm
+# worker on GitHub-hosted runners and publishes them as multi-arch manifests:
+#   ghcr.io/indentiaplatform/arsenal-{backend,openscap,web,registry-worker}
+#
+# Tags: `latest` and `sha-<short>` for main, `X.Y.Z` and `X.Y` for a vX.Y.Z
+# tag. docker compose pulls these (ARSENAL_VERSION, default latest) and only
+# builds locally when a tag is missing.
+#
+# The upstream Docker Publish workflow (docker-publish.yml) targets
+# self-hosted runners and Docker Hub mirrors this repository does not have,
+# so it is disabled here; this workflow replaces it for Arsenal.
+#
+# The backend needs a larger runner than the standard ones. Its release link
+# (fat LTO, one codegen unit) peaks near 18 GB of memory, and the standard
+# runners of a private repository have 8 GB and too little disk for that much
+# swap. The backend legs therefore run only when the repository variables
+# ARSENAL_BACKEND_RUNNER_AMD64 and ARSENAL_BACKEND_RUNNER_ARM64 name a larger
+# runner (a GitHub larger runner label or a self-hosted label); without them
+# the legs skip with a notice, and docker compose builds the backend from the
+# checkout instead.
+#
+# The other legs and the manifest job run on GitHub-hosted runners unless a
+# repository variable names a self-hosted label instead: LINUX_RUNNER for the
+# amd64 legs and the manifest job (the same variable ci.yml reads), and
+# ARM64_RUNNER for the arm64 legs. PUBLISH_CARGO_BUILD_JOBS raises the
+# backend's parallel rustc jobs (default 4) on a runner with memory to spare.
+#
+# With the repository variable ARM64_BUILDER=gitlab this workflow builds amd64
+# only. GitLab CI (.gitlab-ci.yml) then builds arm64 from the same commit, and
+# whichever finishes last publishes the multi-arch tags
+# (scripts/ci/join-arch-images.sh).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'backend/**'
+      - 'web/**'
+      - 'docker/**'
+      - 'registry/**'
+      - 'docs/indentiadb.md'
+      - 'docs/model-hub.md'
+      - 'LICENSE*'
+      - 'NOTICE'
+      - 'THIRD_PARTY_NOTICES*'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/publish-images.yml'
+  workflow_dispatch:
+
+# Publishing must never be cut short half-way (#2099): a cancelled run can
+# leave per-arch digests pushed without the manifest list that names them.
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  NAMESPACE: indentiaplatform
+
+jobs:
+  build:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: >-
+      ${{ matrix.arch == 'arm64'
+          && (matrix.image == 'backend' && vars.ARSENAL_BACKEND_RUNNER_ARM64 || vars.ARM64_RUNNER || 'ubuntu-24.04-arm')
+          || (matrix.image == 'backend' && vars.ARSENAL_BACKEND_RUNNER_AMD64 || vars.LINUX_RUNNER || 'ubuntu-24.04') }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [backend, openscap, web, registry-worker]
+        # No `include` per architecture: an entry that matches no combination
+        # would add a job of its own.
+        arch: ${{ fromJSON(vars.ARM64_BUILDER == 'gitlab' && '["amd64"]' || '["amd64","arm64"]') }}
+    steps:
+      - name: Runner gate
+        id: gate
+        env:
+          IMAGE: ${{ matrix.image }}
+          BACKEND_RUNNER: ${{ matrix.arch == 'arm64' && vars.ARSENAL_BACKEND_RUNNER_ARM64 || matrix.arch == 'amd64' && vars.ARSENAL_BACKEND_RUNNER_AMD64 || '' }}
+          RUNNER_VAR: ${{ matrix.arch == 'arm64' && 'ARSENAL_BACKEND_RUNNER_ARM64' || 'ARSENAL_BACKEND_RUNNER_AMD64' }}
+        run: |
+          if [ "$IMAGE" = backend ] && [ -z "$BACKEND_RUNNER" ]; then
+            echo "::notice title=Backend image not built::set the repository variable ${RUNNER_VAR} to a runner with at least 32 GB of memory to publish arsenal-backend."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Best effort: extra swap helps a runner that is only just big enough,
+      # and a runner without the disk for it builds without.
+      - name: Add swap for the backend link
+        if: steps.gate.outputs.run == 'true' && matrix.image == 'backend'
+        run: |
+          if sudo fallocate -l 16G /swapfile-build \
+             && sudo chmod 600 /swapfile-build \
+             && sudo mkswap /swapfile-build >/dev/null \
+             && sudo swapon /swapfile-build; then
+            echo "added a 16 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /swapfile-build"
+          fi
+          free -h
+          df -h / | tail -1
+
+      - name: Set up Docker Buildx
+        if: steps.gate.outputs.run == 'true'
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.run == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        if: steps.gate.outputs.run == 'true'
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }}
+
+      - name: Build and push by digest
+        if: steps.gate.outputs.run == 'true'
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: docker/Dockerfile.${{ matrix.image }}
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            CARGO_BUILD_JOBS=${{ vars.PUBLISH_CARGO_BUILD_JOBS || 4 }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record digest
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          mkdir -p digests
+          echo "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.image }}-${{ matrix.arch }}"
+
+      - name: Upload digest
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  manifest:
+    name: ${{ matrix.image }} manifest
+    needs: build
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [backend, openscap, web, registry-worker]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+          path: digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create the multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          ARM64_BUILDER: ${{ vars.ARM64_BUILDER }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for f in digests/*; do [ -f "$f" ] && sources+=("${IMAGE}@$(cat "$f")"); done
+          if [ "${#sources[@]}" -eq 0 ]; then
+            echo "::notice title=No manifest::no ${IMAGE} digests were built (see the build legs)"
+            exit 0
+          fi
+          if [ "$ARM64_BUILDER" = gitlab ]; then
+            tags=()
+            while IFS= read -r tag; do [ -n "$tag" ] && tags+=("${tag##*:}"); done <<< "$TAGS"
+            bash scripts/ci/join-arch-images.sh "$IMAGE" amd64 "${sources[0]##*@}" "$GITHUB_SHA" "${tags[@]}"
+            exit 0
+          fi
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 digests, got ${#sources[@]}"; exit 1; }
+          args=()
+          while IFS= read -r tag; do [ -n "$tag" ] && args+=(-t "$tag"); done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE}:sha-${GITHUB_SHA::7}"

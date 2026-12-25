@@ -1,0 +1,3930 @@
+//! Promotion approval workflow handlers.
+//!
+//! Provides endpoints for requesting, reviewing (approve/reject), and querying
+//! promotion approvals. When a staging repository has `require_approval = true`,
+//! the normal promote endpoint redirects users here instead of promoting
+//! immediately.
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::{OpenApi, ToSchema};
+use uuid::Uuid;
+
+use crate::api::dto::Pagination;
+use crate::api::handlers::promotion::validate_promotion_repos;
+use crate::api::handlers::repositories::{
+    require_repo_admin, require_repo_id_visible, require_visible,
+};
+use crate::api::middleware::auth::AuthExtension;
+use crate::api::SharedState;
+use crate::error::{AppError, Result};
+use crate::services::audit_service::{
+    audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
+};
+use crate::services::promotion_policy_service::PromotionPolicyService;
+use crate::services::repository_service::RepositoryService;
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+pub fn router() -> Router<SharedState> {
+    Router::new()
+        .route("/request", post(request_approval))
+        .route("/pending", get(list_pending_approvals))
+        .route("/{id}", get(get_approval))
+        .route("/{id}/approve", post(approve_promotion))
+        .route("/{id}/reject", post(reject_promotion))
+        .route("/history", get(list_approval_history))
+}
+
+// ---------------------------------------------------------------------------
+// Request / response types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovalRequest {
+    /// Source staging repository key
+    pub source_repository: String,
+    /// Target release repository key
+    pub target_repository: String,
+    /// Artifact ID to promote
+    pub artifact_id: Uuid,
+    /// Skip policy evaluation
+    #[serde(default)]
+    pub skip_policy_check: bool,
+    /// Free-text justification
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApprovalResponse {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub source_repository: String,
+    pub target_repository: String,
+    pub status: String,
+    pub requested_by: Uuid,
+    /// Usernames of the principals on either side of the request (#4238).
+    /// `requested_by` / `reviewed_by` alone are bare ids, so a promotion
+    /// approval could not say who asked for it or who granted it without a
+    /// lookup per row — and a service account, which is what a CI-driven
+    /// promotion uses, was indistinguishable from a person. `promotion_history`
+    /// already hydrates `promoted_by_username` the same way. Both are `None`
+    /// when the account has since been deleted; the audit log keeps the record.
+    pub requested_by_username: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    pub reviewed_by: Option<Uuid>,
+    pub reviewed_by_username: Option<String>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+    pub review_notes: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub policy_result: Option<serde_json::Value>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApprovalListResponse {
+    pub items: Vec<ApprovalResponse>,
+    pub pagination: Pagination,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReviewRequest {
+    /// Optional reviewer notes
+    pub notes: Option<String>,
+    /// Admin break-glass override: skip promotion_rules enforcement at approve
+    /// time. Mirrors `skip_policy_check` on the single/bulk promote endpoints so
+    /// the approval-execute path has the same documented escape hatch.
+    #[serde(default)]
+    pub skip_policy_check: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovalHistoryQuery {
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+    pub status: Option<String>,
+    pub source_repository: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PendingQuery {
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+    pub source_repository: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal row type for SQL mapping
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, arsenal_store::FromRow)]
+#[allow(dead_code)]
+struct ApprovalRow {
+    id: Uuid,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+    requested_by: Uuid,
+    requested_at: DateTime<Utc>,
+    status: String,
+    reviewed_by: Option<Uuid>,
+    reviewed_at: Option<DateTime<Utc>>,
+    review_notes: Option<String>,
+    policy_result: Option<serde_json::Value>,
+    notes: Option<String>,
+    // Joined columns
+    source_repo_key: Option<String>,
+    target_repo_key: Option<String>,
+    requested_by_username: Option<String>,
+    reviewed_by_username: Option<String>,
+}
+
+impl ApprovalRow {
+    /// [`Self::into_response`], without the actor usernames unless
+    /// `names_visible` (see [`actor_names_visible`]).
+    fn into_response_for(self, names_visible: bool) -> ApprovalResponse {
+        let mut response = self.into_response();
+        if !names_visible {
+            response.requested_by_username = None;
+            response.reviewed_by_username = None;
+        }
+        response
+    }
+
+    fn into_response(self) -> ApprovalResponse {
+        ApprovalResponse {
+            id: self.id,
+            artifact_id: self.artifact_id,
+            source_repository: self.source_repo_key.unwrap_or_default(),
+            target_repository: self.target_repo_key.unwrap_or_default(),
+            status: self.status,
+            requested_by: self.requested_by,
+            requested_by_username: self.requested_by_username,
+            requested_at: self.requested_at,
+            reviewed_by: self.reviewed_by,
+            reviewed_by_username: self.reviewed_by_username,
+            reviewed_at: self.reviewed_at,
+            review_notes: self.review_notes,
+            policy_result: self.policy_result,
+            notes: self.notes,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Separation-of-duties (four-eyes) decision: may `approver` approve a promotion
+/// that was requested by `requester`?
+///
+/// The promotion approval workflow is a control gate: the principal who requests
+/// a promotion must not be the principal who approves it. Without this, a single
+/// admin-capable principal can both `POST /approval/request` and
+/// `POST /approval/{id}/approve` on their own request, collapsing the four-eyes
+/// control into one (the SoD-bypass finding from the 1.2.2 validation campaign).
+///
+/// There is intentionally NO self-approve override: the whole point of the
+/// control is that a second principal signs off, so a break-glass that lets the
+/// requester approve their own request would defeat it. A genuine emergency
+/// promotion path already exists outside the approval workflow (the admin
+/// `skip_policy_check` direct-promote), so this gate stays absolute.
+///
+/// Pure boolean so it is unit-testable without a database.
+fn approval_separation_of_duties_ok(requester: Uuid, approver: Uuid) -> bool {
+    requester != approver
+}
+
+/// Check whether a repository requires approval for promotions.
+pub async fn check_approval_required(db: &arsenal_store::StorePool, repo_id: Uuid) -> Result<bool> {
+    let row: Option<(bool,)> = arsenal_store::query_as(
+        "SELECT COALESCE(require_approval, false) FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(row.map(|(v,)| v).unwrap_or(false))
+}
+
+/// Outcome of looking for an approved, unconsumed approval that authorizes a
+/// promotion of `(artifact, source, target)`.
+///
+/// Split out as a pure enum so the classify decision (which 409 message to
+/// produce) is unit-testable without a DB.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalConsumeOutcome {
+    /// An approved + unconsumed row exists and is ready to be consumed.
+    Ready,
+    /// No approved row exists, but a pending request is outstanding.
+    Pending,
+    /// No approved (or pending) row exists for this exact pair.
+    Absent,
+}
+
+/// Classify the lookup result for an approval-required promotion into the
+/// outcome used to build the 409 response. Pure so it is unit-testable.
+///
+/// `approved_unconsumed` is the count of APPROVED + not-yet-consumed rows for the
+/// exact `(artifact, source, target)` pair; `pending` is the count of still
+/// outstanding (pending) requests for the same pair.
+pub(crate) fn classify_approval_consume(
+    approved_unconsumed: i64,
+    pending: i64,
+) -> ApprovalConsumeOutcome {
+    if approved_unconsumed > 0 {
+        ApprovalConsumeOutcome::Ready
+    } else if pending > 0 {
+        ApprovalConsumeOutcome::Pending
+    } else {
+        ApprovalConsumeOutcome::Absent
+    }
+}
+
+/// Build the 409 error for an approval-required promotion that has no consumable
+/// approved row. Pure so the message wording is unit-testable.
+pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> AppError {
+    let msg = match outcome {
+        ApprovalConsumeOutcome::Ready => {
+            // Caller should have consumed the row; this branch is only reached on
+            // a concurrent double-spend (the claim UPDATE lost the race).
+            "This approved promotion request has already been used. \
+             Submit a new approval request via POST /api/v1/approval/request."
+                .to_string()
+        }
+        ApprovalConsumeOutcome::Pending => {
+            "This repository requires approval for promotions and a request for this \
+             artifact and target is still pending review. It must be approved via \
+             POST /api/v1/approval/{id}/approve before the artifact can be promoted."
+                .to_string()
+        }
+        ApprovalConsumeOutcome::Absent => {
+            "This repository requires approval for promotions. Submit a request via \
+             POST /api/v1/approval/request and have it approved before promoting."
+                .to_string()
+        }
+    };
+    AppError::Conflict(msg)
+}
+
+/// Atomically claim (consume) an APPROVED + unconsumed approval row for the exact
+/// `(artifact, source, target)` pair, stamping `consumed_at = NOW()`.
+///
+/// Returns the number of rows claimed. The single-row UPDATE with the
+/// `consumed_at IS NULL` guard is the concurrency boundary: at most one
+/// concurrent promotion can win the claim, so an approved request is spent
+/// exactly once and cannot be replayed. Callers MUST treat a return of `0` as
+/// "no consumable approval" (deny) and `1` as "claimed" (proceed).
+pub(crate) async fn try_consume_approval(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<u64> {
+    let result = arsenal_store::query(
+        r#"
+        UPDATE promotion_approvals
+        SET consumed_at = NOW()
+        WHERE id = (
+            SELECT id FROM promotion_approvals
+            WHERE artifact_id = $1
+              AND source_repo_id = $2
+              AND target_repo_id = $3
+              AND status = 'approved'
+              AND consumed_at IS NULL
+            ORDER BY reviewed_at DESC NULLS LAST
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        "#,
+    )
+    .bind(artifact_id)
+    .bind(source_repo_id)
+    .bind(target_repo_id)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(result.rows_affected())
+}
+
+/// Count outstanding PENDING approval requests for the exact pair, used to make
+/// the 409 message actionable (pending-vs-absent) when no approved row is
+/// consumable.
+pub(crate) async fn count_pending_approvals(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<i64> {
+    let (count,): (i64,) = arsenal_store::query_as(
+        r#"
+        SELECT COUNT(*)::BIGINT FROM promotion_approvals
+        WHERE artifact_id = $1
+          AND source_repo_id = $2
+          AND target_repo_id = $3
+          AND status = 'pending'
+        "#,
+    )
+    .bind(artifact_id)
+    .bind(source_repo_id)
+    .bind(target_repo_id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(count)
+}
+
+/// Require and consume an approved approval for an approval-required promotion.
+///
+/// Called from the /promote routes (single + bulk) only inside the
+/// `check_approval_required == true` branch. Atomically consumes one APPROVED +
+/// unconsumed row for the exact `(artifact, source, target)` pair; on a miss
+/// (no approval, only a pending request, or a concurrent double-spend) returns a
+/// 409 whose wording distinguishes pending vs absent. On success the row is spent
+/// and cannot be replayed.
+pub(crate) async fn require_and_consume_approval(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    let claimed = try_consume_approval(db, artifact_id, source_repo_id, target_repo_id).await?;
+    if claimed == 1 {
+        return Ok(());
+    }
+    // Nothing claimed: distinguish pending vs absent for an actionable message.
+    let pending = count_pending_approvals(db, artifact_id, source_repo_id, target_repo_id).await?;
+    let outcome = classify_approval_consume(0, pending);
+    Err(approval_required_conflict(&outcome))
+}
+
+/// Whether this caller may see WHO requested and reviewed approvals whose
+/// source is `source_repo_id` (#4238).
+///
+/// Only an instance administrator or an administrator of that repository. The
+/// read paths are gated by the source repository's visibility alone, so on a
+/// public or `internal` source repository any signed-in user can read its approvals; showing
+/// them usernames would let them enumerate the instance's admin and CI
+/// accounts, where they previously saw only ids. Everyone else still gets the
+/// ids, exactly as before. `None` is the unfiltered listing, which is already
+/// instance-admin-only. Fails CLOSED: a permission-lookup error hides the
+/// names rather than failing an otherwise-authorized read.
+async fn actor_names_visible(
+    state: &SharedState,
+    auth: &AuthExtension,
+    source_repo_id: Option<Uuid>,
+) -> bool {
+    match source_repo_id {
+        None => auth.is_admin,
+        Some(repo_id) => require_repo_admin(auth, repo_id, &state.permission_service)
+            .await
+            .is_ok(),
+    }
+}
+
+const SELECT_APPROVAL: &str = r#"
+    SELECT
+        pa.id,
+        pa.artifact_id,
+        pa.source_repo_id,
+        pa.target_repo_id,
+        pa.requested_by,
+        pa.requested_at,
+        pa.status,
+        pa.reviewed_by,
+        pa.reviewed_at,
+        pa.review_notes,
+        pa.policy_result,
+        pa.notes,
+        sr.key AS source_repo_key,
+        tr.key AS target_repo_key,
+        requester.username AS requested_by_username,
+        reviewer.username AS reviewed_by_username
+    FROM promotion_approvals pa
+    LEFT JOIN repositories sr ON sr.id = pa.source_repo_id
+    LEFT JOIN repositories tr ON tr.id = pa.target_repo_id
+    LEFT JOIN users requester ON requester.id = pa.requested_by
+    LEFT JOIN users reviewer ON reviewer.id = pa.reviewed_by
+"#;
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// The grant bar for filing an approval request against `source`.
+///
+/// A public source keeps its long-standing behaviour (any signed-in caller that
+/// passed `require_visible`). Any other source -- `private` or `internal` --
+/// requires an admin or a grant carrying `read` on the repository. For a
+/// `private` source this repeats what `require_visible` already decided; for an
+/// `internal` one it is the whole point, because `require_visible` admits every
+/// authenticated principal there and filing a request is a write.
+async fn require_source_grant_for_request(
+    source: &crate::models::repository::Repository,
+    auth: &AuthExtension,
+    repo_service: &RepositoryService,
+) -> Result<()> {
+    if source.visibility.allows_anonymous_read() || auth.is_admin {
+        return Ok(());
+    }
+    if repo_service
+        .user_can_access_repo(
+            source.id,
+            auth.user_id,
+            crate::services::repository_service::RepoAccess::READ,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    Err(AppError::NotFound(format!(
+        "Repository '{}' not found",
+        source.key
+    )))
+}
+
+/// Request approval for promoting an artifact from staging to release.
+#[utoipa::path(
+    post,
+    path = "/request",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    request_body = ApprovalRequest,
+    responses(
+        (status = 201, description = "Approval request created", body = ApprovalResponse),
+        (status = 404, description = "Artifact or repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Pending approval already exists", body = crate::api::openapi::ErrorResponse),
+        (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn request_approval(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Json(req): Json<ApprovalRequest>,
+) -> Result<(axum::http::StatusCode, Json<ApprovalResponse>)> {
+    let repo_service = RepositoryService::new(state.db.clone());
+    let source_repo = repo_service.get_by_key(&req.source_repository).await?;
+    let target_repo = repo_service.get_by_key(&req.target_repository).await?;
+    validate_promotion_repos(&source_repo, &target_repo)?;
+
+    // Close the cross-tenant existence oracle. The /approval surface resolves the
+    // source repository by key with NO caller visibility filter and then probes
+    // it for the artifact below; without this gate a non-member could use that
+    // probe as an existence oracle against another tenant's private repo and
+    // write a promotion_approvals row referencing it. require_visible derives the
+    // gate from is_public + per-repo role-assignment membership (NotFound on a
+    // private repo the caller cannot see), so the denial happens BEFORE the probe.
+    require_visible(&source_repo, &Some(auth.clone()), &repo_service).await?;
+
+    // Filing a request WRITES a promotion_approvals row (and holds the single
+    // pending slot for this artifact/source/target), so the read baseline that
+    // `require_visible` honours is not enough on its own: an `internal`
+    // repository is readable by every signed-in principal, but `internal`
+    // never satisfies a mutation (#3812). Unless the source is anonymously
+    // readable -- the long-standing public case -- the caller needs an explicit
+    // READ grant on it, exactly as for a `private` source. Same
+    // existence-hiding 404 as the visibility gate.
+    require_source_grant_for_request(&source_repo, &auth, &repo_service).await?;
+
+    // Verify the artifact exists in the source repo
+    let artifact_exists: Option<(Uuid,)> = arsenal_store::query_as(
+        "SELECT id FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
+    )
+    .bind(req.artifact_id)
+    .bind(source_repo.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if artifact_exists.is_none() {
+        return Err(AppError::NotFound(
+            "Artifact not found in source repository".to_string(),
+        ));
+    }
+
+    // Check for an existing pending approval for the same artifact + repos
+    let existing: Option<(Uuid,)> = arsenal_store::query_as(
+        r#"
+        SELECT id FROM promotion_approvals
+        WHERE artifact_id = $1
+          AND source_repo_id = $2
+          AND target_repo_id = $3
+          AND status = 'pending'
+        "#,
+    )
+    .bind(req.artifact_id)
+    .bind(source_repo.id)
+    .bind(target_repo.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if existing.is_some() {
+        return Err(AppError::Conflict(
+            "A pending approval request already exists for this artifact and repository pair"
+                .to_string(),
+        ));
+    }
+
+    // Optionally evaluate promotion policies
+    let policy_result = if !req.skip_policy_check {
+        let policy_service = PromotionPolicyService::new(state.db.clone());
+        match policy_service
+            .evaluate_promotion(
+                req.artifact_id,
+                source_repo.id,
+                Some(
+                    crate::services::promotion_policy_service::PromotionGateContext {
+                        target_repository_id: target_repo.id,
+                        promoter_may_acknowledge: super::promotion::promoter_may_acknowledge(
+                            &state.db,
+                            &auth,
+                            target_repo.id,
+                        )
+                        .await,
+                    },
+                ),
+            )
+            .await
+        {
+            Ok(eval) => Some(build_policy_result_json(
+                eval.passed,
+                &format!("{:?}", eval.action).to_lowercase(),
+                &eval.violations,
+                &eval.cve_summary,
+                &eval.license_summary,
+            )),
+            Err(e) => {
+                tracing::warn!("Policy evaluation failed during approval request: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+
+    arsenal_store::query(
+        r#"
+        INSERT INTO promotion_approvals (
+            id, artifact_id, source_repo_id, target_repo_id,
+            requested_by, requested_at, status, policy_result,
+            skip_policy_check, notes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
+        "#,
+    )
+    .bind(id)
+    .bind(req.artifact_id)
+    .bind(source_repo.id)
+    .bind(target_repo.id)
+    .bind(auth.user_id)
+    .bind(now)
+    .bind(&policy_result)
+    .bind(req.skip_policy_check)
+    .bind(&req.notes)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tracing::info!(
+        approval_id = %id,
+        artifact = %req.artifact_id,
+        source = %req.source_repository,
+        target = %req.target_repository,
+        requested_by = %auth.user_id,
+        "Promotion approval requested"
+    );
+
+    Ok((
+        axum::http::StatusCode::CREATED,
+        Json(ApprovalResponse {
+            id,
+            artifact_id: req.artifact_id,
+            source_repository: req.source_repository,
+            target_repository: req.target_repository,
+            status: "pending".to_string(),
+            requested_by: auth.user_id,
+            requested_by_username: Some(auth.username.clone()),
+            requested_at: now,
+            reviewed_by: None,
+            reviewed_by_username: None,
+            reviewed_at: None,
+            review_notes: None,
+            policy_result,
+            notes: req.notes,
+        }),
+    ))
+}
+
+/// List pending approval requests. Optionally filter by source repository.
+#[utoipa::path(
+    get,
+    path = "/pending",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    params(
+        ("page" = Option<u32>, Query, description = "Page number (1-indexed)"),
+        ("per_page" = Option<u32>, Query, description = "Items per page (max 100)"),
+        ("source_repository" = Option<String>, Query, description = "Filter by source repository key"),
+    ),
+    responses(
+        (status = 200, description = "Pending approval requests", body = ApprovalListResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_pending_approvals(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Query(query): Query<PendingQuery>,
+) -> Result<Json<ApprovalListResponse>> {
+    let (page, per_page, offset) = normalize_approval_pagination(query.page, query.per_page);
+
+    // Cross-repo authorization (#2443): when filtered by source repository, gate
+    // on that repo's visibility. The unfiltered form spans every repo, so it is
+    // admin-only (mirrors the health dashboard aggregate).
+    if query.source_repository.is_none() {
+        auth.require_admin()?;
+    }
+
+    let (rows, total, source_repo_id): (Vec<ApprovalRow>, i64, Option<Uuid>) = if let Some(
+        ref source_key,
+    ) =
+        query.source_repository
+    {
+        let repo_service = RepositoryService::new(state.db.clone());
+        let source = repo_service
+            .get_by_key(source_key)
+            .await
+            .map_err(|e| match e {
+                AppError::NotFound(_) => {
+                    AppError::NotFound(format!("Repository '{}' not found", source_key))
+                }
+                other => other,
+            })?;
+        require_visible(&source, &Some(auth.clone()), &repo_service).await?;
+
+        let rows: Vec<ApprovalRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+                "{} WHERE pa.status = 'pending' AND pa.source_repo_id = $1 ORDER BY pa.requested_at DESC LIMIT $2 OFFSET $3",
+                SELECT_APPROVAL
+            )))
+            .bind(source.id)
+            .bind(per_page as i64)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let total: (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*)::BIGINT FROM promotion_approvals WHERE status = 'pending' AND source_repo_id = $1",
+            )
+            .bind(source.id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        (rows, total.0, Some(source.id))
+    } else {
+        let rows: Vec<ApprovalRow> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+                "{} WHERE pa.status = 'pending' ORDER BY pa.requested_at DESC LIMIT $1 OFFSET $2",
+                SELECT_APPROVAL
+            )))
+            .bind(per_page as i64)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let total: (i64,) = arsenal_store::query_as(
+            "SELECT COUNT(*)::BIGINT FROM promotion_approvals WHERE status = 'pending'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        (rows, total.0, None)
+    };
+
+    let total_pages = compute_approval_total_pages(total, per_page);
+    let names_visible = actor_names_visible(&state, &auth, source_repo_id).await;
+
+    Ok(Json(ApprovalListResponse {
+        items: rows
+            .into_iter()
+            .map(|r| r.into_response_for(names_visible))
+            .collect(),
+        pagination: Pagination {
+            page,
+            per_page,
+            total,
+            total_pages,
+        },
+    }))
+}
+
+/// Get a single approval request by ID.
+#[utoipa::path(
+    get,
+    path = "/{id}",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    params(
+        ("id" = Uuid, Path, description = "Approval request ID"),
+    ),
+    responses(
+        (status = 200, description = "Approval request details", body = ApprovalResponse),
+        (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_approval(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(approval_id): Path<Uuid>,
+) -> Result<Json<ApprovalResponse>> {
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+        "{} WHERE pa.id = $1",
+        SELECT_APPROVAL
+    )))
+    .bind(approval_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Approval request not found".to_string()))?;
+
+    // Cross-repo authorization (#2443): an approval discloses the artifact +
+    // source/target repo pairing. Resolve the source repo (the promotion origin
+    // the write path `request_approval` already gates on) and apply the same
+    // visibility check. A caller who cannot see the source repo gets the SAME
+    // 404 as a missing approval so the id is not a cross-tenant existence oracle.
+    require_repo_id_visible(
+        &state.db,
+        &auth,
+        row.source_repo_id,
+        "Approval request not found",
+    )
+    .await?;
+
+    let names_visible = actor_names_visible(&state, &auth, Some(row.source_repo_id)).await;
+    Ok(Json(row.into_response_for(names_visible)))
+}
+
+/// Approve a pending promotion request. Admin-only.
+///
+/// This copies the artifact from the staging repo to the release repo,
+/// inserts the new artifact record, records promotion history, and
+/// updates the approval status to "approved".
+#[utoipa::path(
+    post,
+    path = "/{id}/approve",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    params(
+        ("id" = Uuid, Path, description = "Approval request ID"),
+    ),
+    request_body = ReviewRequest,
+    responses(
+        (status = 200, description = "Promotion approved and executed", body = ApprovalResponse),
+        (status = 403, description = "Admin access required", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Approval already reviewed", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn approve_promotion(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(approval_id): Path<Uuid>,
+    Json(req): Json<ReviewRequest>,
+) -> Result<Json<ApprovalResponse>> {
+    if !auth.is_admin {
+        return Err(AppError::Authorization(
+            "Only admins can approve promotions".to_string(),
+        ));
+    }
+
+    #[derive(arsenal_store::FromRow)]
+    #[allow(dead_code)]
+    struct SimpleRow {
+        id: Uuid,
+        artifact_id: Uuid,
+        source_repo_id: Uuid,
+        target_repo_id: Uuid,
+        requested_by: Uuid,
+        status: String,
+    }
+
+    let approval: SimpleRow = arsenal_store::query_as(
+        "SELECT id, artifact_id, source_repo_id, target_repo_id, requested_by, status FROM promotion_approvals WHERE id = $1",
+    )
+    .bind(approval_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Approval request not found".to_string()))?;
+
+    check_reviewable(&approval.status).map_err(AppError::Conflict)?;
+
+    // Separation of duties (four-eyes). The requester of a promotion must not be
+    // the principal who approves it. Without this an admin-capable principal can
+    // request AND approve their own promotion, collapsing the control gate (the
+    // SoD-bypass finding from the 1.2.2 validation campaign). No self-approve
+    // override: the second-pair-of-eyes requirement is the whole point.
+    if !approval_separation_of_duties_ok(approval.requested_by, auth.user_id) {
+        return Err(AppError::Authorization(
+            "Separation of duties: you cannot approve a promotion you requested. \
+             A different reviewer must approve this request."
+                .to_string(),
+        ));
+    }
+
+    let repo_service = RepositoryService::new(state.db.clone());
+
+    let source_repo_key: (String,) =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(approval.source_repo_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let target_repo_key: (String,) =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(approval.target_repo_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let source_repo = repo_service.get_by_key(&source_repo_key.0).await?;
+    let target_repo = repo_service.get_by_key(&target_repo_key.0).await?;
+
+    // Tenant-ownership gate (campaign-#4 systemic authz). The admin-capability
+    // check above does NOT bind the approver to a tenant; without this an
+    // admin-capable corp principal could approve a promotion whose target is a
+    // globex repository, laundering an artifact across the tenant boundary via
+    // the governance workflow. Reject cross-tenant approval on either repo with 403.
+    crate::api::handlers::promotion::require_promotion_tenant_access(
+        &repo_service,
+        auth.user_id,
+        &source_repo,
+        &target_repo,
+    )
+    .await?;
+
+    #[derive(arsenal_store::FromRow)]
+    #[allow(dead_code)]
+    struct ArtifactRow {
+        id: Uuid,
+        path: String,
+        name: String,
+        version: Option<String>,
+        size_bytes: i64,
+        checksum_sha256: String,
+        checksum_md5: Option<String>,
+        checksum_sha1: Option<String>,
+        content_type: String,
+        storage_key: String,
+    }
+
+    let artifact: ArtifactRow = arsenal_store::query_as(
+        r#"
+        SELECT id, path, name, version, size_bytes,
+               checksum_sha256, checksum_md5, checksum_sha1,
+               content_type, storage_key
+        FROM artifacts
+        WHERE id = $1 AND repository_id = $2 AND is_deleted = false
+        "#,
+    )
+    .bind(approval.artifact_id)
+    .bind(source_repo.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+
+    // Enforce the per-pair promotion_rules (min_staging_hours, require_signature,
+    // min_health_score, max_cve_severity, ...) BEFORE copying/inserting. This is
+    // the same gate the single and bulk REST promote handlers apply; the approval
+    // workflow is just a third promote path, and `promote_artifact` FORCES
+    // approval-required repos through it, so without this check governance-ruled
+    // repos (exactly the ones likely to carry rules) bypass the gate entirely.
+    // Reuses the same evaluator as the advisory /evaluate dry-run so enforcement
+    // and dry-run cannot diverge. Honors the `skip_policy_check` admin override.
+    //
+    // Unlike the REST handlers (which return 200 + promoted:false), the approval
+    // execute path returns 403 with the violations: a rule-blocked approval must
+    // NOT execute the copy/insert, so it fails like a rejected promotion.
+    if !req.skip_policy_check {
+        // The severity policy ran when the request was made, and what it read can
+        // have changed: an acknowledgement revoked or lapsed since then must not
+        // keep passing (#5153). Refused on the condition promotion refuses on, so a
+        // violation that only warns there, such as `max_artifact_age_days` passed
+        // during review, does not refuse here. Refused with the violations, like a
+        // rule, and the reviewer can override with `skip_policy_check`.
+        let may_acknowledge =
+            super::promotion::promoter_may_acknowledge(&state.db, &auth, target_repo.id).await;
+        let policy = crate::services::promotion_policy_service::PromotionPolicyService::new(
+            state.db.clone(),
+        )
+        .evaluate_promotion(
+            approval.artifact_id,
+            source_repo.id,
+            Some(
+                crate::services::promotion_policy_service::PromotionGateContext {
+                    target_repository_id: target_repo.id,
+                    promoter_may_acknowledge: may_acknowledge,
+                },
+            ),
+        )
+        .await?;
+        if !policy.passed && policy.action == crate::models::sbom::PolicyAction::Block {
+            let detail = policy
+                .violations
+                .iter()
+                .map(|v| v.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(AppError::Authorization(format!(
+                "Promotion blocked by policy violations: {}",
+                detail
+            )));
+        }
+
+        let rule_service =
+            crate::services::promotion_rule_service::PromotionRuleService::new(state.db.clone());
+        let failing = rule_service
+            .evaluate_for_promotion(
+                approval.artifact_id,
+                source_repo.id,
+                target_repo.id,
+                may_acknowledge,
+            )
+            .await?;
+        if !failing.is_empty() {
+            let detail = failing
+                .iter()
+                .flat_map(|e| {
+                    e.violations
+                        .iter()
+                        .map(move |v| format!("{}: {}", e.rule_name, v))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(AppError::Authorization(format!(
+                "Promotion blocked by promotion rule violations: {}",
+                detail
+            )));
+        }
+    }
+
+    crate::services::rpm_layout::validate_copy(
+        &state.db,
+        target_repo.id,
+        &artifact.path,
+        &artifact.checksum_sha256,
+        &artifact.storage_key,
+    )
+    .await?;
+
+    // Cross-repository write guard (#2511): the approval-execute copy re-uses the
+    // SOURCE artifact's flat storage key when writing into the TARGET repo. On a
+    // shared-namespace cloud backend that key may already be owned by a third
+    // repository, so an approval-grant holder could overwrite/collide another
+    // repo's object. This is the same guard the per-format upload handlers apply;
+    // it is skipped for repo-isolated (filesystem) backends. The tenant-access
+    // gate above governs who may execute the approval — this closes the residual
+    // write attribution hole.
+    crate::services::artifact_service::guard_foreign_storage_key_for_promotion(
+        &state.db,
+        target_repo.id,
+        source_repo.id,
+        &target_repo.storage_backend,
+        &artifact.storage_key,
+    )
+    .await?;
+
+    // Copy storage content
+    let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
+    let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
+
+    let content = source_storage
+        .get(&artifact.storage_key)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read source artifact: {}", e)))?;
+    target_storage
+        .put(&artifact.storage_key, content)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to write promoted artifact: {}", e)))?;
+
+    // A Docker/OCI manifest also needs its child manifests, blobs and the
+    // rows a pull resolves through (#4578). `None` for every other artifact.
+    let oci_image = crate::services::oci_promotion::prepare(
+        &state.db,
+        &*source_storage,
+        &*target_storage,
+        source_repo.id,
+        &artifact.path,
+    )
+    .await?;
+
+    super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+
+    // Carry the SOURCE artifact's origin onto the copy (#4152). The
+    // approval path is a third promote path and must record provenance the
+    // same way: left to the `artifacts_origin_fill` trigger the copy would
+    // be stamped `{"kind":"hosted"}` for the TARGET repository, erasing the
+    // upstream that actually supplied the bytes. An explicitly supplied
+    // origin is kept by the trigger.
+    let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Insert artifact in target repo
+    let new_artifact_id = Uuid::new_v4();
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
+    // scans gated the approval; it is not an upload (#4166 scope).
+    // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
+    // promotion is bounded by the target's storage quota is open (#4422).
+    arsenal_store::query(
+        r#"
+        INSERT INTO artifacts (
+            id, repository_id, path, name, version, size_bytes,
+            checksum_sha256, checksum_md5, checksum_sha1,
+            content_type, storage_key, uploaded_by, origin
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "#,
+    )
+    .bind(new_artifact_id)
+    .bind(target_repo.id)
+    .bind(&artifact.path)
+    .bind(&artifact.name)
+    .bind(&artifact.version)
+    .bind(artifact.size_bytes)
+    .bind(&artifact.checksum_sha256)
+    .bind(&artifact.checksum_md5)
+    .bind(&artifact.checksum_sha1)
+    .bind(&artifact.content_type)
+    .bind(&artifact.storage_key)
+    .bind(auth.user_id)
+    .bind(&source_origin)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("duplicate key") {
+            AppError::Conflict(format!(
+                "Artifact already exists in target repository: {}",
+                artifact.path
+            ))
+        } else {
+            AppError::Database(e.to_string())
+        }
+    })?;
+    if let Some(image) = &oci_image {
+        image
+            .register_in_tx(&mut tx, target_repo.id, auth.user_id)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let scan_state = super::promotion::carry_scan_state_to_promoted(
+        &state.db,
+        artifact.id,
+        new_artifact_id,
+        target_repo.id,
+        &auth,
+    )
+    .await;
+
+    // Record promotion history
+    let promotion_id = Uuid::new_v4();
+    arsenal_store::query(
+        r#"
+        INSERT INTO promotion_history (
+            id, artifact_id, source_repo_id, target_repo_id,
+            promoted_by, policy_result, notes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(promotion_id)
+    .bind(approval.artifact_id)
+    .bind(source_repo.id)
+    .bind(target_repo.id)
+    .bind(auth.user_id)
+    .bind(build_promotion_history_metadata(&approval_id.to_string()))
+    .bind(&req.notes)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Update approval status. Stamp `consumed_at = NOW()` in the same UPDATE so
+    // the approve path's own copy/insert above spends the row: an approved
+    // request whose promotion was executed here cannot then be re-promoted via
+    // the /promote routes (which require an APPROVED + unconsumed row).
+    let now = Utc::now();
+    arsenal_store::query(
+        r#"
+        UPDATE promotion_approvals
+        SET status = 'approved', reviewed_by = $1, reviewed_at = $2, review_notes = $3,
+            consumed_at = NOW()
+        WHERE id = $4
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(now)
+    .bind(&req.notes)
+    .bind(approval_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // #3939: the approved copy is a new artifact in the target repository,
+    // inserted with raw SQL, so this path emits its `artifact.uploaded` the
+    // same way the direct promote routes do.
+    state
+        .event_bus
+        .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+
+    tracing::info!(
+        approval_id = %approval_id,
+        artifact = %approval.artifact_id,
+        source = %source_repo_key.0,
+        target = %target_repo_key.0,
+        approved_by = %auth.user_id,
+        "Promotion approved and executed"
+    );
+
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::for_principal(
+            AuditAction::PromotionApprovalGranted,
+            ResourceType::PromotionApproval,
+            &auth,
+        )
+        .resource(approval_id)
+        .details(serde_json::json!({
+            "approval_id": approval_id,
+            "artifact_id": approval.artifact_id,
+            "artifact_path": artifact.path,
+            "source_repository": source_repo_key.0,
+            "target_repository": target_repo_key.0,
+            "requested_by": approval.requested_by,
+            "promoted_artifact_id": new_artifact_id,
+            "promotion_id": promotion_id,
+            "scan_state": scan_state,
+            "skip_policy_check": req.skip_policy_check,
+            "notes": req.notes,
+        })),
+    )
+    .await;
+
+    // Return the updated approval
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+        "{} WHERE pa.id = $1",
+        SELECT_APPROVAL
+    )))
+    .bind(approval_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(Json(row.into_response()))
+}
+
+/// Reject a pending promotion request. Admin-only.
+#[utoipa::path(
+    post,
+    path = "/{id}/reject",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    params(
+        ("id" = Uuid, Path, description = "Approval request ID"),
+    ),
+    request_body = ReviewRequest,
+    responses(
+        (status = 200, description = "Promotion rejected", body = ApprovalResponse),
+        (status = 403, description = "Admin access required", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Approval already reviewed", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn reject_promotion(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(approval_id): Path<Uuid>,
+    Json(req): Json<ReviewRequest>,
+) -> Result<Json<ApprovalResponse>> {
+    if !auth.is_admin {
+        return Err(AppError::Authorization(
+            "Only admins can reject promotions".to_string(),
+        ));
+    }
+
+    let current_status: Option<(String,)> =
+        arsenal_store::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
+            .bind(approval_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    match current_status {
+        None => return Err(AppError::NotFound("Approval request not found".to_string())),
+        Some((status,)) => check_reviewable(&status).map_err(AppError::Conflict)?,
+    }
+
+    let now = Utc::now();
+    arsenal_store::query(
+        r#"
+        UPDATE promotion_approvals
+        SET status = 'rejected', reviewed_by = $1, reviewed_at = $2, review_notes = $3
+        WHERE id = $4
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(now)
+    .bind(&req.notes)
+    .bind(approval_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tracing::info!(
+        approval_id = %approval_id,
+        rejected_by = %auth.user_id,
+        "Promotion request rejected"
+    );
+
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+        "{} WHERE pa.id = $1",
+        SELECT_APPROVAL
+    )))
+    .bind(approval_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let response = row.into_response();
+
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::for_principal(
+            AuditAction::PromotionApprovalDenied,
+            ResourceType::PromotionApproval,
+            &auth,
+        )
+        .resource(approval_id)
+        .details(serde_json::json!({
+            "approval_id": approval_id,
+            "artifact_id": response.artifact_id,
+            "source_repository": response.source_repository,
+            "target_repository": response.target_repository,
+            "requested_by": response.requested_by,
+            "notes": req.notes,
+        })),
+    )
+    .await;
+
+    Ok(Json(response))
+}
+
+/// List approval history with optional filtering by status or source repository.
+#[utoipa::path(
+    get,
+    path = "/history",
+    context_path = "/api/v1/approval",
+    tag = "approval",
+    params(
+        ("page" = Option<u32>, Query, description = "Page number (1-indexed)"),
+        ("per_page" = Option<u32>, Query, description = "Items per page (max 100)"),
+        ("status" = Option<String>, Query, description = "Filter by status (pending, approved, rejected)"),
+        ("source_repository" = Option<String>, Query, description = "Filter by source repository key"),
+    ),
+    responses(
+        (status = 200, description = "Approval history", body = ApprovalListResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_approval_history(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Query(query): Query<ApprovalHistoryQuery>,
+) -> Result<Json<ApprovalListResponse>> {
+    // Cross-repo authorization (#2443): the unfiltered history spans every repo,
+    // so it is admin-only (mirrors the health dashboard aggregate); the
+    // per-source-repo form is gated on that repo's visibility below.
+    if query.source_repository.is_none() {
+        auth.require_admin()?;
+    }
+
+    let (page, per_page, offset) = normalize_approval_pagination(query.page, query.per_page);
+
+    if let Some(ref status) = query.status {
+        validate_approval_status(status).map_err(AppError::Validation)?;
+    }
+
+    let source_repo_id: Option<Uuid> = if let Some(ref source_key) = query.source_repository {
+        let repo_service = RepositoryService::new(state.db.clone());
+        let repo = repo_service
+            .get_by_key(source_key)
+            .await
+            .map_err(|e| match e {
+                AppError::NotFound(_) => {
+                    AppError::NotFound(format!("Repository '{}' not found", source_key))
+                }
+                other => other,
+            })?;
+        require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+        Some(repo.id)
+    } else {
+        None
+    };
+
+    let (conditions, bind_idx) =
+        build_history_where_clauses(&query.status, source_repo_id.is_some(), 1);
+    let where_clause = build_where_clause(&conditions);
+
+    let list_sql = format!(
+        "{}{} ORDER BY pa.requested_at DESC LIMIT ${} OFFSET ${}",
+        SELECT_APPROVAL,
+        where_clause,
+        bind_idx,
+        bind_idx + 1,
+    );
+
+    let count_sql = format!(
+        "SELECT COUNT(*)::BIGINT FROM promotion_approvals pa{}",
+        where_clause
+    );
+
+    let mut list_query =
+        arsenal_store::query_as::<_, ApprovalRow>(arsenal_store::AssertSqlSafe(&*list_sql));
+    let mut count_query =
+        arsenal_store::query_as::<_, (i64,)>(arsenal_store::AssertSqlSafe(&*count_sql));
+
+    if let Some(ref status) = query.status {
+        list_query = list_query.bind(status);
+        count_query = count_query.bind(status);
+    }
+    if let Some(repo_id) = source_repo_id {
+        list_query = list_query.bind(repo_id);
+        count_query = count_query.bind(repo_id);
+    }
+
+    list_query = list_query.bind(per_page as i64).bind(offset);
+
+    let rows = list_query
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let (total,) = count_query
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let total_pages = compute_approval_total_pages(total, per_page);
+    let names_visible = actor_names_visible(&state, &auth, source_repo_id).await;
+
+    Ok(Json(ApprovalListResponse {
+        items: rows
+            .into_iter()
+            .map(|r| r.into_response_for(names_visible))
+            .collect(),
+        pagination: Pagination {
+            page,
+            per_page,
+            total,
+            total_pages,
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI
+// ---------------------------------------------------------------------------
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        request_approval,
+        list_pending_approvals,
+        get_approval,
+        approve_promotion,
+        reject_promotion,
+        list_approval_history,
+    ),
+    components(schemas(
+        ApprovalRequest,
+        ApprovalResponse,
+        ApprovalListResponse,
+        ReviewRequest,
+        ApprovalHistoryQuery,
+        PendingQuery,
+    ))
+)]
+pub struct ApprovalApiDoc;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Pure helpers (single source of truth; unit tests pin these against
+// hardcoded literals so a change here fails the tests — #2657)
+// ---------------------------------------------------------------------------
+
+/// Normalize pagination parameters with defaults and bounds.
+fn normalize_approval_pagination(page: Option<u32>, per_page: Option<u32>) -> (u32, u32, i64) {
+    let page = page.unwrap_or(1).max(1);
+    let per_page = per_page.unwrap_or(20).min(100);
+    let offset = ((page - 1) * per_page) as i64;
+    (page, per_page, offset)
+}
+
+/// Compute total pages from total items and per_page.
+fn compute_approval_total_pages(total: i64, per_page: u32) -> u32 {
+    ((total as f64) / (per_page as f64)).ceil() as u32
+}
+
+/// Validate that a status filter is valid for approval queries.
+fn validate_approval_status(status: &str) -> std::result::Result<(), String> {
+    if !["pending", "approved", "rejected"].contains(&status) {
+        return Err(format!(
+            "Invalid status '{}'. Must be one of: pending, approved, rejected",
+            status
+        ));
+    }
+    Ok(())
+}
+
+/// Check if an approval is in a reviewable state (must be "pending").
+fn check_reviewable(current_status: &str) -> std::result::Result<(), String> {
+    if current_status != "pending" {
+        return Err(format!(
+            "Approval request has already been {}",
+            current_status
+        ));
+    }
+    Ok(())
+}
+
+/// Build the policy result JSON from an evaluation result.
+fn build_policy_result_json<V, C, L>(
+    passed: bool,
+    action: &str,
+    violations: &[V],
+    cve_summary: &C,
+    license_summary: &L,
+) -> serde_json::Value
+where
+    V: serde::Serialize,
+    C: serde::Serialize,
+    L: serde::Serialize,
+{
+    serde_json::json!({
+        "passed": passed,
+        "action": action,
+        "violations": violations,
+        "cve_summary": cve_summary,
+        "license_summary": license_summary,
+    })
+}
+
+/// Build the promotion history metadata JSON for an approved promotion.
+fn build_promotion_history_metadata(approval_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "approved_via": "approval_workflow",
+        "approval_id": approval_id,
+    })
+}
+
+/// Build dynamic WHERE clauses for the approval history query.
+/// Returns (conditions, bind_index_after).
+fn build_history_where_clauses(
+    status: &Option<String>,
+    has_source_repo: bool,
+    start_bind_idx: u32,
+) -> (Vec<String>, u32) {
+    let mut conditions = Vec::new();
+    let mut bind_idx = start_bind_idx;
+
+    if status.is_some() {
+        conditions.push(format!("pa.status = ${}", bind_idx));
+        bind_idx += 1;
+    }
+
+    if has_source_repo {
+        conditions.push(format!("pa.source_repo_id = ${}", bind_idx));
+        bind_idx += 1;
+    }
+
+    (conditions, bind_idx)
+}
+
+/// Combine conditions into a SQL WHERE clause string.
+fn build_where_clause(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cross-tenant oracle guard (xtenant-write-authz-systemic). `request_approval`
+    /// resolves the source repository by key and probes it for the artifact; it
+    /// must call `require_visible` on the source repo BEFORE that probe so a
+    /// non-member cannot use the probe as an existence oracle against another
+    /// tenant's private repo. String-grep because the handler needs a real DB.
+    #[test]
+    fn test_request_approval_gates_source_repo_before_probe() {
+        let source = include_str!("approval.rs");
+        let start = source
+            .find("pub async fn request_approval(")
+            .expect("request_approval not found");
+        let rest = &source[start..];
+        let end = rest.find("\npub async fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        let gate = body
+            .find("require_visible(")
+            .expect("request_approval must call require_visible on the source repo (xtenant)");
+        let probe = body
+            .find("SELECT id FROM artifacts WHERE id = $1")
+            .expect("artifact existence probe not found");
+        assert!(
+            gate < probe,
+            "require_visible must run BEFORE the artifact existence probe (xtenant oracle)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // approval_separation_of_duties_ok (four-eyes SoD decision)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_sod_requester_cannot_self_approve() {
+        let p = Uuid::new_v4();
+        // Same principal as requester and approver -> not allowed.
+        assert!(!approval_separation_of_duties_ok(p, p));
+    }
+
+    #[test]
+    fn test_sod_distinct_approver_allowed() {
+        let requester = Uuid::new_v4();
+        let approver = Uuid::new_v4();
+        assert!(approval_separation_of_duties_ok(requester, approver));
+    }
+
+    // -----------------------------------------------------------------------
+    // Approval consume gate (promotion-approval-gate-bypass)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_classify_approval_consume_ready() {
+        // An approved + unconsumed row beats any pending count.
+        assert_eq!(
+            classify_approval_consume(1, 0),
+            ApprovalConsumeOutcome::Ready
+        );
+        assert_eq!(
+            classify_approval_consume(2, 3),
+            ApprovalConsumeOutcome::Ready
+        );
+    }
+
+    #[test]
+    fn test_classify_approval_consume_pending() {
+        // No approved row, but a pending request -> Pending (actionable message).
+        assert_eq!(
+            classify_approval_consume(0, 1),
+            ApprovalConsumeOutcome::Pending
+        );
+    }
+
+    #[test]
+    fn test_classify_approval_consume_absent() {
+        // Neither approved nor pending -> Absent.
+        assert_eq!(
+            classify_approval_consume(0, 0),
+            ApprovalConsumeOutcome::Absent
+        );
+    }
+
+    #[test]
+    fn test_approval_required_conflict_pending_mentions_pending() {
+        // The pending-vs-absent distinction must surface in the 409 wording so a
+        // caller knows a request is awaiting review (not that none exists).
+        let err = approval_required_conflict(&ApprovalConsumeOutcome::Pending);
+        match err {
+            AppError::Conflict(msg) => {
+                assert!(msg.contains("pending"), "pending message: {msg}");
+            }
+            other => panic!("expected Conflict (409), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_approval_required_conflict_absent_is_409() {
+        let err = approval_required_conflict(&ApprovalConsumeOutcome::Absent);
+        assert!(matches!(err, AppError::Conflict(_)));
+    }
+
+    #[test]
+    fn test_approval_required_conflict_reused_mentions_used() {
+        // A lost concurrent claim race surfaces the single-use exhaustion.
+        let err = approval_required_conflict(&ApprovalConsumeOutcome::Ready);
+        match err {
+            AppError::Conflict(msg) => {
+                assert!(msg.contains("already been used"), "reuse message: {msg}");
+            }
+            other => panic!("expected Conflict (409), got {other:?}"),
+        }
+    }
+
+    /// Structural: the approve path must stamp `consumed_at` in the same UPDATE
+    /// that sets `status = 'approved'`, so an approved request's own executed
+    /// promotion spends the row and cannot be re-promoted via /promote.
+    #[test]
+    fn test_approve_path_consumes_row() {
+        let source = include_str!("approval.rs");
+        let start = source
+            .find("pub async fn approve_promotion(")
+            .expect("approve_promotion not found");
+        let rest = &source[start..];
+        let end = rest.find("\npub async fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("status = 'approved'") && body.contains("consumed_at = NOW()"),
+            "approve_promotion must set consumed_at = NOW() alongside status = 'approved'"
+        );
+    }
+
+    /// Structural: the consume claim must guard on `consumed_at IS NULL` so an
+    /// already-spent approved row cannot be claimed twice (single-use).
+    #[test]
+    fn test_consume_claim_guards_unconsumed() {
+        let source = include_str!("approval.rs");
+        let start = source
+            .find("pub(crate) async fn try_consume_approval(")
+            .expect("try_consume_approval not found");
+        let rest = &source[start..];
+        let end = rest.find("\npub(crate) async fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("status = 'approved'")
+                && body.contains("consumed_at IS NULL")
+                && body.contains("SET consumed_at = NOW()"),
+            "try_consume_approval must claim an approved+unconsumed row via SET consumed_at"
+        );
+    }
+
+    #[test]
+    fn test_approval_request_deserialize() {
+        let json = serde_json::json!({
+            "source_repository": "staging-maven",
+            "target_repository": "release-maven",
+            "artifact_id": "00000000-0000-0000-0000-000000000001",
+            "notes": "Ready for release"
+        });
+        let req: ApprovalRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.source_repository, "staging-maven");
+        assert_eq!(req.target_repository, "release-maven");
+        assert!(!req.skip_policy_check);
+        assert_eq!(req.notes.as_deref(), Some("Ready for release"));
+    }
+
+    #[test]
+    fn test_approval_request_skip_policy_default_false() {
+        let json = serde_json::json!({
+            "source_repository": "staging",
+            "target_repository": "release",
+            "artifact_id": "00000000-0000-0000-0000-000000000001"
+        });
+        let req: ApprovalRequest = serde_json::from_value(json).unwrap();
+        assert!(!req.skip_policy_check);
+    }
+
+    #[test]
+    fn test_approval_request_with_skip_policy() {
+        let json = serde_json::json!({
+            "source_repository": "staging",
+            "target_repository": "release",
+            "artifact_id": "00000000-0000-0000-0000-000000000001",
+            "skip_policy_check": true
+        });
+        let req: ApprovalRequest = serde_json::from_value(json).unwrap();
+        assert!(req.skip_policy_check);
+    }
+
+    #[test]
+    fn test_review_request_deserialize() {
+        let json = serde_json::json!({ "notes": "Looks good" });
+        let req: ReviewRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.notes.as_deref(), Some("Looks good"));
+    }
+
+    #[test]
+    fn test_review_request_empty() {
+        let json = serde_json::json!({});
+        let req: ReviewRequest = serde_json::from_value(json).unwrap();
+        assert!(req.notes.is_none());
+    }
+
+    #[test]
+    fn test_approval_response_serialize() {
+        let resp = ApprovalResponse {
+            id: Uuid::nil(),
+            artifact_id: Uuid::nil(),
+            source_repository: "staging-npm".to_string(),
+            target_repository: "release-npm".to_string(),
+            status: "pending".to_string(),
+            requested_by: Uuid::nil(),
+            requested_by_username: Some("ci-promoter".to_string()),
+            requested_at: DateTime::from_timestamp(1700000000, 0).unwrap(),
+            reviewed_by: None,
+            reviewed_by_username: None,
+            reviewed_at: None,
+            review_notes: None,
+            policy_result: None,
+            notes: Some("Test".to_string()),
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["status"], "pending");
+        assert_eq!(json["source_repository"], "staging-npm");
+        assert!(json["reviewed_by"].is_null());
+    }
+
+    #[test]
+    fn test_approval_response_serialize_approved() {
+        let reviewer = Uuid::new_v4();
+        let resp = ApprovalResponse {
+            id: Uuid::nil(),
+            artifact_id: Uuid::nil(),
+            source_repository: "staging".to_string(),
+            target_repository: "release".to_string(),
+            status: "approved".to_string(),
+            requested_by: Uuid::nil(),
+            requested_by_username: Some("ci-promoter".to_string()),
+            requested_at: DateTime::from_timestamp(1700000000, 0).unwrap(),
+            reviewed_by: Some(reviewer),
+            reviewed_by_username: Some("release-captain".to_string()),
+            reviewed_at: Some(DateTime::from_timestamp(1700001000, 0).unwrap()),
+            review_notes: Some("LGTM".to_string()),
+            policy_result: Some(serde_json::json!({"passed": true})),
+            notes: None,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["status"], "approved");
+        assert_eq!(json["reviewed_by"], reviewer.to_string());
+        assert_eq!(json["review_notes"], "LGTM");
+    }
+
+    #[test]
+    fn test_approval_list_response_serialize() {
+        let resp = ApprovalListResponse {
+            items: vec![],
+            pagination: Pagination {
+                page: 1,
+                per_page: 20,
+                total: 0,
+                total_pages: 0,
+            },
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 0);
+        assert_eq!(json["pagination"]["page"], 1);
+    }
+
+    #[test]
+    fn test_pending_query_deserialize() {
+        let json = serde_json::json!({
+            "page": 2,
+            "per_page": 50,
+            "source_repository": "staging-maven"
+        });
+        let query: PendingQuery = serde_json::from_value(json).unwrap();
+        assert_eq!(query.page, Some(2));
+        assert_eq!(query.per_page, Some(50));
+        assert_eq!(query.source_repository.as_deref(), Some("staging-maven"));
+    }
+
+    #[test]
+    fn test_pending_query_defaults() {
+        let json = serde_json::json!({});
+        let query: PendingQuery = serde_json::from_value(json).unwrap();
+        assert!(query.page.is_none());
+        assert!(query.per_page.is_none());
+        assert!(query.source_repository.is_none());
+    }
+
+    #[test]
+    fn test_history_query_deserialize() {
+        let json = serde_json::json!({
+            "status": "approved",
+            "source_repository": "staging-npm",
+            "page": 1,
+            "per_page": 10
+        });
+        let query: ApprovalHistoryQuery = serde_json::from_value(json).unwrap();
+        assert_eq!(query.status.as_deref(), Some("approved"));
+        assert_eq!(query.source_repository.as_deref(), Some("staging-npm"));
+    }
+
+    #[test]
+    fn test_approval_row_into_response() {
+        let row = ApprovalRow {
+            id: Uuid::nil(),
+            artifact_id: Uuid::nil(),
+            source_repo_id: Uuid::nil(),
+            target_repo_id: Uuid::nil(),
+            requested_by: Uuid::nil(),
+            requested_at: DateTime::from_timestamp(1700000000, 0).unwrap(),
+            status: "pending".to_string(),
+            reviewed_by: None,
+            reviewed_at: None,
+            review_notes: None,
+            policy_result: None,
+            notes: Some("test notes".to_string()),
+            source_repo_key: Some("staging-maven".to_string()),
+            target_repo_key: Some("release-maven".to_string()),
+            requested_by_username: Some("ci-promoter".to_string()),
+            reviewed_by_username: None,
+        };
+        let resp = row.into_response();
+        assert_eq!(resp.source_repository, "staging-maven");
+        assert_eq!(resp.target_repository, "release-maven");
+        assert_eq!(resp.status, "pending");
+        assert_eq!(resp.notes.as_deref(), Some("test notes"));
+        // #4238: the joined actor names survive the row -> response mapping.
+        assert_eq!(resp.requested_by_username.as_deref(), Some("ci-promoter"));
+        assert!(resp.reviewed_by_username.is_none());
+    }
+
+    #[test]
+    fn test_approval_row_into_response_missing_keys() {
+        let row = ApprovalRow {
+            id: Uuid::nil(),
+            artifact_id: Uuid::nil(),
+            source_repo_id: Uuid::nil(),
+            target_repo_id: Uuid::nil(),
+            requested_by: Uuid::nil(),
+            requested_at: DateTime::from_timestamp(1700000000, 0).unwrap(),
+            status: "rejected".to_string(),
+            reviewed_by: Some(Uuid::nil()),
+            reviewed_at: Some(DateTime::from_timestamp(1700001000, 0).unwrap()),
+            review_notes: Some("Not ready".to_string()),
+            policy_result: Some(serde_json::json!({"passed": false})),
+            notes: None,
+            source_repo_key: None,
+            target_repo_key: None,
+            requested_by_username: None,
+            reviewed_by_username: Some("release-captain".to_string()),
+        };
+        let resp = row.into_response();
+        assert_eq!(resp.source_repository, "");
+        assert_eq!(resp.target_repository, "");
+        assert_eq!(resp.status, "rejected");
+        assert_eq!(resp.review_notes.as_deref(), Some("Not ready"));
+        // A deleted requester leaves the id but no name; the reviewer is named.
+        assert!(resp.requested_by_username.is_none());
+        assert_eq!(
+            resp.reviewed_by_username.as_deref(),
+            Some("release-captain")
+        );
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_staging_to_local() {
+        use crate::models::repository::*;
+        let source = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "staging-maven".to_string(),
+            name: "Staging Maven".to_string(),
+            description: None,
+            format: RepositoryFormat::Maven,
+            repo_type: RepositoryType::Staging,
+            storage_backend: "filesystem".to_string(),
+            storage_path: "/tmp/staging".to_string(),
+            upstream_url: None,
+            visibility: RepositoryVisibility::Private,
+            is_public: false,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::LocalOnly,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let target = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "release-maven".to_string(),
+            name: "Release Maven".to_string(),
+            description: None,
+            format: RepositoryFormat::Maven,
+            storage_backend: "filesystem".to_string(),
+            repo_type: RepositoryType::Local,
+            storage_path: "/tmp/release".to_string(),
+            upstream_url: None,
+            visibility: RepositoryVisibility::Public,
+            is_public: true,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::Immediate,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(validate_promotion_repos(&source, &target).is_ok());
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_source_not_hosted() {
+        // B12 / #1376: the source-shape check now rejects only non-hosted
+        // repositories (Remote/Virtual). A Remote source owns no bytes and
+        // cannot be promoted from. (A Local source is now allowed, see
+        // promotion.rs `test_validate_promotion_repos_source_local_is_allowed`.)
+        use crate::models::repository::*;
+        let source = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "remote-maven".to_string(),
+            name: "Remote Maven".to_string(),
+            description: None,
+            format: RepositoryFormat::Maven,
+            storage_backend: "filesystem".to_string(),
+            repo_type: RepositoryType::Remote,
+            storage_path: "/tmp/remote".to_string(),
+            upstream_url: Some("https://repo1.maven.org/maven2".to_string()),
+            visibility: RepositoryVisibility::Private,
+            is_public: false,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::LocalOnly,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let target = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "release-maven".to_string(),
+            name: "Release Maven".to_string(),
+            description: None,
+            format: RepositoryFormat::Maven,
+            storage_backend: "filesystem".to_string(),
+            repo_type: RepositoryType::Local,
+            storage_path: "/tmp/release".to_string(),
+            upstream_url: None,
+            visibility: RepositoryVisibility::Public,
+            is_public: true,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::Immediate,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let result = validate_promotion_repos(&source, &target);
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("hosted"), "Error: {}", err_msg);
+    }
+
+    #[test]
+    fn test_validate_promotion_repos_format_mismatch() {
+        use crate::models::repository::*;
+        let source = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "staging-maven".to_string(),
+            name: "Staging Maven".to_string(),
+            description: None,
+            format: RepositoryFormat::Maven,
+            storage_backend: "filesystem".to_string(),
+            repo_type: RepositoryType::Staging,
+            storage_path: "/tmp/staging".to_string(),
+            upstream_url: None,
+            visibility: RepositoryVisibility::Private,
+            is_public: false,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::LocalOnly,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let target = Repository {
+            versioning_enabled: false,
+            id: Uuid::nil(),
+            key: "release-npm".to_string(),
+            name: "Release NPM".to_string(),
+            description: None,
+            format: RepositoryFormat::Npm,
+            storage_backend: "filesystem".to_string(),
+            repo_type: RepositoryType::Local,
+            storage_path: "/tmp/release".to_string(),
+            upstream_url: None,
+            visibility: RepositoryVisibility::Public,
+            is_public: true,
+            quota_bytes: None,
+            promotion_only: false,
+            replication_priority: ReplicationPriority::Immediate,
+            curation_enabled: false,
+            curation_source_repo_id: None,
+            curation_target_repo_id: None,
+            curation_default_action: "allow".to_string(),
+            curation_sync_interval_secs: 3600,
+            curation_auto_fetch: false,
+            age_gate_enabled: false,
+            age_gate_min_age_days: 7,
+            project_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let result = validate_promotion_repos(&source, &target);
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("mismatch"), "Error: {}", err_msg);
+    }
+
+    #[test]
+    fn test_pagination_in_list_response() {
+        let resp = ApprovalListResponse {
+            items: vec![],
+            pagination: Pagination {
+                page: 3,
+                per_page: 25,
+                total: 100,
+                total_pages: 4,
+            },
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["pagination"]["page"], 3);
+        assert_eq!(json["pagination"]["per_page"], 25);
+        assert_eq!(json["pagination"]["total"], 100);
+        assert_eq!(json["pagination"]["total_pages"], 4);
+    }
+
+    // -----------------------------------------------------------------------
+    // normalize_approval_pagination
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_normalize_approval_pagination_defaults() {
+        let (page, per_page, offset) = normalize_approval_pagination(None, None);
+        assert_eq!(page, 1);
+        assert_eq!(per_page, 20);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn test_normalize_approval_pagination_custom() {
+        let (page, per_page, offset) = normalize_approval_pagination(Some(3), Some(50));
+        assert_eq!(page, 3);
+        assert_eq!(per_page, 50);
+        assert_eq!(offset, 100);
+    }
+
+    #[test]
+    fn test_normalize_approval_pagination_zero_page_clamps() {
+        let (page, _, offset) = normalize_approval_pagination(Some(0), None);
+        assert_eq!(page, 1);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn test_normalize_approval_pagination_per_page_capped() {
+        let (_, per_page, _) = normalize_approval_pagination(None, Some(200));
+        assert_eq!(per_page, 100);
+    }
+
+    #[test]
+    fn test_normalize_approval_pagination_offset_computation() {
+        let (_, _, offset) = normalize_approval_pagination(Some(5), Some(10));
+        assert_eq!(offset, 40);
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_approval_total_pages
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_compute_approval_total_pages_exact() {
+        assert_eq!(compute_approval_total_pages(100, 20), 5);
+    }
+
+    #[test]
+    fn test_compute_approval_total_pages_remainder() {
+        assert_eq!(compute_approval_total_pages(101, 20), 6);
+    }
+
+    #[test]
+    fn test_compute_approval_total_pages_zero() {
+        assert_eq!(compute_approval_total_pages(0, 20), 0);
+    }
+
+    #[test]
+    fn test_compute_approval_total_pages_one_item() {
+        assert_eq!(compute_approval_total_pages(1, 100), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // validate_approval_status
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_approval_status_pending() {
+        assert!(validate_approval_status("pending").is_ok());
+    }
+
+    #[test]
+    fn test_validate_approval_status_approved() {
+        assert!(validate_approval_status("approved").is_ok());
+    }
+
+    #[test]
+    fn test_validate_approval_status_rejected() {
+        assert!(validate_approval_status("rejected").is_ok());
+    }
+
+    #[test]
+    fn test_validate_approval_status_invalid() {
+        assert!(validate_approval_status("unknown").is_err());
+        assert!(validate_approval_status("").is_err());
+        assert!(validate_approval_status("PENDING").is_err());
+    }
+
+    #[test]
+    fn test_validate_approval_status_error_contains_value() {
+        let err = validate_approval_status("bad").unwrap_err();
+        assert!(err.contains("bad"));
+    }
+
+    // -----------------------------------------------------------------------
+    // check_reviewable
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_check_reviewable_pending() {
+        assert!(check_reviewable("pending").is_ok());
+    }
+
+    #[test]
+    fn test_check_reviewable_approved() {
+        let err = check_reviewable("approved").unwrap_err();
+        assert!(err.contains("approved"));
+    }
+
+    #[test]
+    fn test_check_reviewable_rejected() {
+        let err = check_reviewable("rejected").unwrap_err();
+        assert!(err.contains("rejected"));
+    }
+
+    #[test]
+    fn test_check_reviewable_unknown_status() {
+        assert!(check_reviewable("unknown").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // build_policy_result_json
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_policy_result_json_passed() {
+        let json = build_policy_result_json::<String, _, _>(
+            true,
+            "allow",
+            &[],
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        );
+        assert_eq!(json["passed"], true);
+        assert_eq!(json["action"], "allow");
+        assert!(json["violations"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_build_policy_result_json_failed() {
+        let violations = vec!["CVE-2024-1234: critical".to_string()];
+        let json = build_policy_result_json(
+            false,
+            "block",
+            &violations,
+            &serde_json::json!({"total": 1, "critical": 1}),
+            &serde_json::json!({"allowed": ["MIT"]}),
+        );
+        assert_eq!(json["passed"], false);
+        assert_eq!(json["action"], "block");
+        assert_eq!(json["violations"].as_array().unwrap().len(), 1);
+        assert_eq!(json["cve_summary"]["critical"], 1);
+    }
+
+    #[test]
+    fn test_build_policy_result_json_all_fields_present() {
+        let json = build_policy_result_json::<String, _, _>(
+            true,
+            "warn",
+            &[],
+            &serde_json::json!(null),
+            &serde_json::json!(null),
+        );
+        assert!(json.get("passed").is_some());
+        assert!(json.get("action").is_some());
+        assert!(json.get("violations").is_some());
+        assert!(json.get("cve_summary").is_some());
+        assert!(json.get("license_summary").is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // build_promotion_history_metadata
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_promotion_history_metadata() {
+        let json = build_promotion_history_metadata("abc-123");
+        assert_eq!(json["approved_via"], "approval_workflow");
+        assert_eq!(json["approval_id"], "abc-123");
+    }
+
+    #[test]
+    fn test_build_promotion_history_metadata_uuid() {
+        let id = Uuid::new_v4().to_string();
+        let json = build_promotion_history_metadata(&id);
+        assert_eq!(json["approval_id"].as_str().unwrap(), id);
+    }
+
+    #[test]
+    fn test_build_promotion_history_metadata_has_both_fields() {
+        let json = build_promotion_history_metadata("x");
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // build_history_where_clauses
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_history_where_clauses_none() {
+        let (conditions, bind_idx) = build_history_where_clauses(&None, false, 1);
+        assert!(conditions.is_empty());
+        assert_eq!(bind_idx, 1);
+    }
+
+    #[test]
+    fn test_build_history_where_clauses_status_only() {
+        let (conditions, bind_idx) =
+            build_history_where_clauses(&Some("approved".to_string()), false, 1);
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0], "pa.status = $1");
+        assert_eq!(bind_idx, 2);
+    }
+
+    #[test]
+    fn test_build_history_where_clauses_repo_only() {
+        let (conditions, bind_idx) = build_history_where_clauses(&None, true, 1);
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0], "pa.source_repo_id = $1");
+        assert_eq!(bind_idx, 2);
+    }
+
+    #[test]
+    fn test_build_history_where_clauses_both() {
+        let (conditions, bind_idx) =
+            build_history_where_clauses(&Some("pending".to_string()), true, 1);
+        assert_eq!(conditions.len(), 2);
+        assert_eq!(conditions[0], "pa.status = $1");
+        assert_eq!(conditions[1], "pa.source_repo_id = $2");
+        assert_eq!(bind_idx, 3);
+    }
+
+    #[test]
+    fn test_build_history_where_clauses_custom_start_idx() {
+        let (conditions, bind_idx) =
+            build_history_where_clauses(&Some("rejected".to_string()), true, 5);
+        assert_eq!(conditions[0], "pa.status = $5");
+        assert_eq!(conditions[1], "pa.source_repo_id = $6");
+        assert_eq!(bind_idx, 7);
+    }
+
+    // -----------------------------------------------------------------------
+    // build_where_clause
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_where_clause_empty() {
+        assert_eq!(build_where_clause(&[]), "");
+    }
+
+    #[test]
+    fn test_build_where_clause_single() {
+        let conditions = vec!["pa.status = $1".to_string()];
+        assert_eq!(build_where_clause(&conditions), " WHERE pa.status = $1");
+    }
+
+    #[test]
+    fn test_build_where_clause_multiple() {
+        let conditions = vec![
+            "pa.status = $1".to_string(),
+            "pa.source_repo_id = $2".to_string(),
+        ];
+        assert_eq!(
+            build_where_clause(&conditions),
+            " WHERE pa.status = $1 AND pa.source_repo_id = $2"
+        );
+    }
+
+    #[test]
+    fn test_build_where_clause_starts_with_space() {
+        let conditions = vec!["x = 1".to_string()];
+        let clause = build_where_clause(&conditions);
+        assert!(clause.starts_with(" WHERE"));
+    }
+
+    // -----------------------------------------------------------------------
+    // DB-backed approve_promotion gate tests (PR #1940).
+    //
+    // The approval-execute path (`approve_promotion`) is the THIRD manual
+    // promote path; `promote_artifact` FORCES approval-required repos through
+    // it, so governance-ruled repos bypassed the single/bulk gate entirely
+    // until #1940 added this gate. These drive the real handler end to end.
+    //
+    // Runs under `cargo llvm-cov --lib` with a live INDENTIADB_URL (CI coverage
+    // job); runtime-skips when no INDENTIADB_URL is set (NOT `#[ignore]`, so the
+    // coverage instrument sees the gate path). Mirrors the in-`src` DB-test
+    // pattern. Relocated from backend/tests/promotion_rules_gate_tests.rs (an
+    // integration target that did not count toward `--lib` coverage).
+    // -----------------------------------------------------------------------
+    mod gate_db {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::api::SharedState;
+        use arsenal_store::StorePool;
+        use std::sync::Arc;
+
+        async fn make_repo_key(
+            pool: &StorePool,
+            tag: &str,
+            storage_path: &std::path::Path,
+        ) -> String {
+            let id = Uuid::new_v4();
+            let key = format!("pr1940-{}-{}", tag, &id.to_string()[..8]);
+            std::fs::create_dir_all(storage_path).expect("create storage dir");
+            arsenal_store::query(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
+                 VALUES ($1, $2, $2, $3, 'local', 'generic'::repository_format, false)",
+            )
+            .bind(id)
+            .bind(&key)
+            .bind(&*storage_path.to_string_lossy())
+            .execute(pool)
+            .await
+            .expect("insert repo");
+            key
+        }
+
+        async fn repo_id_for_key(pool: &StorePool, key: &str) -> Uuid {
+            let (id,): (Uuid,) =
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+                    .expect("repo id");
+            id
+        }
+
+        async fn make_admin(pool: &StorePool, tag: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', true, true)",
+            )
+            .bind(id)
+            .bind(format!("pr1940-{}-{}", tag, &id.to_string()[..8]))
+            .bind(format!("pr1940-{}-{}@test.local", tag, &id.to_string()[..8]))
+            .execute(pool)
+            .await
+            .expect("insert user");
+            // Grant a global (NULL-scoped) admin role assignment, mirroring the
+            // genuine super-admin seeded by migration 002, so this approver
+            // satisfies the promotion tenant-ownership gate for every repo.
+            arsenal_store::query(
+                "INSERT INTO role_assignments (user_id, role_id) \
+                 SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("grant global admin role");
+            id
+        }
+
+        /// A second principal that is the REQUESTER of an approval. Distinct from
+        /// the approver so the separation-of-duties gate is satisfied in the
+        /// rule-gate tests (which predate SoD). Holds no grants; only needs to
+        /// exist as the `requested_by` identity.
+        async fn make_requester(pool: &StorePool, tag: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', false, true)",
+            )
+            .bind(id)
+            .bind(format!("pr1940-req-{}-{}", tag, &id.to_string()[..8]))
+            .bind(format!("pr1940-req-{}-{}@test.local", tag, &id.to_string()[..8]))
+            .execute(pool)
+            .await
+            .expect("insert requester");
+            id
+        }
+
+        /// Admin-capable but tenant-scoped principal: `is_admin` is true but it
+        /// holds NO global NULL-scoped assignment, only the per-repo grants added
+        /// via `grant_repo`. Models a tenant admin (e.g. corp) for the
+        /// cross-tenant approval test.
+        async fn make_tenant_admin(pool: &StorePool, tag: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', true, true)",
+            )
+            .bind(id)
+            .bind(format!("pr1940-tadm-{}-{}", tag, &id.to_string()[..8]))
+            .bind(format!("pr1940-tadm-{}-{}@test.local", tag, &id.to_string()[..8]))
+            .execute(pool)
+            .await
+            .expect("insert tenant admin");
+            id
+        }
+
+        async fn grant_repo(pool: &StorePool, user: Uuid, repo: Uuid) {
+            arsenal_store::query(
+                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                 SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
+                 ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
+            )
+            .bind(user)
+            .bind(repo)
+            .execute(pool)
+            .await
+            .expect("grant per-repo developer role");
+        }
+
+        fn admin_ext(user_id: Uuid) -> AuthExtension {
+            AuthExtension {
+                user_id,
+                username: "pr1940-admin".to_string(),
+                email: "pr1940-admin@test.local".to_string(),
+                is_admin: true,
+                is_api_token: false,
+                is_service_account: false,
+                scopes: None,
+                allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+                iat_ms: None,
+            }
+        }
+
+        async fn storage_for(
+            state: &SharedState,
+            pool: &StorePool,
+            repo_id: Uuid,
+        ) -> Arc<dyn crate::storage::StorageBackend> {
+            let repo = RepositoryService::new(pool.clone())
+                .get_by_id(repo_id)
+                .await
+                .expect("get_by_id");
+            state
+                .storage_for_repo(&repo.storage_location())
+                .expect("storage_for_repo")
+        }
+
+        async fn make_artifact(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            name: &str,
+        ) -> Uuid {
+            let id = Uuid::new_v4();
+            let path = format!("{}/{}", name, id);
+            let bytes = bytes::Bytes::from_static(b"pr1940-artifact-content");
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            };
+            storage.put(&path, bytes).await.expect("write storage");
+            arsenal_store::query(
+                r#"
+                INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
+                                       checksum_sha256, content_type, storage_key, is_deleted)
+                VALUES ($1, $2, $3, $4, '1.0.0', 23, $5, 'application/octet-stream', $4, false)
+                "#,
+            )
+            .bind(id)
+            .bind(repo_id)
+            .bind(name)
+            .bind(&path)
+            .bind(&checksum)
+            .execute(pool)
+            .await
+            .expect("insert artifact");
+            id
+        }
+
+        /// Like [`make_artifact`], but stamps an explicit `origin` on the row
+        /// — the shape a proxied, mirrored or migrated artifact has once it
+        /// sits in a hosted staging repository. The migration-227 fill
+        /// trigger keeps a supplied origin and derives only when the column
+        /// is NULL. Returns `(artifact_id, path)`.
+        async fn make_artifact_with_origin(
+            pool: &StorePool,
+            repo_id: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            name: &str,
+            origin: &serde_json::Value,
+        ) -> (Uuid, String) {
+            let id = Uuid::new_v4();
+            let path = format!("{}/{}", name, id);
+            let bytes = bytes::Bytes::from_static(b"pr4152-artifact-content");
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            };
+            storage.put(&path, bytes).await.expect("write storage");
+            arsenal_store::query(
+                r#"
+                INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
+                                       checksum_sha256, content_type, storage_key, is_deleted,
+                                       origin)
+                VALUES ($1, $2, $3, $4, '1.0.0', 23, $5, 'application/octet-stream', $4, false, $6)
+                "#,
+            )
+            .bind(id)
+            .bind(repo_id)
+            .bind(name)
+            .bind(&path)
+            .bind(&checksum)
+            .bind(origin)
+            .execute(pool)
+            .await
+            .expect("insert artifact with origin");
+            (id, path)
+        }
+
+        async fn make_rule(
+            pool: &StorePool,
+            source: Uuid,
+            target: Uuid,
+            max_cve_severity: Option<&str>,
+            min_staging_hours: Option<i32>,
+        ) {
+            arsenal_store::query(
+                "INSERT INTO promotion_rules (id, name, source_repo_id, target_repo_id, is_enabled, \
+                 max_cve_severity, require_signature, min_staging_hours, auto_promote) \
+                 VALUES ($1, $2, $3, $4, true, $5, false, $6, false)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(format!("pr1940-rule-{}", &Uuid::new_v4().to_string()[..8]))
+            .bind(source)
+            .bind(target)
+            .bind(max_cve_severity)
+            .bind(min_staging_hours)
+            .execute(pool)
+            .await
+            .expect("insert rule");
+        }
+
+        async fn make_pending_approval(
+            pool: &StorePool,
+            artifact_id: Uuid,
+            source: Uuid,
+            target: Uuid,
+            requested_by: Uuid,
+        ) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check) \
+                 VALUES ($1, $2, $3, $4, $5, 'pending', false)",
+            )
+            .bind(id)
+            .bind(artifact_id)
+            .bind(source)
+            .bind(target)
+            .bind(requested_by)
+            .execute(pool)
+            .await
+            .expect("insert approval");
+            id
+        }
+
+        async fn target_has_artifact(pool: &StorePool, target: Uuid, path_like: &str) -> bool {
+            let (n,): (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path LIKE $2 AND is_deleted = false",
+            )
+            .bind(target)
+            .bind(format!("%{}%", path_like))
+            .fetch_one(pool)
+            .await
+            .expect("count");
+            n > 0
+        }
+
+        async fn approval_status(pool: &StorePool, id: Uuid) -> String {
+            let (s,): (String,) =
+                arsenal_store::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("status");
+            s
+        }
+
+        async fn cleanup(pool: &StorePool, repos: &[Uuid], user: Uuid) {
+            for r in repos {
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
+                )
+                .bind(r)
+                .execute(pool)
+                .await;
+                let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
+                    .bind(r)
+                    .execute(pool)
+                    .await;
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(r)
+                    .execute(pool)
+                    .await;
+            }
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+        }
+
+        /// Delete an auxiliary user (e.g. the requester) and any role assignments
+        /// it holds. Used in addition to `cleanup` when a test creates a distinct
+        /// requester or a second tenant principal.
+        async fn cleanup_user(pool: &StorePool, user: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(pool)
+                .await;
+        }
+
+        /// #2443: `get_approval` must gate on the approval's source-repo
+        /// visibility. A caller who cannot see the source repo gets the SAME
+        /// existence-hiding 404 as a missing approval; a member gets 200.
+        #[tokio::test]
+        async fn test_get_approval_cross_tenant_authz_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr2443-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr2443-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s2443", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t2443", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let requester = make_requester(&pool, "2443").await;
+            let member = make_requester(&pool, "2443m").await;
+            let outsider = make_requester(&pool, "2443o").await;
+            grant_repo(&pool, member, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pkg2443").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let denied = get_approval(
+                State(state.clone()),
+                Extension(tdh::make_auth(outsider, "o2443")),
+                Path(approval),
+            )
+            .await;
+            assert!(
+                matches!(denied, Err(AppError::NotFound(_))),
+                "non-member of source repo must 404: {denied:?}"
+            );
+
+            let seen = get_approval(
+                State(state),
+                Extension(tdh::make_auth(member, "m2443")),
+                Path(approval),
+            )
+            .await;
+            assert!(
+                seen.is_ok(),
+                "member of source repo must see approval: {seen:?}"
+            );
+
+            cleanup(&pool, &[src, tgt], requester).await;
+            cleanup_user(&pool, member).await;
+            cleanup_user(&pool, outsider).await;
+        }
+
+        /// #3812: `internal` is a READ tier and never satisfies a mutation.
+        /// Filing an approval request writes a `promotion_approvals` row, so a
+        /// signed-in caller with NO grant on an internal source gets the same
+        /// existence-hiding 404 as for a private one -- and nothing is written --
+        /// while a `reader` member of the source can file it.
+        #[tokio::test]
+        async fn test_request_approval_internal_source_requires_grant_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr3812-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr3812-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s3812", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t3812", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("make source internal");
+            let outsider = make_requester(&pool, "3812o").await;
+            let reader = make_requester(&pool, "3812r").await;
+            arsenal_store::query(
+                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                 SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'reader'",
+            )
+            .bind(reader)
+            .bind(src)
+            .execute(&pool)
+            .await
+            .expect("grant per-repo reader role");
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pkg3812").await;
+            let req = || ApprovalRequest {
+                source_repository: src_key.clone(),
+                target_repository: tgt_key.clone(),
+                artifact_id: artifact,
+                skip_policy_check: false,
+                notes: Some("pr3812".to_string()),
+            };
+            async fn pending(pool: &StorePool, src: Uuid) -> i64 {
+                let (n,): (i64,) = arsenal_store::query_as(
+                    "SELECT COUNT(*) FROM promotion_approvals WHERE source_repo_id = $1",
+                )
+                .bind(src)
+                .fetch_one(pool)
+                .await
+                .expect("count approvals");
+                n
+            }
+
+            // The internal read baseline admits the outsider to READ the
+            // source, but not to file a request against it.
+            let denied = request_approval(
+                State(state.clone()),
+                Extension(tdh::make_auth(outsider, "o3812")),
+                Json(req()),
+            )
+            .await;
+            let after_denied = pending(&pool, src).await;
+
+            let filed = request_approval(
+                State(state),
+                Extension(tdh::make_auth(reader, "r3812")),
+                Json(req()),
+            )
+            .await;
+            let after_filed = pending(&pool, src).await;
+
+            // Clean up before asserting so a failure does not leak rows.
+            cleanup(&pool, &[src, tgt], outsider).await;
+            cleanup_user(&pool, reader).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(denied, Err(AppError::NotFound(_))),
+                "no-grant caller on an internal source must 404: {denied:?}"
+            );
+            assert_eq!(after_denied, 0, "a refused request wrote a row");
+            match filed {
+                Ok((status, _)) => assert_eq!(status, axum::http::StatusCode::CREATED),
+                Err(e) => panic!("reader member of the internal source must file: {e:?}"),
+            }
+            assert_eq!(after_filed, 1);
+        }
+
+        /// #3812 (N2): a PUBLIC source keeps its long-standing behaviour -- any
+        /// signed-in caller that passes the visibility gate may file a request,
+        /// with no grant. Pins the `allows_anonymous_read` early return in
+        /// `require_source_grant_for_request`.
+        #[tokio::test]
+        async fn test_request_approval_public_source_needs_no_grant_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr3812p-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr3812p-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s3812p", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t3812p", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            arsenal_store::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("make source public");
+            let outsider = make_requester(&pool, "3812po").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pkg3812p").await;
+
+            let filed = request_approval(
+                State(state),
+                Extension(tdh::make_auth(outsider, "po3812")),
+                Json(ApprovalRequest {
+                    source_repository: src_key.clone(),
+                    target_repository: tgt_key.clone(),
+                    artifact_id: artifact,
+                    skip_policy_check: false,
+                    notes: Some("pr3812p".to_string()),
+                }),
+            )
+            .await;
+            let (n,): (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*) FROM promotion_approvals WHERE source_repo_id = $1",
+            )
+            .bind(src)
+            .fetch_one(&pool)
+            .await
+            .expect("count approvals");
+
+            cleanup(&pool, &[src, tgt], outsider).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(filed, Ok((status, _)) if status == axum::http::StatusCode::CREATED),
+                "public source, no grant: the request must be filed: {filed:?}"
+            );
+            assert_eq!(n, 1);
+        }
+
+        /// #4238: WHO requested and reviewed an approval is shown only to an
+        /// administrator of its source repository. A member who can read the
+        /// approval still gets the ids, as before, but not the usernames — on
+        /// a public source repository that member is any signed-in user.
+        #[tokio::test]
+        async fn test_approval_actor_names_need_source_repo_admin_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4238-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4238-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s4238", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t4238", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let requester = make_requester(&pool, "4238").await;
+            let member = make_requester(&pool, "4238m").await;
+            let owner = make_requester(&pool, "4238a").await;
+            grant_repo(&pool, member, src).await;
+            grant_repo(&pool, owner, src).await;
+            tdh::grant_repo_admin(&pool, src, owner).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pkg4238").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let as_member = get_approval(
+                State(state.clone()),
+                Extension(tdh::make_auth(member, "m4238")),
+                Path(approval),
+            )
+            .await
+            .expect("a member of the source repo may read the approval")
+            .0;
+            assert_eq!(as_member.requested_by, requester, "the id is still shown");
+            assert!(
+                as_member.requested_by_username.is_none(),
+                "a non-admin member must not be shown usernames"
+            );
+
+            let as_owner = get_approval(
+                State(state.clone()),
+                Extension(tdh::make_auth(owner, "a4238")),
+                Path(approval),
+            )
+            .await
+            .expect("a source repo admin may read the approval")
+            .0;
+            assert!(
+                as_owner.requested_by_username.is_some(),
+                "a source repo admin is shown who requested it"
+            );
+
+            // The filtered listing applies the same rule.
+            let listed = list_pending_approvals(
+                State(state),
+                Extension(tdh::make_auth(member, "m4238")),
+                Query(PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: Some(src_key.clone()),
+                }),
+            )
+            .await
+            .expect("a member may list the source repo's pending approvals")
+            .0;
+            assert!(listed
+                .items
+                .iter()
+                .all(|a| a.requested_by_username.is_none()));
+
+            cleanup(&pool, &[src, tgt], requester).await;
+            cleanup_user(&pool, member).await;
+            cleanup_user(&pool, owner).await;
+        }
+
+        /// #2443: the unfiltered pending-approvals aggregate is admin-only; a
+        /// non-admin gets 403 while an admin gets 200.
+        #[tokio::test]
+        async fn test_list_pending_unfiltered_admin_only_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let user = make_requester(&pool, "2443lp").await;
+            let state = tdh::build_state(pool.clone(), "/tmp");
+            let denied = list_pending_approvals(
+                State(state.clone()),
+                Extension(tdh::make_auth(user, "lp2443")),
+                Query(PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: None,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(denied, Err(AppError::Authorization(_))),
+                "unfiltered pending list must be admin-only: {denied:?}"
+            );
+            let admin_ok = list_pending_approvals(
+                State(state),
+                Extension(tdh::admin_auth(user, "lp2443")),
+                Query(PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: None,
+                }),
+            )
+            .await;
+            assert!(admin_ok.is_ok(), "admin sees the aggregate: {admin_ok:?}");
+            cleanup_user(&pool, user).await;
+        }
+
+        /// The gap PR #1940 closed: approving a rule-UNMET promotion must be
+        /// BLOCKED (403 Authorization), must NOT copy the artifact, and must
+        /// leave the approval pending.
+        #[tokio::test]
+        async fn test_approval_path_blocks_rule_unmet() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-arej-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-arej-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "arej-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "arej-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "arej").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "arej").await;
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+            // Distinct requester so the SoD gate (requester != approver) passes
+            // and the rule gate is the one under test.
+            let requester = make_requester(&pool, "arej").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            match res {
+                Err(AppError::Authorization(msg)) => assert!(
+                    msg.contains("promotion rule"),
+                    "block message should cite the rule; got: {msg}"
+                ),
+                other => panic!(
+                    "expected Authorization (403) block, got ok={:?}",
+                    other.is_ok()
+                ),
+            }
+            assert!(
+                !target_has_artifact(&pool, tgt, "arej").await,
+                "a rule-blocked approval must NOT copy the artifact"
+            );
+            assert_eq!(
+                approval_status(&pool, approval).await,
+                "pending",
+                "a blocked approval must remain pending"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        /// A rule-MET approval still executes: the artifact lands in the target
+        /// and the approval is marked approved.
+        #[tokio::test]
+        async fn test_approval_path_allows_rule_met() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-aok-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-aok-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "aok-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "aok-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "aok").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "aok").await;
+            make_rule(&pool, src, tgt, None, Some(0)).await;
+            let requester = make_requester(&pool, "aok").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: Some("ok".to_string()),
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            assert!(res.is_ok(), "a rule-met approval must execute");
+            assert!(
+                target_has_artifact(&pool, tgt, "aok").await,
+                "a rule-met approval must copy the artifact"
+            );
+            assert_eq!(approval_status(&pool, approval).await, "approved");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        /// #4152: the approval-execute copy is a third promote path and must
+        /// carry the SOURCE artifact's origin verbatim. Without it the
+        /// migration-227 fill trigger derives `{"kind":"hosted"}` for the
+        /// TARGET repository, so approving a proxied/mirrored artifact into a
+        /// release repo launders it into a hosted upload and the upstream that
+        /// supplied the bytes disappears from the catalogue.
+        #[tokio::test]
+        async fn test_approval_execute_carries_source_proxy_origin_4152() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4152-as-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4152-at-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "ao4152-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "ao4152-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "ao4152").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let proxy_origin = tdh::mint_proxy_origin(&pool).await;
+            assert_eq!(
+                proxy_origin["kind"], "proxy",
+                "fixture must supply a non-hosted origin: {proxy_origin}"
+            );
+            let (artifact, path) =
+                make_artifact_with_origin(&pool, src, &storage, "ao4152", &proxy_origin).await;
+            let requester = make_requester(&pool, "ao4152").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            // #5153: the third promote path hands over the verdict too.
+            let source_scan: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                           completed_at, checksum_sha256) \
+                 SELECT $1, $2, 'dependency', 'completed', NOW(), checksum_sha256 \
+                 FROM artifacts WHERE id = $1 RETURNING id",
+            )
+            .bind(artifact)
+            .bind(src)
+            .fetch_one(&pool)
+            .await
+            .expect("source scan");
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            assert!(
+                res.is_ok(),
+                "an approval with no blocking rule must execute"
+            );
+            assert_eq!(approval_status(&pool, approval).await, "approved");
+
+            assert_eq!(
+                tdh::origin_at(&pool, tgt, &path).await,
+                proxy_origin,
+                "the approval copy must record the SOURCE artifact's origin \
+                 byte-for-byte, not a fresh derivation for the target repo"
+            );
+            let carried: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_results WHERE repository_id = $1 AND source_scan_id = $2",
+            )
+            .bind(tgt)
+            .bind(source_scan)
+            .fetch_one(&pool)
+            .await
+            .expect("carried scan");
+            assert_eq!(
+                carried, 1,
+                "the approval copy must carry the source's verdict"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        /// #5153: the severity policy ran when the request was made. What it read may
+        /// have changed by approval: an acknowledgement revoked in between does not
+        /// keep passing, unless the reviewer overrides.
+        #[tokio::test]
+        async fn test_approval_rereads_the_policy_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153p-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153p-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "p5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "p5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "p5153").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let (artifact, _path) = make_artifact_with_origin(
+                &pool,
+                src,
+                &storage,
+                "p5153",
+                &tdh::mint_proxy_origin(&pool).await,
+            )
+            .await;
+            let scan: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     findings_count, critical_count, completed_at, checksum_sha256) \
+                 SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
+                 FROM artifacts WHERE id = $1 RETURNING id",
+            )
+            .bind(artifact)
+            .bind(src)
+            .fetch_one(&pool)
+            .await
+            .expect("scan");
+            arsenal_store::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
+                 VALUES ($1, $2, 'critical', 't', 'CVE-2031-5155')",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("finding");
+            let requester = make_requester(&pool, "p5153").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let refused = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(AppError::Authorization(_))),
+                "an open critical must not pass at approval"
+            );
+            let approved = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                }),
+            )
+            .await;
+            assert!(approved.is_ok(), "the reviewer can override");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        /// #5153: approval refuses what promotion refuses, and no more. A violation
+        /// graded below `high` warns at promotion, and an artifact that aged past
+        /// `max_artifact_age_days` during review is one of those.
+        #[tokio::test]
+        async fn test_approval_allows_what_promotion_only_warns_about_5153() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr5153w-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr5153w-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "w5153-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "w5153-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "w5153").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let (artifact, _path) = make_artifact_with_origin(
+                &pool,
+                src,
+                &storage,
+                "w5153",
+                &tdh::mint_proxy_origin(&pool).await,
+            )
+            .await;
+            arsenal_store::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, is_enabled, \
+                                            max_artifact_age_days) \
+                 VALUES ($1, $2, 'medium', true, 1)",
+            )
+            .bind(format!("w5153-{src}"))
+            .bind(src)
+            .execute(&pool)
+            .await
+            .expect("policy");
+            arsenal_store::query(
+                "UPDATE artifacts SET created_at = NOW() - INTERVAL '3 days' WHERE id = $1",
+            )
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("age");
+            let scan: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     findings_count, medium_count, completed_at, checksum_sha256) \
+                 SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
+                 FROM artifacts WHERE id = $1 RETURNING id",
+            )
+            .bind(artifact)
+            .bind(src)
+            .fetch_one(&pool)
+            .await
+            .expect("scan");
+            arsenal_store::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
+                 VALUES ($1, $2, 'medium', 't', 'CVE-2031-5157')",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("finding");
+            let eval = PromotionPolicyService::new(pool.clone())
+                .evaluate_artifact(artifact, src)
+                .await
+                .expect("evaluate");
+            assert!(!eval.passed, "the rig must produce violations");
+            assert_eq!(eval.action, crate::models::sbom::PolicyAction::Warn);
+            assert!(eval.violations.iter().any(|v| v.rule == "max-artifact-age"));
+
+            let requester = make_requester(&pool, "w5153").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            assert!(res.is_ok(), "a warning does not refuse an approval");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        /// #4710: approving and rejecting a request each write one audit row
+        /// naming the reviewer, the request, its artifact and both repositories.
+        #[tokio::test]
+        async fn test_approve_and_reject_are_audited() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr4710-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr4710-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s4710", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t4710", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "4710").await;
+            let requester = make_requester(&pool, "4710").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let approved_artifact = make_artifact(&pool, src, &storage, "pkg4710a").await;
+            let denied_artifact = make_artifact(&pool, src, &storage, "pkg4710d").await;
+            let to_approve =
+                make_pending_approval(&pool, approved_artifact, src, tgt, requester).await;
+            let to_deny = make_pending_approval(&pool, denied_artifact, src, tgt, requester).await;
+            let review = |notes: &str| {
+                Json(ReviewRequest {
+                    notes: Some(notes.to_string()),
+                    skip_policy_check: false,
+                })
+            };
+
+            let approved = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(to_approve),
+                review("ship it"),
+            )
+            .await;
+            let denied = reject_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(to_deny),
+                review("not yet"),
+            )
+            .await;
+            let granted_row =
+                tdh::audit_row_eventually(&pool, to_approve, "PROMOTION_APPROVAL_GRANTED").await;
+            let denied_row =
+                tdh::audit_row_eventually(&pool, to_deny, "PROMOTION_APPROVAL_DENIED").await;
+
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(approved.is_ok(), "approve must succeed: {approved:?}");
+            assert!(denied.is_ok(), "reject must succeed: {denied:?}");
+            assert_eq!(granted_row.user_id, Some(reviewer));
+            assert_eq!(granted_row.resource_type, "promotion_approval");
+            assert_eq!(
+                granted_row.details["artifact_id"],
+                approved_artifact.to_string()
+            );
+            assert_eq!(granted_row.details["source_repository"], src_key.as_str());
+            assert_eq!(granted_row.details["target_repository"], tgt_key.as_str());
+            assert_eq!(granted_row.details["requested_by"], requester.to_string());
+            assert!(granted_row.details["promoted_artifact_id"].is_string());
+            assert_eq!(denied_row.user_id, Some(reviewer));
+            assert_eq!(
+                denied_row.details["artifact_id"],
+                denied_artifact.to_string()
+            );
+            assert_eq!(denied_row.details["notes"], "not yet");
+        }
+
+        /// skip_policy_check admin break-glass still works on the approval path:
+        /// a rule-unmet promotion executes when the reviewer overrides.
+        #[tokio::test]
+        async fn test_approval_path_skip_policy_check_override() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr1940-askip-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr1940-askip-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "askip-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "askip-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "askip").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "askip").await;
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+            let requester = make_requester(&pool, "askip").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                }),
+            )
+            .await;
+            assert!(res.is_ok(), "skip_policy_check must bypass the rule gate");
+            assert!(
+                target_has_artifact(&pool, tgt, "askip").await,
+                "break-glass approval must execute the promotion"
+            );
+            assert_eq!(approval_status(&pool, approval).await, "approved");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        // ---- separation of duties (four-eyes) on approve_promotion -----------
+
+        /// SoD: the requester of a promotion must NOT be able to approve it.
+        /// Self-approval -> 403 Authorization, no copy, approval stays pending.
+        #[tokio::test]
+        async fn test_approval_self_approval_blocked() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-sod-self-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-sod-self-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sod-self-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sod-self-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "sod-self").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sodself").await;
+            // No rule, so only the SoD gate can block. Same principal requests
+            // AND approves.
+            let approval = make_pending_approval(&pool, artifact, src, tgt, user).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            match res {
+                Err(AppError::Authorization(msg)) => assert!(
+                    msg.contains("Separation of duties"),
+                    "self-approval must be denied with an SoD message; got: {msg}"
+                ),
+                other => panic!(
+                    "expected SoD Authorization (403) block, got ok={:?}",
+                    other.is_ok()
+                ),
+            }
+            assert!(
+                !target_has_artifact(&pool, tgt, "sodself").await,
+                "a self-approved promotion must NOT copy the artifact"
+            );
+            assert_eq!(
+                approval_status(&pool, approval).await,
+                "pending",
+                "a self-approval-blocked request must remain pending"
+            );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// SoD: a DISTINCT approver (different principal from the requester) may
+        /// approve, and the promotion executes.
+        #[tokio::test]
+        async fn test_approval_distinct_approver_allowed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-sod-ok-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-sod-ok-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "sod-ok-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "sod-ok-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let approver = make_admin(&pool, "sod-ok").await;
+            let requester = make_requester(&pool, "sod-ok").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "sodok").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let mut events = state.event_bus.subscribe();
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(approver)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: Some("second pair of eyes".to_string()),
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            assert!(
+                res.is_ok(),
+                "a distinct approver must be able to approve the promotion"
+            );
+            assert!(
+                target_has_artifact(&pool, tgt, "sodok").await,
+                "a distinct-approver promotion must copy the artifact"
+            );
+            assert_eq!(approval_status(&pool, approval).await, "approved");
+
+            // #3939: the approved copy fires its one artifact.uploaded on the
+            // target repository.
+            let (copy_id,): (Uuid,) = arsenal_store::query_as(
+                "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+            )
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .expect("the approved copy");
+            tdh::assert_one_artifact_uploaded_event(&mut events, tgt, copy_id);
+
+            cleanup(&pool, &[src, tgt], approver).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        // ---- tenant-ownership gate on approve_promotion (xtenant) ------------
+
+        /// Cross-tenant approval: an admin-capable principal authorized only for
+        /// the corp source repo approves a promotion whose target is a globex
+        /// repo it does not own -> 403, no copy, approval stays pending.
+        #[tokio::test]
+        async fn test_approval_cross_tenant_target_blocked() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-xta-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-xta-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "xta-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "xta-globex-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            // Tenant admin owns only the corp source, not the globex target.
+            let corp_admin = make_tenant_admin(&pool, "xta-corp").await;
+            grant_repo(&pool, corp_admin, src).await;
+            // Distinct requester so SoD is not what trips first; the tenant gate is.
+            let requester = make_requester(&pool, "xta").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "xta").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                }),
+            )
+            .await;
+            match res {
+                Err(AppError::Authorization(msg)) => assert!(
+                    msg.contains("tenant"),
+                    "cross-tenant approval must be denied with a tenant message; got: {msg}"
+                ),
+                other => panic!(
+                    "expected tenant Authorization (403) block, got ok={:?}",
+                    other.is_ok()
+                ),
+            }
+            assert!(
+                !target_has_artifact(&pool, tgt, "xta").await,
+                "a cross-tenant approval must NOT copy the artifact"
+            );
+            assert_eq!(
+                approval_status(&pool, approval).await,
+                "pending",
+                "a tenant-blocked approval must remain pending"
+            );
+
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+            cleanup_user(&pool, requester).await;
+        }
+
+        // -------------------------------------------------------------------
+        // require_and_consume_approval / try_consume_approval /
+        // count_pending_approvals (promotion-approval-gate-bypass).
+        //
+        // These exercise the new DB-backed consume gate directly: the
+        // single-row `SET consumed_at` claim, its `consumed_at IS NULL` guard,
+        // and the pending-vs-absent classification that builds the 409. Each
+        // test runs the real SQL against Graph; they runtime-skip without
+        // INDENTIADB_URL (NOT `#[ignore]`, so the coverage instrument sees the
+        // consume path). Shared per-test scaffolding lives in `consume_setup`
+        // so the body of each test is one setup call followed by assertions.
+        // -------------------------------------------------------------------
+
+        /// Insert an `approved` + unconsumed approval row for the exact pair.
+        /// Mirrors what the approve path leaves behind for a request whose
+        /// promotion has NOT yet been executed via /promote.
+        async fn make_approved_approval(
+            pool: &StorePool,
+            artifact_id: Uuid,
+            source: Uuid,
+            target: Uuid,
+            requested_by: Uuid,
+        ) -> Uuid {
+            let id = Uuid::new_v4();
+            arsenal_store::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check, reviewed_at, consumed_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'approved', false, NOW(), NULL)",
+            )
+            .bind(id)
+            .bind(artifact_id)
+            .bind(source)
+            .bind(target)
+            .bind(requested_by)
+            .execute(pool)
+            .await
+            .expect("insert approved approval");
+            id
+        }
+
+        /// Whether `id`'s approval row has been consumed (`consumed_at` set).
+        async fn is_consumed(pool: &StorePool, id: Uuid) -> bool {
+            let (consumed,): (Option<DateTime<Utc>>,) = arsenal_store::query_as(
+                "SELECT consumed_at FROM promotion_approvals WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read consumed_at");
+            consumed.is_some()
+        }
+
+        /// Per-test scaffolding for the consume-gate tests: a source + target
+        /// repo, an admin principal, and a seeded artifact in the source. Keeps
+        /// each test body to a single setup call plus assertions (dup-low).
+        struct ConsumeSetup {
+            pool: StorePool,
+            src: Uuid,
+            tgt: Uuid,
+            user: Uuid,
+            requester: Uuid,
+            artifact: Uuid,
+        }
+
+        async fn consume_setup(tag: &str) -> Option<ConsumeSetup> {
+            let pool = tdh::try_pool().await?;
+            let sdir = std::env::temp_dir().join(format!("pr2006-{}-s-{}", tag, Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr2006-{}-t-{}", tag, Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, &format!("{}-s", tag), &sdir).await;
+            let tgt_key = make_repo_key(&pool, &format!("{}-t", tag), &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, tag).await;
+            let requester = make_requester(&pool, tag).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, tag).await;
+            Some(ConsumeSetup {
+                pool,
+                src,
+                tgt,
+                user,
+                requester,
+                artifact,
+            })
+        }
+
+        async fn consume_teardown(s: &ConsumeSetup) {
+            cleanup(&s.pool, &[s.src, s.tgt], s.user).await;
+            cleanup_user(&s.pool, s.requester).await;
+        }
+
+        /// Allow path: an APPROVED + unconsumed row -> consume succeeds once and
+        /// the row is marked consumed.
+        #[tokio::test]
+        async fn test_consume_allows_approved_then_marks_consumed() {
+            let Some(s) = consume_setup("allow").await else {
+                return;
+            };
+            let approval =
+                make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
+            assert!(!is_consumed(&s.pool, approval).await, "starts unconsumed");
+
+            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            assert!(res.is_ok(), "an approved+unconsumed row must be consumable");
+            assert!(
+                is_consumed(&s.pool, approval).await,
+                "a consumed approval must have consumed_at stamped"
+            );
+
+            consume_teardown(&s).await;
+        }
+
+        /// Reuse path: a second consume of the same (already-spent) approval is
+        /// denied with a 409 — single-use enforcement.
+        #[tokio::test]
+        async fn test_consume_second_use_denied() {
+            let Some(s) = consume_setup("reuse").await else {
+                return;
+            };
+            let _approval =
+                make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
+
+            let first = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            assert!(first.is_ok(), "first consume must succeed");
+
+            let second = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            match second {
+                Err(AppError::Conflict(_)) => {}
+                other => panic!(
+                    "replay of a spent approval must be a 409 Conflict, got ok={:?}",
+                    other.is_ok()
+                ),
+            }
+
+            consume_teardown(&s).await;
+        }
+
+        /// Pending-only path: no approved row but a pending request exists ->
+        /// denied with a 409 whose message says the request is still pending.
+        #[tokio::test]
+        async fn test_consume_pending_only_denied_with_pending_message() {
+            let Some(s) = consume_setup("pending").await else {
+                return;
+            };
+            let _pending =
+                make_pending_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
+            assert_eq!(
+                count_pending_approvals(&s.pool, s.artifact, s.src, s.tgt)
+                    .await
+                    .expect("count pending"),
+                1,
+                "the seeded pending request must be counted"
+            );
+
+            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            match res {
+                Err(AppError::Conflict(msg)) => assert!(
+                    msg.contains("pending"),
+                    "a pending-only deny must mention pending; got: {msg}"
+                ),
+                other => panic!(
+                    "a pending-only promotion must be a 409 Conflict, got ok={:?}",
+                    other.is_ok()
+                ),
+            }
+
+            consume_teardown(&s).await;
+        }
+
+        /// Absent path: neither approved nor pending row for the pair -> denied
+        /// with a 409.
+        #[tokio::test]
+        async fn test_consume_absent_denied() {
+            let Some(s) = consume_setup("absent").await else {
+                return;
+            };
+            assert_eq!(
+                count_pending_approvals(&s.pool, s.artifact, s.src, s.tgt)
+                    .await
+                    .expect("count pending"),
+                0,
+                "no approval exists for this pair"
+            );
+
+            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "an absent approval must be a 409 Conflict"
+            );
+
+            consume_teardown(&s).await;
+        }
+
+        /// Wrong-target path: an approved row exists for (artifact, src, OTHER
+        /// target), so a consume for a DIFFERENT target finds nothing and is
+        /// denied. Proves the claim is bound to the exact pair.
+        #[tokio::test]
+        async fn test_consume_wrong_target_denied() {
+            let Some(s) = consume_setup("wrongtgt").await else {
+                return;
+            };
+            // Approve the artifact for `src` -> `src` (a target that is not the
+            // `tgt` we will attempt to promote into). The exact-pair filter must
+            // therefore find no consumable row for (artifact, src, tgt).
+            let other_target = s.src;
+            let _approval =
+                make_approved_approval(&s.pool, s.artifact, s.src, other_target, s.requester).await;
+
+            let res = require_and_consume_approval(&s.pool, s.artifact, s.src, s.tgt).await;
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "an approval for a different target must NOT authorize this pair"
+            );
+
+            consume_teardown(&s).await;
+        }
+    }
+}

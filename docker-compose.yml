@@ -1,0 +1,626 @@
+# =============================================================================
+# Arsenal - Getting Started Compose File
+# =============================================================================
+#
+#   docker compose up -d
+#   open https://localhost:30443   (self-signed certificate on first start)
+#
+# This starts a complete, self-contained evaluation stack: IndentiaDB, the
+# Arsenal backend, the scanners and the web UI behind Caddy. Nothing has to be
+# configured first. Secrets (JWT signing key, webhook key) are generated on the
+# first start into the `arsenal_secrets` volume, and the initial admin password
+# is written to the backend's storage volume:
+#
+#   docker compose exec backend head -n1 /data/storage/admin.password
+#
+# Sign in as `admin` with that password and choose a new one. For Modelhub,
+# set ARSENAL_RUNTIME=indentiadb and provision a native administrator.
+#
+# IndentiaDB runs from the free IndentiaDB Community Edition image; no license
+# key or time-limited trial is required. It is meant for evaluation and local
+# development here. For production, point INDENTIADB_URL, ARSENAL_TENANT and
+# INDENTIADB_TOKEN at an external or managed IndentiaDB and remove the
+# `indentiadb` service; see the README.
+#
+# This is NOT a production deployment: volumes use the local driver and no
+# resource limits or redundancy are configured. Use it as a reference.
+#
+# Images: when the tagged images below are not available locally, compose
+# builds them from this checkout (the backend build takes a while the first
+# time). Pin a published release with ARSENAL_VERSION in a .env file next to
+# this file (e.g. ARSENAL_VERSION=1.12.3, without a "v" prefix).
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # IndentiaDB (registry state, search and jobs)
+  # ---------------------------------------------------------------------------
+  # Arsenal accepts plain HTTP to IndentiaDB only on a loopback address, so the
+  # backend joins this container's network namespace (network_mode below) and
+  # reaches it at http://127.0.0.1:7001. The `backend` alias lets Caddy reach
+  # the backend at backend:8080 on the compose network. No port is published.
+  indentiadb:
+    # Pinned to one IndentiaDB build by commit. Override with INDENTIADB_IMAGE,
+    # for example to pull it from a mirror inside an air-gapped enclave.
+    image: ${INDENTIADB_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}
+    container_name: arsenal-indentiadb
+    environment:
+      # Credentials for IndentiaDB's own admin interfaces. Arsenal does not use
+      # them; it talks SPARQL over loopback. Change them for anything shared.
+      SURREAL_USER: ${INDENTIADB_ADMIN_USER:-root}
+      SURREAL_PASS: ${INDENTIADB_ADMIN_PASSWORD:-change-me-indentiadb}
+    volumes:
+      - indentiadb_data:/data
+    networks:
+      default:
+        aliases:
+          - backend
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Generated secrets (init container)
+  # ---------------------------------------------------------------------------
+  # Creates the JWT signing secret and the webhook secret-encryption key once,
+  # readable only by the backend's UID. Values from your environment (JWT_SECRET,
+  # AK_WEBHOOK_SECRET_KEY) take precedence over these files.
+  secrets-init:
+    image: docker.io/library/alpine:3.24
+    container_name: arsenal-secrets-init
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 077
+        [ -s /secrets/jwt_secret ] || head -c 48 /dev/urandom | base64 | tr -d '\n' > /secrets/jwt_secret
+        [ -s /secrets/webhook_key ] || head -c 32 /dev/urandom | base64 | tr -d '\n' > /secrets/webhook_key
+        chown 1001:0 /secrets/jwt_secret /secrets/webhook_key
+        chmod 0400 /secrets/jwt_secret /secrets/webhook_key
+        echo "secrets-init: secrets ready"
+    volumes:
+      - arsenal_secrets:/secrets
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # Optional Dependency-Track uses its own embedded data directory. Arsenal
+  # stores its metadata in the external IndentiaDB tenant configured below.
+  dtrack-init:
+    image: docker.io/library/alpine:3.24
+    container_name: arsenal-dtrack-init
+    profiles:
+      - dtrack  # Only starts with: docker compose --profile dtrack up
+    depends_on:
+      dependency-track-apiserver:
+        condition: service_healthy
+    volumes:
+      - ./docker/init-dtrack.sh:/init-dtrack.sh:ro,z
+      - shared_config:/shared
+    environment:
+      DTRACK_INIT_FORCE_ROTATE: ${DTRACK_INIT_FORCE_ROTATE:-false}
+      # Owner (uid:gid) for /shared/dtrack-api-key (#2865). Must match the UID
+      # the backend runs as so it can read the key; the hardened backend image
+      # runs as artifact = 1001:0 (docker/Dockerfile.backend). Override only if
+      # you run a custom backend image with a different UID.
+      DTRACK_INIT_KEY_OWNER: ${DTRACK_INIT_KEY_OWNER:-1001:0}
+      # Opt-in OSV mirror (#1972). NVD-only matches by CPE and misses purl-based
+      # language dependencies; set to true to also mirror OSV (purl matching).
+      DTRACK_INIT_OSV_ENABLED: ${DTRACK_INIT_OSV_ENABLED:-false}
+      DTRACK_INIT_OSV_ECOSYSTEMS: ${DTRACK_INIT_OSV_ECOSYSTEMS:-Maven,PyPI,npm,Go,NuGet,RubyGems,crates.io,Packagist}
+      DEPENDENCY_TRACK_ADMIN_PASSWORD: ${DEPENDENCY_TRACK_ADMIN_PASSWORD:-Arsenal2026!}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        apk add --no-cache curl jq >/dev/null 2>&1
+        exec /bin/sh /init-dtrack.sh
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # ---------------------------------------------------------------------------
+  # Scan workspace ownership (init container)
+  # ---------------------------------------------------------------------------
+  # The backend (read-write) and the Trivy/OpenSCAP sidecars (read-only) share
+  # a single `scan_workspace` named volume. The backend runs as the non-root
+  # UID 1001, but some container runtimes — notably Podman + SELinux on Fedora
+  # — do NOT propagate the image mountpoint's ownership to a freshly-created
+  # named volume, leaving the volume root owned by root:root mode 0755. The
+  # backend then cannot create per-scan subdirectories and OpenSCAP scans die
+  # with "Failed to create scan workspace: Permission denied (os error 13)"
+  # (issue #1563). This one-shot root init container chowns the volume to
+
+  scan-workspace-init:
+    image: docker.io/library/alpine:3.24
+    container_name: arsenal-scan-ws-init
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /scan-workspace
+        chown -R 1001:0 /scan-workspace
+        chmod 0775 /scan-workspace
+        echo "scan-workspace-init: volume owned by 1001:0"
+    volumes:
+      - scan_workspace:/scan-workspace
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # ---------------------------------------------------------------------------
+  # Backend API server
+  # ---------------------------------------------------------------------------
+  # Handles all API requests, package format protocols, storage, and the
+  # integrations with scanners.
+  #
+  # Key environment variables to review for your deployment:
+  #   INDENTIADB_URL / ARSENAL_TENANT / INDENTIADB_TOKEN - the registry store;
+  #                       defaults to the bundled Community Edition over loopback
+  #   JWT_SECRET, AK_WEBHOOK_SECRET_KEY - generated by secrets-init unless set
+  #   ADMIN_PASSWORD    - if unset, a random password is generated on first boot
+  #   STORAGE_PATH      - where artifacts are stored on disk (or configure S3 below)
+  #   AK_EXTERNAL_URL   - the public HTTPS origin users and clients connect to
+  #
+  # For S3-compatible object storage, set S3_BUCKET, S3_REGION, S3_ACCESS_KEY,
+  # S3_SECRET_KEY, and STORAGE_BACKEND=s3. See .env.example for all options.
+  backend:
+    image: ghcr.io/indentiaplatform/arsenal-backend:${ARSENAL_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+    container_name: arsenal-backend
+    # Share IndentiaDB's network namespace: loopback HTTP is the only plain-HTTP
+    # endpoint Arsenal accepts. Caddy reaches this service as backend:8080.
+    network_mode: "service:indentiadb"
+    depends_on:
+      backend-bridge:
+        condition: service_started
+      indentiadb:
+        condition: service_healthy
+      secrets-init:
+        condition: service_completed_successfully
+      scan-workspace-init:
+        condition: service_completed_successfully
+      dtrack-init:
+        condition: service_completed_successfully
+        required: false
+    # No entrypoint override: the hardened runtime image (issue #2059) has no
+    # /bin/sh, so the previous `["/bin/sh","-c", <wait-for-DT-key>]` wrapper
+    # broke `docker compose up` with `exec: "/bin/sh": no such file or
+    # directory` (issue #2084). We run the image CMD (`["arsenal"]`)
+    # directly instead. The Dependency-Track API key is read from the shared
+    # volume via DEPENDENCY_TRACK_API_KEY_FILE below; the dtrack-init
+    # dependency above (service_completed_successfully) already guarantees the
+    # key file exists before the backend starts, so no in-shell wait is needed.
+    environment:
+      # Select the native IndentiaDB-backed runtime for Modelhub endpoints.
+      # The blob root shares the persistent artifact volume.
+      ARSENAL_RUNTIME: ${ARSENAL_RUNTIME:-full}
+      ARSENAL_BLOB_ROOT: ${ARSENAL_BLOB_ROOT:-/data/storage/modelhub}
+      ARSENAL_MODEL_SOURCES: ${ARSENAL_MODEL_SOURCES:-[]}
+      # Only the native API reads this port. The bridge exposes it on 8080.
+      ARSENAL_PORT: "8082"
+      INDENTIADB_URL: ${INDENTIADB_URL:-http://127.0.0.1:7001}
+      ARSENAL_TENANT: ${ARSENAL_TENANT:-arsenal}
+      # Not needed for the bundled Community Edition over loopback; required for any other
+      # IndentiaDB endpoint.
+      INDENTIADB_TOKEN: ${INDENTIADB_TOKEN:-}
+      AK_EXTERNAL_URL: ${AK_EXTERNAL_URL:-https://localhost:30443}
+      STORAGE_PATH: /data/storage
+      BACKUP_PATH: /data/backups
+      PLUGINS_DIR: /data/plugins
+      # Generated once by secrets-init. Set JWT_SECRET (openssl rand -base64 48)
+      # to use your own; a direct value wins over the file. There is no
+      # built-in default (#4478): the backend refuses every placeholder.
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_SECRET_FILE: /run/arsenal/jwt_secret
+      # ADMIN_PASSWORD: set this to skip first-boot setup lock.
+      # If unset, a random password is generated and written to
+      # /data/storage/admin.password, and regenerated on boot while that file
+      # is missing and the password has not been changed.
+      # Read it with: docker compose exec backend head -n1 /data/storage/admin.password
+      # Applied only when the admin account is FIRST created (#4313): editing
+      # it afterwards changes nothing (the backend logs that it is ignored).
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # INITIAL_ADMIN_PASSWORD / INITIAL_ADMIN_PASSWORD_FILE: preset the
+      # first-boot admin password instead of reading a generated one out of
+      # the container. Applied only while the admin account is being created
+      # (ignored once an admin exists, so a restart never resets a changed
+      # password) and the account is still flagged must_change_password.
+      # Prefer the _FILE form with a mounted secret: a value set here is
+      # visible in `docker inspect`. Weak values abort startup.
+      INITIAL_ADMIN_PASSWORD_FILE: ${INITIAL_ADMIN_PASSWORD_FILE:-}
+      RUST_LOG: ${RUST_LOG:-info,arsenal_backend=debug}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      LOG_ANSI: ${LOG_ANSI:-auto}
+      AUDIT_STREAM: ${AUDIT_STREAM:-off}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,https://localhost}
+      # Trusted reverse-proxy CIDRs (#2298 / #2023). Caddy terminates all
+      # external traffic and forwards the real client IP in `X-Forwarded-For`
+      # (Caddy overwrites any client-supplied XFF with the real TCP peer, so
+      # the value cannot be spoofed). The backend believes that header ONLY
+      # when the immediate TCP peer falls inside one of these ranges; the
+      # default is empty (secure) and would make the backend key every request
+      # on Caddy's container IP. That collapse is dangerous for the login
+      # limiter: every source of a given account would share ONE bucket, so a
+      # single flooding client could lock a specific victim — including owner
+      # break-glass — out of login. Setting this to the compose network subnet
+      # (pinned to ARSENAL_SUBNET, default 172.30.0.0/24, under `networks:` below) restores per-client
+      # keying on the real client IP. Override for bare-metal / custom bridge
+      # subnets; keep it in sync with the actual proxy network.
+      RATE_LIMIT_TRUSTED_PROXY_CIDRS: ${RATE_LIMIT_TRUSTED_PROXY_CIDRS:-${ARSENAL_SUBNET:-172.30.0.0/24}}
+      # Whether the XFF-derived client IP may also be used for IP-conditioned
+      # permission rules (allowed_cidrs, #1849) and audit-row client IPs.
+      # Default false: requests that arrive through a trusted proxy have an
+      # unknown client IP for those purposes (conditioned grants do not match,
+      # audit rows record no IP). Set true only after confirming every proxy
+      # in RATE_LIMIT_TRUSTED_PROXY_CIDRS appends or overwrites XFF with its
+      # own peer address. The bundled Caddy does, so this is safe when Caddy is
+      # the only way in; it is not when another proxy or load balancer in front
+      # of Caddy forwards a client-supplied XFF unchanged. Behind SNAT no XFF
+      # setting recovers the client IP, and an allowed_cidrs condition that
+      # covers the proxy network is meaningless. See .env.example.
+      XFF_TRUSTED_FOR_AUTHZ: ${XFF_TRUSTED_FOR_AUTHZ:-false}
+      # Opt-in LDAP/AD Basic-auth passthrough for package-manager clients
+      # (#3830, #6160). This service lists its environment explicitly, so the
+      # setting must be forwarded by name; without this line a value in .env
+      # never reaches the container and LDAP users still get 401 on Maven
+      # uploads. The backend keeps the switch off when the variable is unset.
+      LDAP_BASIC_AUTH_PASSTHROUGH: ${LDAP_BASIC_AUTH_PASSTHROUGH:-false}
+      TRIVY_URL: http://trivy:8090
+      # Trivy scanner-adapter URL (container-image scanning, #2471 / #2305).
+      # TRIVY_URL above only wires the legacy trivy *server* used for
+      # filesystem / incus (rootfs) scanning. To get first-class Trivy
+      # container-*image* reports, point the backend at the in-repo
+      # scanner-adapter (Harbor Pluggable Scanner API); this registers the
+      # dedicated `ImageScanner`. WITHOUT it, images are still covered by grype
+      # (registry mode), but no Trivy image report is produced and operators
+      # cannot tell why. When set it also drives fs/incus scans over HTTP
+      # (adapter >= 1.2.0), taking precedence over TRIVY_URL there. Uncomment
+      # this line and the `scanner-adapter` service block below to enable it.
+      # TRIVY_ADAPTER_URL: http://scanner-adapter:8080
+      # Set false to omit the Incus/LXC scanner while keeping other Trivy
+      # scanners enabled. Defaults to true for backward compatibility.
+      # INCUS_SCANNER_ENABLED: "false"
+      #
+      # Registry endpoint the adapter pulls images from (#3169). When unset,
+      # the backend advertises its own compose-network address automatically,
+      # which is correct for this file's topology. Set it explicitly when the
+      # adapter must reach the registry through a different endpoint (e.g. a
+      # TLS edge or a non-default network):
+      # TRIVY_ADAPTER_REGISTRY_URL: http://backend:8080
+      OPENSCAP_URL: http://openscap:8091
+      SCAN_WORKSPACE_PATH: /scan-workspace
+      # Connect to the IndentiaDB search listener managed by the operator.
+      INDENTIADB_SEARCH_URL:
+      INDENTIADB_SEARCH_USERNAME:
+      INDENTIADB_SEARCH_PASSWORD:
+      INDENTIADB_SEARCH_INDEX_PREFIX:
+      READYZ_REQUIRE_SEARCH:
+      # Dependency-Track integration (API key auto-provisioned by dtrack-init)
+      DEPENDENCY_TRACK_URL: http://dependency-track-apiserver:8080
+      # The dtrack-init container writes the provisioned API key to this shared
+      # path; the backend reads it via the *_FILE convention (no shell needed).
+      # Only consumed when DEPENDENCY_TRACK_ENABLED=true (dtrack profile).
+      DEPENDENCY_TRACK_API_KEY_FILE: /shared/dtrack-api-key
+      # Default off: Dependency-Track is an optional integration that runs a
+      # heavyweight Java service plus its own NVD mirror. Operators opt in by
+      # setting DEPENDENCY_TRACK_ENABLED=true *and* starting the dtrack
+      # profile: `docker compose --profile dtrack up`. See issue #1432.
+      DEPENDENCY_TRACK_ENABLED: ${DEPENDENCY_TRACK_ENABLED:-false}
+      ALLOW_HTTP_INTEGRATIONS: "1"
+      # Webhooks v2 signing-secret encryption key: 32 bytes, base64 encoded.
+      # Generated once by secrets-init. To use your own, set
+      # AK_WEBHOOK_SECRET_KEY (openssl rand -base64 32); a direct value wins
+      # over the file. A malformed value makes the backend refuse to start, so
+      # the variable is passed through only when you define it.
+      AK_WEBHOOK_SECRET_KEY:
+      AK_WEBHOOK_SECRET_KEY_FILE: /run/arsenal/webhook_key
+      # Toggle the webhooks v2 EventBus producer. Default off. Flip to true
+      # once you have rotated migrated webhook secrets via /rotate-secret
+      # and verified delivery against your receivers.
+      WEBHOOKS_V2_PRODUCER_ENABLED: ${WEBHOOKS_V2_PRODUCER_ENABLED:-false}
+      # Forward host proxy settings so the backend can reach external services
+      # (OIDC providers, remote registries, webhook endpoints) through a
+      # corporate proxy. reqwest honours these natively.
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      # Prevent host proxy settings (HTTP_PROXY/HTTPS_PROXY) from intercepting
+      # container-to-container traffic. Docker and Podman propagate proxy vars
+      # from the host, which causes health checks and API calls to route through
+      # corporate proxies instead of the compose network. We append internal
+      # service names so they always resolve directly.
+      # ref: https://github.com/IndentiaPlatform/arsenal/issues/395
+      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,trivy,openscap,dependency-track-apiserver"
+      HOST: 0.0.0.0
+      PORT: 8080
+    volumes:
+      - artifact_storage:/data/storage
+      - backup_storage:/data/backups
+      - plugins_storage:/data/plugins
+      - scan_workspace:/scan-workspace
+      - shared_config:/shared:ro
+      - arsenal_secrets:/run/arsenal:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # In native mode forward port 8080 to the API's loopback listener.
+  # In full mode the API listens on 8080 itself and the bridge stays idle.
+  backend-bridge:
+    image: docker.io/alpine/socat@sha256:74a779f66fde2edfc94d0a310bf6d5605ebe24e2ef49997a8a78b69494be764d
+    container_name: arsenal-backend-bridge
+    network_mode: "service:indentiadb"
+    depends_on:
+      indentiadb:
+        condition: service_healthy
+    environment:
+      ARSENAL_RUNTIME: ${ARSENAL_RUNTIME:-full}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ "$$ARSENAL_RUNTIME" = indentiadb ]; then
+          exec socat TCP4-LISTEN:8080,reuseaddr,fork TCP4:127.0.0.1:8082
+        fi
+        exec sleep infinity
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Trivy (vulnerability scanner)
+  # ---------------------------------------------------------------------------
+  # Scans uploaded artifacts for known vulnerabilities. Runs as a server that
+  # the backend calls on demand. Optional: remove this service and unset
+  # TRIVY_URL on the backend if you do not need vulnerability scanning.
+  trivy:
+    image: ghcr.io/aquasecurity/trivy:0.76.0
+    container_name: arsenal-trivy
+    command: ["server", "--listen", "0.0.0.0:8090"]
+    # Air-gapped (#5287): stop the server reaching out for its DB at start
+    # and on every refresh. trivy refuses --skip-db-update on a first run, so
+    # `trivy_cache` must already hold db/trivy.db + db/metadata.json (the
+    # db.tar.gz from `oras pull ghcr.io/aquasecurity/trivy-db:2`, unpacked).
+    # command: ["server", "--listen", "0.0.0.0:8090", "--skip-db-update"]
+    # Not published (#4480): the backend calls trivy:8090 on the compose
+    # network. For host-side debugging, opt in on loopback only:
+    # ports:
+    #   - "127.0.0.1:8090:8090"
+    volumes:
+      - trivy_cache:/root/.cache/trivy
+      - scan_workspace:/scan-workspace:ro
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Trivy scanner-adapter (container-image scanning) — optional
+  # ---------------------------------------------------------------------------
+  # Fronts trivy with the Harbor Pluggable Scanner API so the backend can run
+  # first-class container-*image* scans (the `ImageScanner`) and, from adapter
+  # 1.2.0, filesystem/incus scans over HTTP with no trivy binary in the backend
+  # image. Uncomment this service AND set `TRIVY_ADAPTER_URL` on the backend
+  # (see the commented line in the backend `environment:` above) to enable it.
+  # Without it, container images are still scanned by grype (registry mode) but
+  # no Trivy image report is produced. See docker/scanner-adapter/README.md.
+  # scanner-adapter:
+  #   image: ghcr.io/indentiaplatform/arsenal-scanner-adapter:1  # or artifactkeeper/scanner-adapter:1
+  #   container_name: arsenal-scanner-adapter
+  #   environment:
+  #     SCANNER_ADAPTER_ADDR: ":8080"
+  #     # Pull image manifests/blobs from the AK registry over the compose
+  #     # network's plain HTTP. Leave true on the internal network.
+  #     SCANNER_TRIVY_INSECURE: "true"
+  #     # Air-gapped (#5287): never download the vulnerability or Java DB and
+  #     # scan with --offline-scan. The adapter stays not-ready until a DB is
+  #     # imported with PUT /api/v1/vulndb (see docker/scanner-adapter/README.md),
+  #     # which needs the shared token below; unset, the DB routes are off.
+  #     # SCANNER_OFFLINE: "true"
+  #     # SCANNER_ADAPTER_TOKEN: ${SCANNER_ADAPTER_TOKEN:-}
+  #   volumes:
+  #     # Dedicated cache volume — do NOT reuse `trivy_cache`: that volume is
+  #     # owned by root (the trivy *server* above runs as root and mounts it at
+  #     # /root/.cache/trivy), while the adapter runs as UID 1001, so sharing it
+  #     # fails with `permission denied` on fanal/fanal.db (#3169). Uncomment
+  #     # the matching `scanner_adapter_cache:` entry under `volumes:` below.
+  #     - scanner_adapter_cache:/home/scanner/.cache/trivy
+  #     - scan_workspace:/scan-workspace:ro
+  #   restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # OpenSCAP (compliance scanner)
+  # ---------------------------------------------------------------------------
+  # Runs SCAP compliance checks against container images. Optional: remove
+  # this service and unset OPENSCAP_URL on the backend if not needed.
+  #
+  # The backend unpacks each image into the shared scan workspace and the
+  # wrapper evaluates that tree offline (OSCAP_PROBE_ROOT). oscap's probes
+  # chroot(2) into it (#6000), which works in one of three ways:
+  #   1. Rootless Podman: the non-root wrapper starts oscap in a user
+  #      namespace. Works with no change here.
+  #   2. Allow unprivileged user namespaces for this service. Docker's default
+  #      seccomp profile blocks them:
+  #        security_opt:
+  #          - seccomp=unconfined
+  #      This disables syscall filtering on a container that parses untrusted
+  #      images; prefer option 3 on Docker.
+  #   3. Root mode: start the wrapper as root and opt in. Each scan's oscap
+  #      process still drops to UID 1001 with only CAP_SYS_CHROOT and
+  #      no_new_privs. Rules about mode-0000 files (such as /etc/shadow)
+  #      report error in this mode. A root wrapper without the opt-in refuses
+  #      to scan.
+  #        user: "0"
+  #        environment:
+  #          OPENSCAP_RUN_AS_ROOT: "true"
+  # Without one of these (stock Docker), every OpenSCAP scan is recorded
+  # not_applicable with that reason, never as a pass.
+  openscap:
+    # Same release tag as the backend: both are published by every backend
+    # release (#4481).
+    image: ghcr.io/indentiaplatform/arsenal-openscap:${ARSENAL_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.openscap
+    container_name: arsenal-openscap
+    # Not published (#4480): the backend calls openscap:8091 on the compose
+    # network. For host-side debugging, opt in on loopback only:
+    # ports:
+    #   - "127.0.0.1:8091:8091"
+    volumes:
+      - scan_workspace:/scan-workspace:ro
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Dependency-Track API server (SBOM analysis)
+  # ---------------------------------------------------------------------------
+  # Optional external SBOM analysis, enabled with the dtrack profile.
+  dependency-track-apiserver:
+    image: docker.io/dependencytrack/apiserver:4.14.3
+    container_name: arsenal-dtrack-api
+    profiles:
+      - dtrack  # Only starts with: docker compose --profile dtrack up
+    environment:
+
+      ALPINE_DATABASE_MODE: embedded
+      # API configuration
+      ALPINE_DATA_DIRECTORY: /data
+      # Enable API key authentication
+      ALPINE_ENFORCE_AUTHENTICATION: "true"
+      # Optional: Enable CORS for frontend
+      ALPINE_CORS_ENABLED: "true"
+      ALPINE_CORS_ALLOW_ORIGIN: "*"
+      # Proxy configuration (required for NVD mirroring behind corporate proxies)
+      ALPINE_HTTP_PROXY_ADDRESS: ${DTRACK_HTTP_PROXY_ADDRESS:-}
+      ALPINE_HTTP_PROXY_PORT: ${DTRACK_HTTP_PROXY_PORT:-}
+      ALPINE_HTTP_PROXY_USERNAME: ${DTRACK_HTTP_PROXY_USERNAME:-}
+      ALPINE_HTTP_PROXY_PASSWORD: ${DTRACK_HTTP_PROXY_PASSWORD:-}
+      ALPINE_NO_PROXY: ${DTRACK_NO_PROXY:-localhost,127.0.0.1}
+    volumes:
+      - dtrack_data:/data
+    ports:
+      - "8092:8080"
+    restart: unless-stopped
+
+  # Dependency-Track native frontend (optional, for debugging/admin).
+  # Arsenal integrates DT data into its own UI, so this is only
+  # useful for direct Dependency-Track access. Gated behind the `dtrack-ui`
+  # profile, which implies `dtrack` (the upstream UI is useless without the
+  # apiserver). Run with:
+  #   docker compose --profile dtrack --profile dtrack-ui up
+  dependency-track-frontend:
+    image: docker.io/dependencytrack/frontend:4.14.3
+    container_name: arsenal-dtrack-frontend
+    profiles:
+      - dtrack-ui  # Requires the `dtrack` profile too; see comment above.
+    depends_on:
+      dependency-track-apiserver:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: http://localhost:8092
+    ports:
+      - "8093:8080"
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Web UI and reverse proxy (Caddy)
+  # ---------------------------------------------------------------------------
+  # Serves the Arsenal web app (web/) and routes the API and every package
+  # format prefix to the backend (docker/Caddyfile). Provisions TLS through
+  # ACME when SITE_ADDRESS is a public domain; for localhost it uses Caddy's
+  # internal CA, so the browser shows a certificate warning on first visit.
+  # Replace it with your own reverse proxy in production if you prefer.
+  web:
+    image: ghcr.io/indentiaplatform/arsenal-web:${ARSENAL_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    container_name: arsenal-web
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      # Clear any proxy env vars inherited from the Docker daemon config, so
+      # Caddy reaches the backend directly on the compose network.
+      # See: https://docs.docker.com/engine/daemon/proxy/
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      NO_PROXY: "localhost,127.0.0.1"
+      no_proxy: "localhost,127.0.0.1"
+    ports:
+      - "${HTTP_PORT:-30080}:80"
+      - "${HTTPS_PORT:-30443}:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+# =============================================================================
+# Volumes
+# =============================================================================
+# All volumes use the local driver for simplicity. In production, consider
+# backing critical data (artifact_storage) with durable storage
+# or external services (managed databases, S3, etc.).
+volumes:
+  indentiadb_data:
+    driver: local
+  arsenal_secrets:
+    driver: local
+  artifact_storage:
+    driver: local
+  backup_storage:
+    driver: local
+  plugins_storage:
+    driver: local
+  trivy_cache:
+    driver: local
+  # Uncomment together with the `scanner-adapter` service (its trivy cache;
+  # kept separate from the root-owned `trivy_cache`, see #3169):
+  # scanner_adapter_cache:
+  #   driver: local
+  scan_workspace:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local
+  dtrack_data:
+    driver: local
+  shared_config:
+    driver: local
+# =============================================================================
+# Network
+# =============================================================================
+# A single bridge network for all services. All inter-container communication
+# stays on this network. Only Caddy is published on all host interfaces;
+
+# development, and Trivy/OpenSCAP are not published at all (#4480).
+#
+# The subnet is PINNED so it is deterministic: the backend's
+# RATE_LIMIT_TRUSTED_PROXY_CIDRS (see the backend service) must match the
+# network Caddy lives on for per-client login rate-limit keying to work.
+# Without a pinned subnet Docker would pick one from its default pool at
+# random, and the trusted-proxy CIDR could drift out of range. If the default
+# collides with an existing network on your host ("Pool overlaps with other one
+# on this address space"), set ARSENAL_SUBNET in .env to a free /24, for example
+# ARSENAL_SUBNET=172.31.250.0/24; the trusted-proxy CIDR follows it.
+networks:
+  default:
+    name: arsenal-network
+    ipam:
+      config:
+        - subnet: ${ARSENAL_SUBNET:-172.30.0.0/24}

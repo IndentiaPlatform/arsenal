@@ -1,0 +1,65 @@
+.ar-publication-lists {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr));
+  align-items: start;
+  gap: 18px;
+}
+.ar-publications {
+  --publication-color: var(--ar-blue);
+}
+.ar-publications[data-images="true"] {
+  --publication-color: var(--ar-green);
+}
+.ar-publications h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ar-publications h2 svg {
+  color: var(--publication-color);
+  width: 18px;
+  height: 18px;
+}
+.ar-publications li + li {
+  border-top: 1px solid var(--border);
+}
+.ar-publications a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(40%);
+  align-items: center;
+  gap: 3px 12px;
+  padding: 10px 18px;
+  font-size: 13px;
+}
+.ar-publications a:hover,
+.ar-publications a:focus-visible {
+  background: var(--muted);
+}
+.ar-publications a:is(:hover, :focus-visible) .ar-publication-name {
+  color: var(--ar-blue);
+}
+.ar-publication-name {
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.ar-publications code {
+  justify-self: end;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--publication-color) 10%, transparent);
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.ar-publication-source,
+.ar-publications time {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.ar-publications time {
+  text-align: right;
+}

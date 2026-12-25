@@ -1,0 +1,39 @@
+# Protected source project on GitLab 18.1+. See docs/registry-builds.md.
+spec:
+  inputs:
+    arsenal_plan:
+      default: ""
+      regex: '^([a-z][a-z0-9_]{0,47})?$'
+    arsenal_commit:
+      default: ""
+      regex: '^([0-9a-f]{40}|[0-9a-f]{64})?$'
+    arsenal_image:
+      default: ""
+      regex: '^[a-z0-9._/-]*$'
+    arsenal_dockerfile:
+      default: ""
+      regex: '^[a-zA-Z0-9._/-]*$'
+---
+workflow:
+  name: "arsenal-$[[ inputs.arsenal_plan ]]"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true"'
+
+arsenal-buildah:
+  image:
+    name: $ARSENAL_BUILDAH_IMAGE
+    entrypoint: [""]
+  tags:
+    - arsenal-isolated
+  resource_group: "arsenal-$[[ inputs.arsenal_plan ]]"
+  timeout: 30m
+  variables:
+    ARSENAL_PLAN: "$[[ inputs.arsenal_plan ]]"
+    ARSENAL_COMMIT: "$[[ inputs.arsenal_commit ]]"
+    ARSENAL_IMAGE: "$[[ inputs.arsenal_image ]]"
+    ARSENAL_DOCKERFILE: "$[[ inputs.arsenal_dockerfile ]]"
+  script:
+    - bash scripts/ci/registry-build.sh
+  artifacts:
+    paths: [image.digest]
+    expire_in: 30 days

@@ -1,0 +1,42 @@
+name: ak-fix2504-fs
+
+services:
+  backend:
+    image: arsenal-backend:fix-2504
+    container_name: ak-2504fs-backend
+    # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
+    # ONCE in ../.env.test and nowhere else (#3490). NOT for deployment.
+    env_file:
+      - ../.env.test
+    environment:
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set a disposable tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set the tenant token}"
+      STORAGE_PATH: /data/storage
+      BACKUP_PATH: /data/backups
+      PLUGINS_DIR: /data/plugins
+      JWT_SECRET: fix2504-nonprod-cobalt-harbor-lantern-5521
+      RUST_LOG: info
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STORAGE_BACKEND: filesystem
+      RATE_LIMIT_ENABLED: "false"
+    ports:
+      - "127.0.0.1:8083:8080"
+      - "127.0.0.1:9093:9090"
+    volumes:
+      - fs_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 10s
+      start_period: 40s
+      retries: 24
+    networks: [fsnet]
+
+networks:
+  fsnet:
+    name: ak-2504fs-net
+
+volumes:
+  fs_data:

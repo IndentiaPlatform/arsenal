@@ -1,0 +1,183 @@
+runtime: full
+
+replicaCount: 1
+nameOverride: ""
+fullnameOverride: ""
+
+images:
+  backend:
+    repository: ghcr.io/indentiaplatform/arsenal-backend
+    tag: latest
+    pullPolicy: Always
+  web:
+    repository: ghcr.io/indentiaplatform/arsenal-web
+    tag: latest
+    pullPolicy: Always
+  worker:
+    repository: ghcr.io/indentiaplatform/arsenal-registry-worker
+    tag: latest
+    pullPolicy: Always
+
+database:
+  url: ""
+  tenant: arsenal
+  tokenSecret:
+    name: ""
+    key: INDENTIADB_TOKEN
+  embedded:
+    enabled: false
+    # Pinned IndentiaDB Community Edition build; override for a mirror or another release.
+    image: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f
+    pullPolicy: IfNotPresent
+    user: root
+    passwordSecret:
+      name: ""
+      key: SURREAL_PASS
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+    persistence:
+      enabled: true
+      existingClaim: ""
+      storageClassName: ""
+      size: 20Gi
+      accessModes:
+        - ReadWriteOnce
+
+arsenal:
+  externalUrl: ""
+
+# Leave UID, GID and fsGroup to the namespace's security context constraints.
+# Needed under OpenShift/OKD restricted-v2, which refuses the fixed UID 1001.
+openshift: false
+
+# Docker repositories that get their own port, as in Nexus (host:5000/image).
+# Runtime full only. Each opens a Service port; the provisioning Job below sets
+# the port on the repository, which must be local or virtual.
+#   - repository: docker-hosted
+#     port: 5000
+#     forceBasicAuth: true
+dockerConnectors: []
+
+# Applies configuration through the API after every install and upgrade.
+# Runtime full only. It creates and updates; it never deletes.
+provisioning:
+  enabled: false
+  # Log what would change without writing it.
+  dryRun: false
+  readyTimeoutSeconds: 600
+  backoffLimit: 2
+  # An instance administrator: a password login, or an admin-scoped API token.
+  auth:
+    username: admin
+    passwordSecret:
+      name: ""
+      key: ADMIN_PASSWORD
+    tokenSecret:
+      name: ""
+      key: token
+  # The `repositories` array of GET /api/v1/admin/config/export
+  # (docs/config-as-code.md), or a ConfigMap holding the whole export.
+  repositories: []
+  existingConfigMap:
+    name: ""
+    key: config.json
+  # Values for the document's secret_ref placeholders.
+  #   upstream_auth/docker-hub-proxy: {name: dockerhub, key: token}
+  secrets: {}
+  #   - {name: developers, description: Development team}
+  groups: []
+  #   - {group: developers, repository: docker-hosted, actions: [read, write]}
+  permissions: []
+  #   - name: homelab
+  #     endpointUrl: https://arsenal-homelab.example.org
+  #     apiKeySecret: {name: arsenal-homelab-peer, key: token}
+  peers: []
+  # Bodies of POST /api/v1/sync-policies; `repositories` (keys) and `peers`
+  # (names) are resolved to the ids the selectors need.
+  syncPolicies: []
+  # Bodies of POST /api/v1/admin/lifecycle; `repositories` (keys) likewise.
+  lifecyclePolicies: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+backend:
+  storageBackend: filesystem
+  jwtSecret:
+    name: ""
+    key: JWT_SECRET
+  extraEnv: {}
+  secretEnv: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+web:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+worker:
+  enabled: true
+  extraEnv: {}
+  secretEnv: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+native:
+  # Set this to the verified catalog revision when importing a legacy catalog.
+  catalog: ""
+
+accountBootstrap:
+  enabled: false
+  username: admin
+  accountKeySecret:
+    name: ""
+    key: ARSENAL_ACCOUNT_KEY
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""
+  size: 20Gi
+  accessModes:
+    - ReadWriteOnce
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: arsenal.example.org
+  tls:
+    enabled: true
+    secretName: arsenal-tls
+
+podAnnotations: {}
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}

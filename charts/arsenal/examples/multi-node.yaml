@@ -1,0 +1,16 @@
+# Use the existing external database, token, JWT and storage secrets.
+runtime: full
+replicaCount: 2
+database:
+  url: https://indentiadb.example.org
+  tenant: arsenal
+  tokenSecret:
+    name: arsenal-database
+backend:
+  jwtSecret:
+    name: arsenal-jwt
+persistence:
+  enabled: true
+  accessModes:
+    - ReadWriteMany
+  existingClaim: arsenal-shared

@@ -1,0 +1,7 @@
+---
+section: Added
+issues: [#0000]
+---
+- **An opt-in worker service under `/worker/api/v1|v2` that runs TypeScript workers in a sandboxed Deno process** (#0000). It is off by default: `/worker/...` answers `404` until an administrator sets the `workers.enabled` compat setting. When it is on, it serves worker create, read, update and delete, the action catalogue, test-runs, HTTP-triggered `execute`, cron-scheduled workers, the execution history with `rerun`, alerts, and the runtime worker-events stream (JSON list or `text/event-stream`). `BEFORE_UPLOAD`/`BEFORE_DOWNLOAD` workers can stop a deploy or download, and the MCP server gains a `create_worker` tool that always creates the worker disabled.
+
+  Each run is a separate `deno` process. It may only reach the platform and the hosts listed in `workers.allowed_hosts`. It cannot read files, read the environment or start processes. Limits: 1 s CPU, 64 MiB memory and 5 s wall clock (`CPU_LIMIT`, `MEMORY_LIMIT`, `EXECUTION_TIME_LIMIT`). Secrets are stored encrypted and never returned. After three failures in a row a worker backs off (`429`), and repeated backoffs raise a `BACKOFF_WORKER` alert. The backend images now ship `deno` at `/usr/local/bin/deno`: the UBI and dev images use the upstream 2.6.5 release, pinned by SHA-256 per architecture with its MIT licence in `/licenses/deno`, and the Alpine image uses the musl build from Alpine's community repository. `ARSENAL_DENO_BIN` overrides the path. Without a `deno` binary, every run fails with "worker runtime unavailable".
