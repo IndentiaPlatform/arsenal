@@ -70,6 +70,8 @@
 #
 # USAGE
 #   check-pinned-base-images.sh [<repo-root>]
+#   check-pinned-base-images.sh --local-image <tag> [<repo-root>]
+#   The local mode scans a freshly built image in the Docker daemon.
 #
 # ENVIRONMENT
 #   GHCR_TOKEN / GITHUB_TOKEN   token used to mint a ghcr.io pull token and to
@@ -88,6 +90,15 @@
 
 set -uo pipefail
 
+local_image=''
+if [[ "${1:-}" == '--local-image' ]]; then
+  if [[ -z "${2:-}" || "$2" == -* ]]; then
+    echo "INFRA: --local-image requires a Docker image tag." >&2
+    exit 2
+  fi
+  local_image="$2"
+  shift 2
+fi
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
 RED=''; YELLOW=''; GREEN=''; RST=''
@@ -191,7 +202,7 @@ probe_tag_digest() { # <registry> <name> <tag>
   echo "$digest"
 }
 
-probe_scan() { # <image-ref> <ignorefile>
+probe_scan() { # <image-ref> <ignorefile> [docker]
   if [ -n "${PINNED_BASE_SCAN_CMD:-}" ]; then
     "$PINNED_BASE_SCAN_CMD" "$1" "$2"
     return $?
@@ -199,7 +210,9 @@ probe_scan() { # <image-ref> <ignorefile>
   command -v trivy >/dev/null 2>&1 || { log "trivy is not on PATH"; return 1; }
 
   local report
-  report=$(trivy image \
+  local image_source=()
+  if [[ "${3:-}" == docker ]]; then image_source=(--image-src docker); fi
+  report=$(trivy image ${image_source[@]+"${image_source[@]}"} \
     --severity CRITICAL,HIGH \
     --ignore-unfixed \
     --ignorefile "$2" \
@@ -208,19 +221,33 @@ probe_scan() { # <image-ref> <ignorefile>
     --quiet \
     "$1" 2>/dev/null) || { log "trivy failed to scan $1"; return 1; }
 
-  jq -er '
-    [ (.Results // [])[] | (.Vulnerabilities // [])[]
+  if ! jq -rs '
+    if length != 1 or (.[0] | type) != "object" or .[0].SchemaVersion != 2 then
+      error("invalid Trivy image report")
+    else
+      .[0] | (.Results // [])[] | (.Vulnerabilities // [])[]
       | [ .Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "") ]
-      | @tsv ] | .[]
-  ' <<<"$report" 2>/dev/null
-  # jq -e exits 4 on an empty result set, which here means "scanned clean".
-  local rc=$?
-  if [ $rc -ne 0 ] && [ $rc -ne 4 ]; then
+      | @tsv
+    end
+  ' <<<"$report" 2>/dev/null; then
     log "could not parse the Trivy report for $1"
     return 1
   fi
-  return 0
 }
+
+if [[ -n "$local_image" ]]; then
+  if ! findings=$(probe_scan "$local_image" "$ROOT/.trivyignore" docker); then
+    note_infra "could not scan ${local_image} in the local Docker daemon."
+    exit 2
+  fi
+  if [[ -n "$findings" ]]; then
+    echo "FAIL: ${local_image} carries CRITICAL/HIGH fixed findings."
+    printf 'Severity\tID\tPackage\tInstalled\tFixed\n%s\n' "$findings"
+    exit 1
+  fi
+  echo "OK: ${local_image} scans clean under the publish gate's configuration."
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Discovery: every `FROM <ref>@sha256:<64hex>` in this repository's Dockerfiles.

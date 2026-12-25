@@ -26,8 +26,6 @@
 
 services:
   minio:
-    # ci-mirror copy: Docker Hub no longer hosts minio/minio, and every image CI
-    # depends on is pulled from ghcr.io/artifact-keeper/ci-mirror (#3949).
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     container_name: concurrency-e2e-minio
     command: server /data --console-address ":9001"
