@@ -27,6 +27,10 @@ Open [Transfers](/admin/monitoring/transfers) and expand **Servers and replicati
 
 For immediate pulls, create a remote Docker repository on the receiving site pointing to the publishing registry. In the receiving hosted repository's routing settings, enter the remote key and source namespace, for example `publisher-proxy/docker-hosted`. The reader needs access to both repositories. Use a single direction. Only misses use the remote, so deploy by digest when tags can move. A local manifest deletion remains authoritative.
 
+If a pull finishes before replication, Arsenal can reuse fresh cached layers and image configurations. Both sites must support reuse. The replication account needs write access to the hosted repository and read access to the configured remote. Arsenal checks the size and SHA-256 before saving a separate hosted copy. You can then clear the proxy cache. If a copy is missing or invalid, replication transfers the missing bytes as usual.
+
+For package files, put the local hosted repository first and the publishing site's remote proxy second in a virtual repository. Pull from the virtual repository and replicate to the hosted one. A trusted replication account with read access to the remote can reuse a fresh copy if the format, path, size and SHA-256 match. Arsenal still commits package metadata. A miss or a failed check falls back to the usual transfer.
+
 Use file replication for ordinary packages. Deletion and property copying work only between local repositories on the same instance. A matching upload can trigger an event. Schedule regular reconciliation as well.
 
 ## Maintenance
