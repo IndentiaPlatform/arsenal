@@ -40,9 +40,9 @@ for details and the production checklist.
 
 ## Screenshots
 
-The Arsenal web UI with sample data.
+The overview is captured from a live Arsenal instance with identifying details and metrics hidden. The artifact browser and model catalog show sample data.
 
-[![Arsenal dashboard showing storage, repositories, recent packages and container images](docs/screenshots/overview.png)](docs/screenshots/overview.png)
+[![Arsenal dashboard showing storage, repositories, recent packages and container images](docs/screenshots/overview-live.png)](docs/screenshots/overview-live.png)
 
 | Artifact browser | Model catalog |
 | --- | --- |
