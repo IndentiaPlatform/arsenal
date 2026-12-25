@@ -11,8 +11,6 @@ Visit the [Arsenal website](https://arsenal.indentia.ai/) for an overview of Ars
 One product for what JFrog, Nexus, Harbor, Quay and MatrixHub each do in part. See
 [how Arsenal compares](#how-arsenal-compares).
 
-Arsenal works with the free **IndentiaDB Community Edition** (no longer a trial; no license key required).
-
 ## Try it in five minutes
 
 ```sh
