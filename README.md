@@ -6,7 +6,7 @@
 
 An enterprise-grade, open-source artifact registry supporting **45+ package formats**. Built with Rust.
 
-Visit [www.arsenal.tech](https://www.arsenal.tech/) for an overview of Arsenal and its documentation.
+Visit the [Arsenal website](https://arsenal.indentia.ai/) for an overview of Arsenal and its documentation.
 
 One product for what JFrog, Nexus, Harbor, Quay and MatrixHub each do in part. See
 [how Arsenal compares](#how-arsenal-compares).
@@ -37,6 +37,16 @@ for details and the production checklist.
 > every `docker compose up` runs the same build, on amd64 and arm64. If the
 > package is not public for your account, run `docker login ghcr.io` first. Set
 > `INDENTIADB_IMAGE` to use another build or a mirror.
+
+## Screenshots
+
+The Arsenal web UI with sample data.
+
+[![Arsenal dashboard showing storage, repositories, recent packages and container images](docs/screenshots/overview.png)](docs/screenshots/overview.png)
+
+| Artifact browser | Model catalog |
+| --- | --- |
+| [![Browse Maven, Docker, PyPI and npm repositories in Arsenal](docs/screenshots/artifacts.png)](docs/screenshots/artifacts.png) | [![Browse model repositories, tags and access levels in Arsenal](docs/screenshots/models.png)](docs/screenshots/models.png) |
 
 ## Rust distribution highlights
 
