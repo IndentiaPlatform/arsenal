@@ -11,8 +11,6 @@ Visit the [Arsenal website](https://arsenal.indentia.ai/) for an overview of Ars
 One product for what JFrog, Nexus, Harbor, Quay and MatrixHub each do in part. See
 [how Arsenal compares](#how-arsenal-compares).
 
-Arsenal works with the free **IndentiaDB Community Edition** (no longer a trial; no license key required).
-
 ## Try it in five minutes
 
 ```sh
@@ -29,14 +27,6 @@ first; the JWT and webhook secrets are generated on the first start. Images
 that are not published for your version are built from the checkout, which
 takes 20 to 40 minutes the first time. See [the quick start](#rust-distribution-quick-start)
 for details and the production checklist.
-
-> **IndentiaDB Community Edition.** Arsenal works with the free **IndentiaDB
-> Community Edition** — this is no longer a time-limited trial, and no license
-> key is required. The bundled database is
-> `ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f`, pinned by commit so
-> every `docker compose up` runs the same build, on amd64 and arm64. If the
-> package is not public for your account, run `docker login ghcr.io` first. Set
-> `INDENTIADB_IMAGE` to use another build or a mirror.
 
 ## Screenshots
 
