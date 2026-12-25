@@ -941,6 +941,8 @@ Before production:
 
 ## Documentation
 
+Read the [English documentation](https://arsenal.indentia.ai/docs/) or the [Nederlandse documentatie](https://arsenal.indentia.ai/nl/docs/).
+
 The documentation lives in [`docs/`](docs/) in this repository, next to the code
 it describes:
 
