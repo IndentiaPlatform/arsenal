@@ -130,21 +130,30 @@ where
         Claim::Ours(file) => {
             append(path, file, from, state.config.max_upload_size_bytes, stream).await
         }
-        Claim::Busy if from == 0 => {
-            let (staged, digests) =
-                proxy_helpers::stage_stream_content_addressed(state, stream).await?;
-            Ok(ReceivedBlob {
-                staged,
-                sha256: digests.sha256,
-                _claim: None,
-            })
-        }
+        Claim::Busy if from == 0 => stage_separately(state, stream).await,
         Claim::Busy | Claim::Short => Err(oci_error(
             StatusCode::RANGE_NOT_SATISFIABLE,
             "BLOB_UPLOAD_INVALID",
             "the bytes before this range are not here",
         )),
     }
+}
+
+/// Check a complete stream without overwriting an interrupted network upload.
+pub(super) async fn stage_separately<S, E>(
+    state: &SharedState,
+    stream: S,
+) -> Result<ReceivedBlob, Response>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: std::error::Error + 'static,
+{
+    let (staged, digests) = proxy_helpers::stage_stream_content_addressed(state, stream).await?;
+    Ok(ReceivedBlob {
+        staged,
+        sha256: digests.sha256,
+        _claim: None,
+    })
 }
 
 enum Claim {

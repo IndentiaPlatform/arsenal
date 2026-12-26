@@ -24,6 +24,13 @@ use uuid::Uuid;
 /// gets the whole layer.
 pub(crate) const BLOB_RECEIVED_HEADER: &str = "x-artifact-keeper-blob-received";
 
+/// Cache offer on a missing blob and explicit acceptance on an empty PUT.
+pub(crate) const BLOB_CACHE_HEADER: &str = "x-arsenal-cached-blob-size";
+
+/// Opt-in to package cache reuse. Only a reply with the expected SHA-256
+/// acknowledges the cached bytes.
+pub(crate) const PACKAGE_CACHE_HEADER: &str = "x-arsenal-package-cache";
+
 /// Bytes read from storage per range request.
 const READ_PIECE_BYTES: u64 = 8 * 1024 * 1024;
 /// Range reads in flight for one object: the piece being sent and the next.
@@ -174,6 +181,13 @@ impl Progress {
             read_failure: Mutex::new(None),
             watch,
         })
+    }
+
+    /// An empty request starts directly in the peer's hash-and-store phase.
+    pub(crate) fn waiting_for_peer() -> Arc<Self> {
+        let progress = Self::new(None);
+        progress.body_sent.store(true, Ordering::Relaxed);
+        progress
     }
 
     /// The storage error that cut the body short, if one did. The connection
