@@ -7117,6 +7117,24 @@ async fn enforce_hosted_blob_scope(
 /// A miss may consult a *remote* repository, never another hosted repository
 /// in this process. The normal proxy owns upstream credentials, TLS, redirects,
 /// cache and offline policy. The client must be allowed to read BOTH repos.
+/// A deleted and recreated remote must not inherit the previous peer's trust.
+async fn pinned_remote(
+    state: &SharedState,
+    target: &str,
+    remote_id: Uuid,
+    name: &str,
+) -> Result<Option<OciRepoInfo>, Response> {
+    let image = format!("{target}/{name}");
+    let Some((repo, format)) = resolve_repo_inner_with(&state.db, &image, false).await? else {
+        return Ok(None);
+    };
+    if repo.id != remote_id || repo.repo_type != RepositoryType::Remote {
+        return Ok(None);
+    }
+    validate_oci_repository_format(&repo.key, &format)?;
+    Ok(Some(repo))
+}
+
 /// Only configured, authenticated reads may leave a hosted repository.
 async fn peer_on_miss(
     state: &SharedState,
@@ -7147,14 +7165,10 @@ async fn peer_on_miss(
             return Ok(None);
         }
     }
-    let image = format!("{target}/{}", source.image);
-    let Some((repo, format)) = resolve_repo_inner_with(&state.db, &image, false).await? else {
+    let Some(repo) = pinned_remote(state, &target, remote_id, &source.image).await? else {
         return Ok(None);
     };
-    if repo.id != remote_id || repo.repo_type != RepositoryType::Remote {
-        return Ok(None);
-    }
-    validate_oci_repository_format(&repo.key, &format)?;
+    let image = format!("{target}/{}", source.image);
     require_oci_repo_read_access(state, claims, &repo, &image).await?;
     if let Err(block) = proxy_helpers::evaluate_curation_lookup(
         &state.db,
@@ -13884,6 +13898,8 @@ fn is_valid_replication_reference(reference: &str, digest: &str) -> bool {
 }
 
 pub(super) mod mirror_check;
+mod peer_cache;
+use crate::services::peer_transfer::BLOB_CACHE_HEADER;
 
 /// Tell a replication peer whether this repository holds a blob, so it does
 /// not send a layer that is already here: `200` with the blob's size, or `404`
@@ -13899,7 +13915,7 @@ pub async fn replicated_oci_blob_held(
     Path((key, digest)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let (_auth, repo) = match authorize_oci_replication_write(&state, auth, &headers, &key).await {
+    let (auth, repo) = match authorize_oci_replication_write(&state, auth, &headers, &key).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -13915,7 +13931,7 @@ pub async fn replicated_oci_blob_held(
         Ok(row) => row,
         Err(e) => return oci_db_error(&e),
     };
-    let not_held = || oci_replication_stage::not_held(&state, repo.id, &digest);
+    let not_held = || peer_cache::not_held(&state, &auth, repo.id, &headers, &digest);
     let Some((size_bytes, storage_key, collecting)) = row else {
         return not_held().await;
     };
@@ -13994,7 +14010,7 @@ pub async fn replicate_oci_blob(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (_auth, repo) = match authorize_oci_replication_write(&state, auth, &headers, &key).await {
+    let (auth, repo) = match authorize_oci_replication_write(&state, auth, &headers, &key).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -14018,13 +14034,36 @@ pub async fn replicate_oci_blob(
         Ok(from) => from,
         Err(resp) => return resp,
     };
-    let body = body.into_data_stream();
-    let received = match oci_replication_stage::receive(&state, repo.id, &digest, from, body).await
-    {
-        Ok(received) => received,
-        Err(resp) => return resp,
+    let reuse = headers.contains_key(BLOB_CACHE_HEADER);
+    let received = if reuse {
+        if headers.contains_key(axum::http::header::CONTENT_RANGE)
+            || axum::body::to_bytes(body, 0).await.is_err()
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Some(received) = peer_cache::stage(&state, &auth, repo.id, &headers, &digest).await
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        received
+    } else {
+        match oci_replication_stage::receive(
+            &state,
+            repo.id,
+            &digest,
+            from,
+            body.into_data_stream(),
+        )
+        .await
+        {
+            Ok(received) => received,
+            Err(resp) => return resp,
+        }
     };
     if !digest.eq_ignore_ascii_case(&format!("sha256:{}", received.sha256)) {
+        if reuse {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         return oci_error(
             StatusCode::BAD_REQUEST,
             "DIGEST_INVALID",
@@ -14036,7 +14075,9 @@ pub async fn replicate_oci_blob(
     let storage_key = blob_storage_key(&digest);
     if let Err(e) = storage.put_file(&storage_key, received.staged.path()).await {
         // The bytes are good; the peer need not send them all again.
-        received.keep();
+        if !reuse {
+            received.keep();
+        }
         return oci_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -53987,6 +54028,243 @@ mod oci_push_replication_4790_tests {
             .await
             .unwrap();
         fx.teardown().await;
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    // Run the two OCI routers with independent registry histories and storage.
+    // Authentication at the HTTP boundary uses the fixture users.
+    async fn serve_peer(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn peer_pull_reuses_verified_layers_and_repairs_corrupt_cache() {
+        use crate::models::access_scope::AccessScope;
+        use crate::services::{proxy_cache_scope::ProxyCacheScope, proxy_service::ProxyService};
+        let Some(mut dst) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let pool = arsenal_store::PoolOptions::new()
+            .isolated(&Uuid::new_v4().to_string())
+            .connect(&crate::testing::require_db_url().unwrap())
+            .await
+            .unwrap();
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "docker").await;
+        arsenal_store::query("UPDATE repositories SET key=$1 WHERE id=$2")
+            .bind(&dst.repo_key)
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::grant_repo_access(&pool, repo_id, user_id).await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let src = tdh::Fixture {
+            pool,
+            user_id,
+            username,
+            repo_id,
+            repo_key: dst.repo_key.clone(),
+            storage_dir,
+            state,
+        };
+        let login = |fx: &tdh::Fixture| {
+            let service = AuthService::new(fx.pool.clone(), Arc::new(fx.state.config.clone()));
+            let (id, name) = (fx.user_id, fx.username.clone());
+            async move {
+                let (token, _) = service
+                    .generate_api_token(id, "peer-pull", vec!["*".into()], None)
+                    .await
+                    .unwrap();
+                auth_header(&name, &token)
+            }
+        };
+        let auth = login(&src).await;
+        let peer = tdh::subscribe_push_peer(&src.pool, src.repo_id, "early-pull").await;
+        let push = |data| push_blob_v2(&src.state, &src.repo_key, &auth, data);
+        let layer = vec![0x42; 1024 * 1024];
+        let repair = b"repair this layer";
+        let config = push(b"{}").await;
+        let good = push(&layer).await;
+        let bad = push(repair).await;
+        let manifest = make_image_manifest(
+            &config,
+            2,
+            &[&good, &bad],
+            &[layer.len() as i64, repair.len() as i64],
+        );
+        let (status, msg) =
+            push_manifest_v2(&src.state, &src.repo_key, &auth, "v1", manifest.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{msg}");
+
+        let upstream = Router::new()
+            .nest("/v2", router(None))
+            .with_state(src.state.clone())
+            .layer(axum::middleware::from_fn(
+                move |mut req: Request<Body>, next: axum::middleware::Next| {
+                    req.headers_mut()
+                        .insert("authorization", auth.parse().unwrap());
+                    async move { next.run(req).await }
+                },
+            ));
+        let (url, server) = serve_peer(upstream).await;
+        let (rid, remote, tmp) = tdh::create_repo(&dst.pool, "remote", "docker").await;
+        arsenal_store::query("UPDATE repositories SET upstream_url=$1 WHERE id=$2")
+            .bind(url)
+            .bind(rid)
+            .execute(&dst.pool)
+            .await
+            .unwrap();
+        tdh::grant_repo_admin(&dst.pool, rid, dst.user_id).await;
+        let proxy = tdh::build_proxy_service_with_fs(dst.pool.clone(), tmp.to_str().unwrap());
+        dst.state = tdh::build_state_with_proxy(
+            dst.pool.clone(),
+            dst.storage_dir.to_str().unwrap(),
+            proxy.clone(),
+        );
+        let key = format!("docker.route.{}", dst.repo_id);
+        let value = serde_json::json!({"usePath":true,"fallback":format!("{remote}/{}",src.repo_key),"remoteId":rid});
+        arsenal_store::query("INSERT INTO system_settings(key,value) VALUES ($1,$2)")
+            .bind(&key)
+            .bind(value)
+            .execute(&dst.pool)
+            .await
+            .unwrap();
+        let auth = login(&dst).await;
+        let get = |resource: String| {
+            let req = Request::builder()
+                .uri(format!("/{}/myimage/{resource}", dst.repo_key))
+                .header("Authorization", &auth)
+                .body(Body::empty())
+                .unwrap();
+            tdh::send(router(None).with_state(dst.state.clone()), req)
+        };
+        let pull = || async {
+            for (resource, expected) in [
+                ("manifests/v1".to_string(), manifest.as_bytes()),
+                (format!("blobs/{good}"), layer.as_slice()),
+                (format!("blobs/{bad}"), repair.as_slice()),
+            ] {
+                let (status, bytes) = get(resource.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{resource}: {bytes:?}");
+                assert_eq!(compute_sha256(&bytes), compute_sha256(expected));
+            }
+        };
+        pull().await;
+        server.abort();
+        let writer = || tdh::make_auth(dst.user_id, &dst.username);
+        let head = |auth| {
+            replicated_oci_blob_held(
+                State(dst.state.clone()),
+                Extension(Some(auth)),
+                Path((dst.repo_key.clone(), good.clone())),
+                replication_headers(&[("x-oci-image", "myimage")]),
+            )
+        };
+        let offer = head(writer()).await;
+        assert_eq!(offer.status(), StatusCode::NOT_FOUND);
+        assert_eq!(offer.headers()[BLOB_CACHE_HEADER], layer.len().to_string());
+        let mut restricted = writer();
+        restricted.allowed_repo_ids = AccessScope::Restricted(vec![dst.repo_id]);
+        let hidden = head(restricted).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(!hidden.headers().contains_key(BLOB_CACHE_HEADER));
+        let mut write_only = writer();
+        write_only.scopes = Some(vec!["write:artifacts".into()]);
+        let denied = replicate_blob_as(
+            &dst,
+            write_only,
+            replication_headers(&[
+                ("x-oci-image", "myimage"),
+                (BLOB_CACHE_HEADER, &layer.len().to_string()),
+            ]),
+            &good,
+            b"",
+        )
+        .await;
+        assert_eq!(denied, StatusCode::NOT_FOUND);
+        assert_eq!(head(writer()).await.status(), StatusCode::NOT_FOUND);
+        let path = |d: &str| upstream_blob_path(&format!("{}/myimage", src.repo_key), d);
+        let cached =
+            ProxyService::cache_storage_key(&ProxyCacheScope::unscoped(), &remote, &path(&bad))
+                .unwrap();
+        let cache = proxy.cache_storage_backend();
+        assert_eq!(cache.get(&cached).await.unwrap().as_ref(), repair);
+        cache
+            .put(&cached, Bytes::from(vec![0; repair.len()]))
+            .await
+            .unwrap();
+
+        // Leave an interrupted upload too. A bad local copy must neither
+        // overwrite that prefix nor prevent continuing the transfer.
+        let cut = Body::from_stream(futures::stream::iter([
+            Ok(Bytes::copy_from_slice(&repair[..3])),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]));
+        let broken = replicate_oci_blob(
+            State(dst.state.clone()),
+            Extension(Some(writer())),
+            Path((dst.repo_key.clone(), bad.clone())),
+            replication_headers(&[]),
+            cut,
+        )
+        .await;
+        assert!(!broken.status().is_success());
+        let transferred = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = transferred.clone();
+        let receiver = Router::new()
+            .nest(
+                "/api/v1/repositories",
+                crate::api::handlers::repositories::router(),
+            )
+            .layer(Extension(Some(writer())))
+            .layer(axum::middleware::from_fn(
+                move |req: Request<Body>, next: axum::middleware::Next| {
+                    let counter = counter.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                        counter.fetch_add(bytes.len(), Ordering::Relaxed);
+                        next.run(Request::from_parts(parts, Body::from(bytes)))
+                            .await
+                    }
+                },
+            ))
+            .with_state(dst.state.clone());
+        let (endpoint, receiving) = serve_peer(receiver).await;
+        let bytes =
+            crate::services::sync_worker::deliver_test_artifact(&src.pool, peer, &endpoint).await;
+        receiving.abort();
+        // Just the manifest, the uncached config and the missing suffix.
+        assert_eq!(bytes, (manifest.len() + 2 + repair.len() - 3) as i64);
+        assert_eq!(transferred.load(Ordering::Relaxed) as i64, bytes);
+        assert_eq!(head(writer()).await.status(), StatusCode::OK);
+        for digest in [&good, &bad] {
+            proxy
+                .invalidate_cache_by_key(&remote, &path(digest))
+                .await
+                .unwrap();
+            assert!(proxy
+                .fresh_cached_size(&remote, &path(digest))
+                .await
+                .is_none());
+        }
+        arsenal_store::query("DELETE FROM system_settings WHERE key=$1")
+            .bind(&key)
+            .execute(&dst.pool)
+            .await
+            .unwrap();
+        pull().await;
+
+        tdh::delete_push_peer(&src.pool, peer).await;
+        cleanup_oci_rows(&src).await;
+        cleanup_oci_rows(&dst).await;
+        tdh::cleanup(&dst.pool, rid, dst.user_id).await;
+        src.teardown().await;
+        dst.teardown().await;
         let _ = std::fs::remove_dir_all(tmp);
     }
 

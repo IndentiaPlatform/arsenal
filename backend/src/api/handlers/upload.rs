@@ -29,6 +29,8 @@ use crate::services::repository_service::RepositoryService;
 use crate::services::upload_service::{self, UploadError, UploadService};
 
 pub(crate) mod format_finalize;
+mod peer_cache;
+use crate::services::peer_transfer::PACKAGE_CACHE_HEADER;
 use format_finalize::{FinalizeInput, FinalizeSource};
 
 // ---------------------------------------------------------------------------
@@ -38,6 +40,7 @@ use format_finalize::{FinalizeInput, FinalizeSource};
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/", post(create_session))
+        .route("/from-cache/{key}", post(peer_cache::direct))
         .route(
             "/{session_id}",
             patch(upload_chunk).get(get_session_status).delete(cancel),
@@ -357,7 +360,20 @@ async fn create_session(
         expires_at: session.expires_at.to_rfc3339(),
     };
 
-    Ok((StatusCode::CREATED, Json(resp)).into_response())
+    let mut response = (StatusCode::CREATED, Json(resp)).into_response();
+    if is_replication
+        && headers.contains_key(PACKAGE_CACHE_HEADER)
+        && peer_cache::fill(&state, &auth, &repo_record, &session)
+            .await
+            .is_some()
+    {
+        if let Ok(checksum) = session.checksum_sha256.parse() {
+            response
+                .headers_mut()
+                .insert(PACKAGE_CACHE_HEADER, checksum);
+        }
+    }
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
