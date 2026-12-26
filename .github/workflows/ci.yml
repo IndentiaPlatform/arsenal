@@ -1961,7 +1961,7 @@ jobs:
     # Cap wall-clock so a hung mock HTTP server (Python BaseHTTPRequestHandler
     # blocking in serve_forever) cannot pin a Tier 1 required check for the
     # 6h GitHub default. Allow time for the full suite on shared runners.
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       # `fetch-depth: 0` for the CHANGELOG-placement gate below (#3797): it
       # compares the bullets this branch ADDS against
