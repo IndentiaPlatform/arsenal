@@ -13,7 +13,8 @@
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
 use crate::services::peer_transfer::{
-    object_body, pacer_for, send_watched, sole_sender, Progress, BLOB_RECEIVED_HEADER,
+    object_body, pacer_for, send_watched, sole_sender, Progress, BLOB_CACHE_HEADER,
+    BLOB_RECEIVED_HEADER, PACKAGE_CACHE_HEADER,
 };
 use crate::services::transfer_board::{self, Direction, Subject, Watch, TRANSFER_HEADER};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
@@ -1516,6 +1517,28 @@ async fn execute_transfer(
         .await;
     }
 
+    // The Maven plugin-prefix document has its own PUT and storage layout.
+    if !is_maven_plugin_prefix_metadata_task(task)
+        && task.artifact_size > 0
+        && task.checksum_sha256.len() == 64
+    {
+        let url = format!(
+            "{}/api/v1/uploads/from-cache/{}",
+            peer_endpoint.trim_end_matches('/'),
+            encode_artifact_path(&task.repository_key)
+        );
+        let request = replication_put_headers(task, peer_api_key)
+            .into_iter()
+            .fold(client.post(url), |req, (k, v)| req.header(k, v))
+            .header(PACKAGE_CACHE_HEADER, task.artifact_size.to_string());
+        if let Ok(reply) = request.send().await {
+            if reply.status() == reqwest::StatusCode::CREATED && cache_confirmed(&reply, task) {
+                handle_transfer_success(db, task, 0).await;
+                return Ok(());
+            }
+        }
+    }
+
     // Fast path for small artifacts: read entire file and PUT it to the same
     // artifact path on the remote peer. POST /artifacts is the multipart upload
     // endpoint.
@@ -1998,6 +2021,38 @@ const RESUME_PAUSE: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
+/// Drive the same claim, transfer plan, HTTP requests and accounting as the
+/// background worker, after a test client has finished its early pull.
+#[cfg(all(test, ak_test_shard = "handlers-1"))]
+pub(crate) async fn deliver_test_artifact(db: &StorePool, peer_id: Uuid, endpoint: &str) -> i64 {
+    let claimed = claim_pending_sync_tasks(db, peer_id, 1, 1, 3, "peer-test", 60.0)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    let registry = Arc::new(StorageRegistry::new(
+        std::collections::HashMap::new(),
+        "filesystem".to_string(),
+    ));
+    execute_transfer(
+        db,
+        &reqwest::Client::new(),
+        registry,
+        &claimed[0],
+        endpoint,
+        "peer-test",
+        SyncRetryPolicy::from_env(),
+    )
+    .await
+    .unwrap();
+    arsenal_store::query_scalar(
+        "SELECT bytes_transferred FROM sync_tasks WHERE id=$1 AND status='completed'",
+    )
+    .bind(claimed[0].id)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 impl OciPeerRoute<'_> {
     fn request(
         &self,
@@ -2050,7 +2105,7 @@ impl OciPeerRoute<'_> {
         // Where the try that broke off began, and why it did.
         let mut broken: Option<(u64, String)> = None;
         loop {
-            let received = match self.peer_blob(&url, item.size).await {
+            let received = match self.peer_blob(db, &url, item).await {
                 PeerBlob::Held => return Ok(sent),
                 PeerBlob::Unavailable => {
                     return Err(("OCI blob check unavailable".to_string(), FailureScope::Peer));
@@ -2123,16 +2178,14 @@ impl OciPeerRoute<'_> {
     /// Whether the peer reports holding this blob, with the size recorded
     /// here, or else how much of it. An old peer may answer `405`; a replay
     /// is harmless. A scheduled check backs off on transport or server errors.
-    async fn peer_blob(&self, url: &str, size: Option<i64>) -> PeerBlob {
-        let response = self
-            .request(
-                reqwest::Method::HEAD,
-                url,
-                oci_blob_replication_headers(self.peer_api_key),
-            )
-            .send()
-            .await;
+    async fn peer_blob(&self, db: &StorePool, url: &str, item: &OciTransferItem) -> PeerBlob {
         let checking = self.task.priority == oci_mirror::CHECK_PRIORITY;
+        let size = item.size.and_then(|size| u64::try_from(size).ok());
+        let request = |method| {
+            self.request(method, url, oci_blob_replication_headers(self.peer_api_key))
+                .header("x-oci-image", self.image)
+        };
+        let response = request(reqwest::Method::HEAD).send().await;
         let Ok(response) = response else {
             return if checking {
                 PeerBlob::Unavailable
@@ -2148,13 +2201,42 @@ impl OciPeerRoute<'_> {
                 .and_then(|v| v.parse::<u64>().ok())
         };
         match response.status() {
-            reqwest::StatusCode::OK
-                if size
-                    .is_some_and(|size| number("content-length") == u64::try_from(size).ok()) =>
-            {
+            reqwest::StatusCode::OK if size.is_some() && number("content-length") == size => {
                 PeerBlob::Held
             }
             reqwest::StatusCode::NOT_FOUND => {
+                // A missing hosted blob may already be in the local peer cache.
+                // Only an explicit commit with the right digest counts as held.
+                if let Some(bytes) = number(BLOB_CACHE_HEADER).filter(|n| Some(*n) == size) {
+                    let commit = request(reqwest::Method::PUT)
+                        .header(BLOB_CACHE_HEADER, bytes)
+                        .header(reqwest::header::CONTENT_LENGTH, 0);
+                    // Hashing and storing a large local copy can take as long
+                    // as finishing an upload. Renew the task claim meanwhile.
+                    let ttl = sync_task_claim_ttl_secs();
+                    let result = send_watched(
+                        commit,
+                        &Progress::waiting_for_peer(),
+                        Duration::from_secs((ttl / 3).clamp(1, 60)),
+                        || extend_sync_task_claim(db, self.task, ttl as f64),
+                    )
+                    .await;
+                    match result {
+                        Ok(r)
+                            if r.status() == reqwest::StatusCode::CREATED
+                                && r.headers()
+                                    .get("docker-content-digest")
+                                    .and_then(|v| v.to_str().ok())
+                                    == Some(item.digest.as_str()) =>
+                        {
+                            return PeerBlob::Held
+                        }
+                        // The entry changed or failed verification. Resume the
+                        // original upload at the offset returned by HEAD.
+                        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
+                        _ => return PeerBlob::Unavailable,
+                    }
+                }
                 PeerBlob::Received(number(BLOB_RECEIVED_HEADER).unwrap_or(0))
             }
             reqwest::StatusCode::OK | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
@@ -2320,6 +2402,15 @@ fn oci_manifest_replication_headers(
     ]
 }
 
+fn cache_confirmed(response: &reqwest::Response, task: &TaskRow) -> bool {
+    task.checksum_sha256.len() == 64
+        && response
+            .headers()
+            .get(PACKAGE_CACHE_HEADER)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case(&task.checksum_sha256))
+}
+
 /// Execute a chunked upload for a large replicated artifact.
 ///
 /// Instead of reading the entire artifact into memory and sending it in one
@@ -2352,14 +2443,21 @@ async fn execute_chunked_transfer(
     let init_url = build_chunked_upload_session_url(peer_endpoint);
     let init_body = build_chunked_upload_session_body(task, chunk_size);
 
-    let init_response = match client
+    let init_request = client
         .post(&init_url)
+        .header(PACKAGE_CACHE_HEADER, "try")
         .header("Authorization", format!("Bearer {}", peer_api_key))
         .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
         .header("Content-Type", "application/json")
-        .json(&init_body)
-        .send()
-        .await
+        .json(&init_body);
+    let ttl = sync_task_claim_ttl_secs();
+    let init_response = match send_watched(
+        init_request,
+        &Progress::waiting_for_peer(),
+        Duration::from_secs((ttl / 3).clamp(1, 60)),
+        || extend_sync_task_claim(db, task, ttl as f64),
+    )
+    .await
     {
         Ok(response) => response,
         Err(e) => {
@@ -2382,6 +2480,7 @@ async fn execute_chunked_transfer(
         return Err(msg);
     }
 
+    let filled = cache_confirmed(&init_response, task);
     let session: serde_json::Value = match init_response.json().await {
         Ok(session) => session,
         Err(e) => {
@@ -2403,7 +2502,11 @@ async fn execute_chunked_transfer(
     // 2. Upload chunks one at a time. Each chunk is read through the
     // repository's storage backend using `get_range`; for S3 this is a
     // true HTTP Range GET rather than a full-object re-download.
-    let chunk_ranges = compute_chunk_ranges(task.artifact_size, chunk_size);
+    let chunk_ranges = if filled {
+        Vec::new()
+    } else {
+        compute_chunk_ranges(task.artifact_size, chunk_size)
+    };
     let mut bytes_transferred: i64 = 0;
     let subject = file_subject(task);
     let describes = transfer_board::describe(&subject);
