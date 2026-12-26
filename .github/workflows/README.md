@@ -1,7 +1,5 @@
 # Workflows
 
-Actions is currently disabled for this repository, so none of these run yet.
-
 ## Still coupled to the upstream project
 
 Seven workflows reach for repositories of the Artifact Keeper project, which
@@ -45,11 +43,6 @@ coupling is listed here rather than hidden in a rename.
 
 - The cosign identity regexes and the `github.repository` conditions name
   `IndentiaPlatform/arsenal`.
-- The `ghcr.io/artifact-keeper/ci-mirror/*` images are their public upstreams
-  (`alpine`, `python`, `node`, `rust`, `minio/mc`, `minio/minio`).
-- Not yet decoupled: the scanner adapter's trivy stage still pins
-  `ghcr.io/artifact-keeper/trivy` (v0.76.0-r5) by digest. That image carries
-  dependency patches no upstream Trivy release has, and the digest exists only
-  there: renaming it to `aquasecurity/trivy` left a `FROM` nothing could pull.
-  Replacing it needs our own rebuild under `ghcr.io/indentiaplatform/`.
+- The scanner adapter builds Trivy from a pinned upstream commit with the
+  dependency patches recorded in `docker/Dockerfile.scanner-adapter`.
 - `ghcr.io/indentiaplatform/arsenal-*` is where this project's own images go.

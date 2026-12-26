@@ -436,7 +436,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG GRYPE_VERSION=0.121.3
 ARG GRYPE_COMMIT=cd1f23eb50dfb52647090158f453c7359172591f
-ARG GO_MIN_PATCH=1.27.3
+ARG GO_MIN_PATCH=1.27.5
 # No declared divergences from upstream grype at this tag: the x/net and
 # go-jose overrides were retired by the v0.121.3 bump (#5565); see their
 # tombstones below the clone.
@@ -664,7 +664,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG BUILDKIT_VERSION=0.33.1
 ARG BUILDKIT_COMMIT=8c91502cf280bd70a0c50912ce251c46a8881d9f
-ARG GO_MIN_PATCH=1.27.3
+ARG GO_MIN_PATCH=1.27.5
 # The one declared divergence from upstream buildkit at this tag.
 ARG XNET_FROM=v0.58.0
 ARG XNET_TO=v0.62.0
