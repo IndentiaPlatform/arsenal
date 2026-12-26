@@ -191,7 +191,7 @@ bytes = "1.9"
 clap = { version = "4.5", features = ["derive", "env"] }
 
 # WASM runtime
-wasmtime = { version = "36.0.25", features = ["component-model", "async"] }
+wasmtime = { version = "42.0.2", features = ["component-model", "async"] }
 wasmtime-wasi = "36.0.25"
 
 # Git operations
