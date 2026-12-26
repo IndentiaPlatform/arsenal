@@ -6730,9 +6730,12 @@ mod tests {
     #[test]
     fn registry_schema_carries_maven_package_versions() {
         let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
-        for required in ["maven_package_versions", "version"] {
-            assert!(ddl.contains(required), "missing {required}");
-        }
+        let (_, versions) = ddl
+            .split_once("CREATE TABLE \"package_versions\" (")
+            .expect("catalog version table");
+        let (versions, _) = versions.split_once("\n);").expect("end of version table");
+        assert!(versions.contains("\"version\" TEXT NOT NULL"));
+        assert!(versions.contains("UNIQUE (package_id, version)"));
     }
 
     /// #3411: the generic upload API must still emit `artifact.uploaded`

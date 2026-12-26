@@ -4338,9 +4338,18 @@ mod tests {
     #[test]
     fn ci_accounts_have_mappings() {
         let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
-        for required in ["ci_oidc", "service_account_id"] {
-            assert!(ddl.contains(required), "missing {required}");
-        }
+        let (_, mappings) = ddl
+            .split_once("CREATE TABLE \"ci_oidc_identity_mappings\" (")
+            .expect("CI mapping table");
+        let (mappings, _) = mappings.split_once("\n);").expect("end of mapping table");
+        assert!(mappings.contains("FOREIGN KEY (provider_id) REFERENCES ci_oidc_providers(id)"));
+
+        // The account's external identity key encodes the provider and mapping IDs.
+        let (_, users) = ddl
+            .split_once("CREATE TABLE \"users\" (")
+            .expect("user table");
+        let (users, _) = users.split_once("\n);").expect("end of user table");
+        assert!(users.contains("\"external_id\" TEXT"));
     }
 
     fn unsigned_jwt(claims: serde_json::Value) -> String {

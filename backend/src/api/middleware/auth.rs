@@ -13205,6 +13205,7 @@ mod tests {
         let private_get = probe(&state, Method::GET, &key_c, &bearer).await;
         let private_head = probe(&state, Method::HEAD, &key_c, &bearer).await;
         let missing_get = probe(&state, Method::GET, &key_missing, &bearer).await;
+        let missing_head = probe(&state, Method::HEAD, &key_missing, &bearer).await;
         let private_put = probe(&state, Method::PUT, &key_c, &bearer).await;
         let missing_put = probe(&state, Method::PUT, &key_missing, &bearer).await;
 
@@ -13258,8 +13259,13 @@ mod tests {
              repository exists"
         );
         assert_eq!(
-            private_head, missing_get,
-            "#3717: HEAD is a read (`action_for_method`) and must take the same answer"
+            missing_head,
+            (StatusCode::NOT_FOUND, String::new()),
+            "a missing repository answers HEAD with 404 and no body"
+        );
+        assert_eq!(
+            private_head, missing_head,
+            "#3717: HEAD must give the same response for private and missing repositories"
         );
 
         // The `non_mutating_post` routes take the read shape too.
