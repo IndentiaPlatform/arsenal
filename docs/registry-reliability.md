@@ -18,6 +18,22 @@ Create `site-a-proxy` as a remote Docker repository whose upstream is the other 
 
 Only authenticated users with access to both repositories can use the fallback. It fetches missing manifests and blobs via the existing remote proxy. Configure one direction. Preserve the `X-Arsenal-Registry-Hop` header so a peer will not delegate the same miss again. A local manifest deletion takes precedence. An existing tag can name an older version during replication. Deploy by digest or unique commit tag. A remote fetch does not certify replication or replace the local signature policy. Publish the required signatures at the consuming site.
 
+### Reuse an early pull during OCI replication
+
+Both sites must support cache reuse. On the receiving site the replication credential needs write access to the hosted repository and read access to its configured fallback, including the corresponding artifact scopes. Restrict access to those repositories. A credential without fallback access continues to use normal blob transfers.
+
+When a layer or image configuration is missing locally, the receiver can offer a fresh cached copy for that exact image and digest. The sender checks the offered size and requests a local copy with an empty PUT. The receiver checks access again, streams the bytes through upload staging, verifies size and SHA-256, applies the hosted quota and commits an independent object before acknowledging the digest. The manifest still follows the blobs. Cache eviction after that commit is safe. Allow space for local staging and the hosted copy.
+
+If the entry expires, disappears or fails verification, the sender resumes from any previously uploaded prefix. An older peer uses the ordinary transfer path. To verify reuse, pull a layer before delivery on a test repository, compare the transfer's byte count with the manifest and uncached objects, then disable fallback and pull by digest again.
+
+### Reuse package downloads
+
+On the receiving site, create a virtual repository that lists the local hosted repository first and the publishing site's remote proxy second. Point package clients at the virtual repository. Replication still targets the hosted repository. The publishing and receiving sites keep independent databases.
+
+For example, a download of `releases/agent.zip` through the virtual repository can fill the remote cache while the hosted copy is pending. Replication can reuse it when the remote has the same package format, exact path, size and SHA-256. The receiving peer credential must be a trusted replication identity with write access to the destination and read access to that remote. Existing origin, quarantine and scan checks still apply. The receiver checks at most eight remote members across the destination's virtual repositories. An encoded response, a remote with curation enabled, or a format that stores the download under a different cache key takes the ordinary upload path.
+
+Small files use a separate cache request before the ordinary PUT. Large files and records with package metadata can fill the existing upload session locally. The sender still finalizes that session. Maven plugin-prefix metadata retains its specialist upload route. The transfer byte count measures file payload and excludes HTTP headers and control messages. A successful local copy still needs space for staging and hosted storage.
+
 ## Replication and recovery
 
 Open **Administration → Monitoring → Transfers → Servers and replication subscriptions**. Register the receiving Arsenal server and configure peer authentication. Select a hosted repository. Choose **New uploads** for event delivery or **Uploads and scheduled catch-up** for additional reconciliation. Keep the saved path filters in mind. Use **Queue missing files** for an initial pass. Disabled subscriptions retain their filters.

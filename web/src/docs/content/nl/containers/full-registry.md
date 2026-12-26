@@ -27,6 +27,10 @@ Open [Overdrachten](/admin/monitoring/transfers) en vouw **Servers en replicatie
 
 Maak voor direct ophalen op de ontvangende locatie een remote Docker-repository die naar de publicerende registry verwijst. Vul in de routering van de lokale doelrepository de remote sleutel en de bronnaamruimte in, bijvoorbeeld `publisher-proxy/docker-hosted`. De gebruiker heeft leesrechten op beide repositories nodig. Configureer dit in één richting. Alleen bij ontbrekende inhoud vraagt Arsenal de andere locatie om het image. Gebruik een digest als tags kunnen veranderen. Een lokale verwijdering van een manifest blijft leidend.
 
+Is een pull eerder klaar dan de replicatie? Dan kan Arsenal lagen en imageconfiguraties uit de geldige proxycache hergebruiken. Beide locaties moeten dit ondersteunen. Geef het replicatieaccount schrijfrechten op de lokale doelrepository en leesrechten op de ingestelde remote. Arsenal controleert de grootte en SHA-256 en slaat een zelfstandige kopie op. Daarna kun je de proxycache legen. Ontbreekt een geldige kopie, dan verstuurt de bron de ontbrekende bytes alsnog.
+
+Voor packagebestanden zet je in een virtuele repository de lokale doelrepository op de eerste plaats en de remote van de publicerende locatie op de tweede. Download via de virtuele repository en repliceer naar de lokale doelrepository. Een vertrouwd replicatieaccount met leesrechten op de remote kan een geldige cachekopie hergebruiken als formaat, pad, grootte en SHA-256 overeenkomen. Arsenal slaat ook de pakketmetadata op. Bij een ontbrekende of ongeldige kopie volgt de gewone overdracht.
+
 Gebruik bestandsreplicatie voor gewone packages. Verwijderen en eigenschappen kopiëren werken alleen tussen lokale repositories op dezelfde instance. Een upload die aan de filters voldoet kan een overdracht starten. Plan daarnaast periodieke controles in.
 
 ## Onderhoud
