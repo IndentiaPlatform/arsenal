@@ -71,7 +71,7 @@ pub(in crate::compat::harbor) async fn labels(
         })
         .filter(|v| {
             filters.iter().all(|(k, f, fuzzy)| match *k {
-                "project_id" => v[*k].to_string() == *f,
+                "project_id" => f.parse::<i64>().is_ok_and(|project_id| v[*k] == project_id),
                 _ => matches(v[*k].as_str().unwrap_or_default(), f, *fuzzy),
             })
         })
