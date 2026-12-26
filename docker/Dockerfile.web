@@ -7,7 +7,7 @@
 #
 #   docker build -f docker/Dockerfile.web -t arsenal-web .
 
-FROM docker.io/library/node:22-alpine AS build
+FROM docker.io/library/node:26-alpine AS build
 WORKDIR /src
 RUN corepack enable
 # vite.config.ts reads the product version from the workspace manifest.
