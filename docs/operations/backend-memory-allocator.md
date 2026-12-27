@@ -21,18 +21,20 @@ backend's RSS rise with each burst of CI downloads and not come back down:
 file-backed pages, and the process had a normal thread count (35). Requests
 were overwhelmingly `/maven/:repo_key/*path`. The container limit was 4 GiB.
 
-## Why this is the allocator, not an unbounded cache
+## Separating live buffers from freed memory
 
-The Maven proxy path streams bodies; it does not accumulate them per request.
+The Maven proxy path streams bodies.
 A download writes through a bounded tee (64 chunks of at most 64 KiB) to the
 proxy cache, buffered metadata draws on `AK_PROXY_METADATA_BUDGET_BYTES`
 (default 1 GiB), and small stored bodies checked before they are served draw
 on `AK_SERVE_VERIFY_BUFFER_BUDGET_BYTES` (default 256 MiB). Those budgets
-bound in-flight bytes, and the metadata/verdict caches have size and TTL
-caps — see [overload and load shedding](load-shedding.md).
+bound in-flight bytes. The local npm metadata cache also limits stored
+response bodies to 256 MiB across at most 8,192 variants. It evicts the
+oldest variants first. A larger response can still be served without keeping
+it in this cache. Shared Redis storage has its own limits. See
+[overload and load shedding](load-shedding.md).
 
-What they do not bound is what the C library does with freed memory. The
-published image is UBI 9, so it uses glibc's `malloc`. glibc serves each
+In a system-allocator build on UBI 9, glibc serves each
 thread from an arena and keeps freed chunks in that arena for reuse instead of
 returning them to the kernel. A burst hands multi-megabyte download buffers to
 many request threads; when the burst ends, every arena still holds its share.
@@ -41,13 +43,18 @@ Over thousands of requests the resident high-water mark climbs even though no
 single allocation is retained. Idle time does not shrink it because glibc has
 no background decay.
 
-jemalloc (`tikv-jemallocator`) uses its own arenas and *decays*: dirty pages
-are returned with `madvise` after `dirty_decay_ms` (10 s by default), and
-`muzzy_decay_ms` is 0, so they are released outright rather than parked as
-muzzy pages. Background threads are off by default, so the purge runs on the
-backend's own allocation activity; an idle backend still allocates often
-enough for it to run. The resident set therefore follows the working set
-instead of the historical high-water mark.
+The Linux backend image uses jemalloc. A background thread reclaims unused
+pages during idle periods. The image sets a one-second dirty page decay
+interval and releases purged pages immediately. Reusing the pages later can
+incur additional page faults. Check pull latency under sustained traffic
+alongside idle RSS.
+
+To use the same settings for a standalone Linux binary built with the
+`jemalloc` feature, set this environment variable before starting Arsenal.
+
+```sh
+export _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
+```
 
 ## What the shipped image does
 
@@ -113,6 +120,33 @@ parallelism on many-core hosts for a smaller resident set. It is a mitigation,
 not a guarantee: a single arena can still fragment, and workloads that
 allocate very large temporary buffers need the same headroom they did before.
 Setting it on the jemalloc image has no effect.
+
+## Sharing memory with a database
+
+When both services share one container, the database may size its cache
+from the entire container limit. Check the effective cache capacity in
+the database startup log as well as each process's resident memory. A
+cache capacity describes a potential allocation. The resident set also
+includes indexes, writes in progress and temporary buffers.
+
+For older IndentiaDB deployments that log `surrealdb::core::kvs::surrealkv`
+at startup, this is a starting point for a registry that also holds its
+current projection in Arsenal. Set these values on the **database** service.
+The bundled Community Edition uses a different engine.
+
+```ini
+[Service]
+Environment=SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY=536870912
+Environment=SURREAL_SURREALKV_MAX_MEMTABLE_SIZE=134217728
+```
+
+After restarting one site, verify the reported block cache capacity
+(512 MiB) and maximum memtable size (128 MiB). Wait for `/readyz` and
+check an authenticated package read before rolling the next site.
+Smaller buffers can increase disk reads and flush frequency. Compare
+latency, disk writes, major faults and memory pressure through a full
+build and replication cycle before reducing the container limit.
+Keep database files and write-ahead logs under database control.
 
 ## Sizing and alerting
 

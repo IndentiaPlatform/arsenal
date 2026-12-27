@@ -9,7 +9,7 @@
 //!   on. Unset, zero, negative or not a number leaves it off, which is the
 //!   default: nothing is deleted unless a period was explicitly configured.
 //! - Rows whose `downloaded_at` is older than the period are deleted in
-//!   batches of [`DOWNLOAD_STATS_RETENTION_BATCH_SIZE`], one short transaction
+//!   batches of [`DOWNLOAD_STATS_RETENTION_BATCH_SIZE`], one short statement
 //!   each, so a large backlog never holds one long transaction or lock.
 //! - It runs every `DOWNLOAD_STATS_RETENTION_INTERVAL_SECS` (default one hour,
 //!   at least [`MIN_INTERVAL_SECS`]), on one replica at a time (scheduler
@@ -50,23 +50,15 @@ pub const DOWNLOAD_STATS_RETENTION_BATCH_SIZE: i64 = 5000;
 /// an `n` near `i32::MAX`, which would fail every pass.
 pub const MAX_RETENTION_DAYS: i32 = 365_000;
 
-/// Each batch selects the oldest matching ids from the time index and
-/// deletes those rows by primary key in the same registry transaction.
-const RETAINED_TABLES: [(&str, &str, &str); 2] = [
-    (
-        "download_statistics",
-        "SELECT id FROM download_statistics \
-         WHERE downloaded_at < NOW() - make_interval(days => $1) \
-         ORDER BY downloaded_at LIMIT $2",
-        "DELETE FROM download_statistics WHERE id = ANY($1)",
-    ),
-    (
-        "proxy_download_statistics",
-        "SELECT id FROM proxy_download_statistics \
-         WHERE downloaded_at < NOW() - make_interval(days => $1) \
-         ORDER BY downloaded_at LIMIT $2",
-        "DELETE FROM proxy_download_statistics WHERE id = ANY($1)",
-    ),
+/// Page summaries select candidates outside the writer. Recheck their age in
+/// the write transaction in case a row changed after selection.
+const HOSTED_BATCH: &str =
+    "DELETE FROM download_statistics WHERE id = ANY($1) AND downloaded_at < $2";
+const PROXY_BATCH: &str =
+    "DELETE FROM proxy_download_statistics WHERE id = ANY($1) AND downloaded_at < $2";
+const RETAINED_TABLES: [(&str, &str); 2] = [
+    ("download_statistics", HOSTED_BATCH),
+    ("proxy_download_statistics", PROXY_BATCH),
 ];
 
 /// The retention period an environment value configures: `Some(days)` for a
@@ -107,7 +99,7 @@ pub struct DownloadStatsRetentionReport {
     /// Rows deleted from `proxy_download_statistics`.
     pub proxy_rows_deleted: u64,
     pub batches: u32,
-    /// The pass stopped early because the scheduler lease was lost.
+    /// The scheduler lost its lease or foreground operations need the pool.
     pub interrupted: bool,
 }
 
@@ -128,48 +120,48 @@ pub async fn apply_retention(
     let Some(days) = report.retention_days else {
         return Ok(report);
     };
-    let batch_size = batch_size.max(1);
-    for (table, select, delete) in RETAINED_TABLES {
+    let batch_size = batch_size.clamp(1, DOWNLOAD_STATS_RETENTION_BATCH_SIZE) as usize;
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::days(i64::from(days.min(MAX_RETENTION_DAYS)));
+    let interrupted = || lost.is_some_and(CancellationToken::is_cancelled) || db.under_pressure();
+    for (table, sql) in RETAINED_TABLES {
         loop {
-            if lost.is_some_and(CancellationToken::is_cancelled) {
+            if interrupted() {
                 report.interrupted = true;
                 return Ok(report);
             }
-            // The registry would re-run a DELETE subquery for every candidate row.
-            let mut tx = db
-                .begin()
+            let (ids, examined) = db
+                .expired_downloads(table == "proxy_download_statistics", cutoff, batch_size)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-            let ids: Vec<uuid::Uuid> = arsenal_store::query_scalar(select)
-                .bind(days)
-                .bind(batch_size)
-                .fetch_all(&mut *tx)
+            tracing::debug!(
+                table,
+                examined,
+                candidates = ids.len(),
+                "download retention batch"
+            );
+            report.batches += 1;
+            if ids.is_empty() {
+                break;
+            }
+            if interrupted() {
+                report.interrupted = true;
+                return Ok(report);
+            }
+            let full = ids.len() == batch_size;
+            let deleted = arsenal_store::query(sql)
+                .bind(ids)
+                .bind(cutoff)
+                .execute(db)
                 .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            let deleted = if ids.is_empty() {
-                tx.rollback()
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?;
-                0
-            } else {
-                let deleted = arsenal_store::query(delete)
-                    .bind(ids)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?
-                    .rows_affected();
-                tx.commit()
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?;
-                deleted
-            };
+                .map_err(|e| AppError::Database(e.to_string()))?
+                .rows_affected();
             if table == "download_statistics" {
                 report.hosted_rows_deleted += deleted;
             } else {
                 report.proxy_rows_deleted += deleted;
             }
-            report.batches += 1;
-            if deleted < batch_size as u64 {
+            if !full || deleted == 0 {
                 break;
             }
         }
@@ -339,9 +331,10 @@ mod tests {
         assert!(!report.interrupted);
     }
 
-    /// #4963: an empty retention batch leaves recent downloads intact.
+    /// #4963: even the final batch that finds no expired rows must use
+    /// the time index without scanning the full download history.
     #[tokio::test]
-    async fn empty_batch_preserves_recent_downloads() {
+    async fn empty_batch_reads_the_time_index_not_the_table() {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -364,19 +357,54 @@ mod tests {
         .await
         .expect("seed proxy downloads");
 
-        // shortcut: the registry API does not expose query plans, restore a plan assertion when it does.
-        // time_indexes_are_in_projection_schema checks both time indexes.
-        let report = apply_retention(
-            &pool,
-            Some(MAX_RETENTION_DAYS),
-            DOWNLOAD_STATS_RETENTION_BATCH_SIZE,
-            None,
-        )
-        .await
-        .expect("empty batches");
-        assert_eq!(report.hosted_rows_deleted, 0);
-        assert_eq!(report.proxy_rows_deleted, 0);
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(MAX_RETENTION_DAYS));
+        let counts = pool.table_counts().await.unwrap();
+        for (table, _) in RETAINED_TABLES {
+            assert!(counts[table] >= 20_000, "{table}");
+            let proxy = table == "proxy_download_statistics";
+            let (ids, _) = pool.expired_downloads(proxy, cutoff, 10).await.unwrap();
+            assert!(ids.is_empty(), "{table}");
+            let (ids, examined) = pool.expired_downloads(proxy, cutoff, 10).await.unwrap();
+            assert!(ids.is_empty(), "{table}");
+            assert_eq!(examined, 0, "warm batch reread rows in {table}");
+        }
+        let report = apply_retention(&pool, Some(MAX_RETENTION_DAYS), 10, None)
+            .await
+            .unwrap();
         assert_eq!(report.batches, 2);
+        assert_eq!(report.hosted_rows_deleted + report.proxy_rows_deleted, 0);
+        drop_seed(&pool, &s).await;
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_download_survives_a_stale_batch() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let s = seed(&pool).await;
+        hosted_row(&pool, &s, 1000).await;
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(500);
+        let id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM download_statistics WHERE artifact_id = $1 AND downloaded_at < $2",
+        )
+        .bind(s.artifact_id)
+        .bind(cutoff)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        arsenal_store::query("UPDATE download_statistics SET downloaded_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let deleted = arsenal_store::query(HOSTED_BATCH)
+            .bind(vec![id])
+            .bind(cutoff)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(deleted.rows_affected(), 0);
+        assert_eq!(ages(&pool, &s).await.0, [0]);
         drop_seed(&pool, &s).await;
     }
 

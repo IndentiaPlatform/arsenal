@@ -28,6 +28,7 @@ use crate::compat::aql::parser::wildcard;
 use crate::compat::error::ArtifactoryError;
 use crate::compat::oci_storage::manifest_file;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 
 /// Properties of one path: key → values.
 pub type Props = BTreeMap<String, Vec<String>>;
@@ -215,6 +216,12 @@ impl Candidate {
     /// `<repo>/<lead path>`, the path a report lists.
     pub fn full_path(&self) -> String {
         format!("{}/{}", self.repo_key, self.lead_path)
+    }
+
+    /// A tag can be newer than the existing digest's download history.
+    pub(super) fn last_activity(&self) -> DateTime<Utc> {
+        self.created
+            .max(self.last_downloaded.unwrap_or(self.created))
     }
 }
 
@@ -423,32 +430,68 @@ pub fn docker_candidates(
     tags: Vec<TagEntry>,
     children: &[ChildEntry],
     props: &HashMap<String, Props>,
+    last_pulls: &HashMap<String, DateTime<Utc>>,
 ) -> Vec<Candidate> {
+    let mut by_parent: HashMap<&str, Vec<&ChildEntry>> = HashMap::new();
+    for child in children {
+        by_parent
+            .entry(&child.parent_digest)
+            .or_default()
+            .push(child);
+    }
     let mut out: BTreeMap<(String, String), Candidate> = BTreeMap::new();
-    let mut add = |image: &str, version: &str, file: &str, created: DateTime<Utc>| {
-        out.entry((image.to_string(), version.to_string()))
-            .or_insert_with(|| {
-                let folder = format!("{image}/{version}");
-                let lead = format!("{folder}/{file}");
-                Candidate {
-                    repo_key: repo_key.to_string(),
-                    package: image.to_string(),
-                    version: version.to_string(),
-                    properties: props.get(&lead).cloned().unwrap_or_default(),
-                    lead_path: lead,
-                    delete_paths: vec![folder],
-                    created,
-                    last_downloaded: None,
-                    size: 0,
-                }
-            });
-    };
+    let mut add =
+        |image: &str, version: &str, file: &str, created: DateTime<Utc>, last_downloaded| {
+            out.entry((image.to_string(), version.to_string()))
+                .and_modify(|candidate| {
+                    candidate.last_downloaded = candidate.last_downloaded.max(last_downloaded);
+                })
+                .or_insert_with(|| {
+                    let folder = format!("{image}/{version}");
+                    let lead = format!("{folder}/{file}");
+                    Candidate {
+                        repo_key: repo_key.to_string(),
+                        package: image.to_string(),
+                        version: version.to_string(),
+                        properties: props.get(&lead).cloned().unwrap_or_default(),
+                        lead_path: lead,
+                        delete_paths: vec![folder],
+                        created,
+                        last_downloaded,
+                        size: 0,
+                    }
+                });
+        };
     for t in &tags {
-        add(&t.image, &t.tag, manifest_file(&t.content_type), t.created);
+        // A digest-only platform pull can still rely on its parent tag for reachability.
+        let last_child_pull = by_parent
+            .get(t.digest.as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(|child| last_pulls.get(&child.child_digest).copied())
+            .max();
+        let last_pull = last_pulls.get(&t.digest).copied().max(last_child_pull);
+        add(
+            &t.image,
+            &t.tag,
+            manifest_file(&t.content_type),
+            t.created,
+            last_pull,
+        );
     }
     for t in &tags {
-        for ch in children.iter().filter(|c| c.parent_digest == t.digest) {
-            add(&t.image, &ch.child_digest, manifest_file(""), ch.created);
+        for ch in by_parent.get(t.digest.as_str()).into_iter().flatten() {
+            // Pulling an index keeps its platform manifests, even without a child GET.
+            let last_pull = last_pulls
+                .get(&ch.child_digest)
+                .max(last_pulls.get(&t.digest));
+            add(
+                &t.image,
+                &ch.child_digest,
+                manifest_file(""),
+                ch.created,
+                last_pull.copied(),
+            );
         }
     }
     out.into_values().collect()
@@ -485,11 +528,10 @@ pub fn passes(c: &Criteria, now: DateTime<Utc>, cand: &Candidate) -> bool {
     if c.created_before_days > 0 && cand.created >= now - Duration::days(c.created_before_days) {
         return false;
     }
-    if c.last_downloaded_before_days > 0 {
-        let last = cand.last_downloaded.unwrap_or(cand.created);
-        if last >= now - Duration::days(c.last_downloaded_before_days) {
-            return false;
-        }
+    if c.last_downloaded_before_days > 0
+        && cand.last_activity() >= now - Duration::days(c.last_downloaded_before_days)
+    {
+        return false;
     }
     if !c
         .included_properties
@@ -595,36 +637,37 @@ async fn repo_props(
     Ok(out)
 }
 
-/// `path, name, version, size_bytes, created_at, last download`.
-type FileTuple = (
-    String,
-    String,
-    Option<String>,
-    i64,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-);
+type FileTuple = (Uuid, String, String, Option<String>, i64, DateTime<Utc>);
 
-async fn file_rows(db: &StorePool, repo_id: Uuid) -> Result<Vec<FileRow>, ArtifactoryError> {
+async fn file_rows(
+    db: &StorePool,
+    repo_id: Uuid,
+    check_download_age: bool,
+) -> Result<Vec<FileRow>, ArtifactoryError> {
     let rows: Vec<FileTuple> = arsenal_store::query_as(
-        "SELECT a.path, a.name, a.version, a.size_bytes, a.created_at, \
-                (SELECT MAX(ds.downloaded_at) FROM download_statistics ds \
-                  WHERE ds.artifact_id = a.id) \
-         FROM artifacts a WHERE a.repository_id = $1 AND a.is_deleted = false",
+        "SELECT id, path, name, version, size_bytes, created_at FROM artifacts \
+         WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(repo_id)
     .fetch_all(db)
     .await
     .map_err(db_err)?;
+    let mut pulls = if check_download_age {
+        db.last_downloads(rows.iter().map(|r| r.0).collect())
+            .await
+            .map_err(db_err)?
+    } else {
+        HashMap::new()
+    };
     Ok(rows
         .into_iter()
-        .map(|(path, name, version, size, created, last)| FileRow {
+        .map(|(id, path, name, version, size, created)| FileRow {
             path,
             name,
             version,
             size,
             created,
-            last_downloaded: last,
+            last_downloaded: pulls.remove(&id),
         })
         .collect())
 }
@@ -672,6 +715,41 @@ async fn docker_rows(
     ))
 }
 
+/// OCI GETs are recorded against a manifest artifact, which can be any alias of
+/// the same digest. Read the newest event per artifact using the download index,
+/// then coalesce aliases, including soft-deleted ones whose events still exist.
+/// shortcut: moving a tag can reassign historical events, use digest-stamped events for retag history.
+async fn docker_last_pulls(
+    db: &StorePool,
+    repo_id: Uuid,
+) -> Result<HashMap<String, DateTime<Utc>>, ArtifactoryError> {
+    let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
+        "SELECT id, storage_key FROM artifacts WHERE repository_id = $1 AND starts_with(storage_key, $2)",
+    )
+    .bind(repo_id)
+    .bind(OCI_MANIFEST_STORAGE_PREFIX)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+    let mut pulls = db
+        .last_downloads(rows.iter().map(|r| r.0).collect())
+        .await
+        .map_err(db_err)?;
+    let mut last_pulls = HashMap::<String, DateTime<Utc>>::new();
+    for (id, key) in rows {
+        if let (Some(digest), Some(last_pull)) = (
+            key.strip_prefix(OCI_MANIFEST_STORAGE_PREFIX),
+            pulls.remove(&id),
+        ) {
+            last_pulls
+                .entry(digest.to_owned())
+                .and_modify(|previous| *previous = (*previous).max(last_pull))
+                .or_insert(last_pull);
+        }
+    }
+    Ok(last_pulls)
+}
+
 /// The ids of the repositories no cleanup policy may touch (finding 6 of
 /// the wave review): the release bundle repositories (their files are the
 /// signed content of bundle versions) and the policy reports repository.
@@ -699,7 +777,7 @@ pub async fn candidates(db: &StorePool, c: &Criteria) -> Result<Vec<Candidate>, 
     let all = cleanable(all_repos(db).await?, &system_repo_ids(db).await?);
     let mut out = Vec::new();
     for repo in repos_in_scope(c, &all) {
-        out.extend(repo_candidates(db, repo).await?);
+        out.extend(repo_candidates(db, repo, c.last_downloaded_before_days > 0).await?);
     }
     Ok(out)
 }
@@ -708,13 +786,25 @@ pub async fn candidates(db: &StorePool, c: &Criteria) -> Result<Vec<Candidate>, 
 async fn repo_candidates(
     db: &StorePool,
     repo: &RepoRow,
+    check_download_age: bool,
 ) -> Result<Vec<Candidate>, ArtifactoryError> {
     let props = repo_props(db, repo.id).await?;
     if repo.format.handler_key() == "oci" {
         let (tags, children) = docker_rows(db, repo.id).await?;
-        Ok(docker_candidates(&repo.key, tags, &children, &props))
+        let last_pulls = if check_download_age {
+            docker_last_pulls(db, repo.id).await?
+        } else {
+            HashMap::new()
+        };
+        Ok(docker_candidates(
+            &repo.key,
+            tags,
+            &children,
+            &props,
+            &last_pulls,
+        ))
     } else {
-        let files = file_rows(db, repo.id).await?;
+        let files = file_rows(db, repo.id, check_download_age).await?;
         Ok(file_candidates(&repo.key, &repo.format, files, &props))
     }
 }
@@ -727,7 +817,7 @@ pub async fn candidates_of_repo(
 ) -> Result<Vec<Candidate>, ArtifactoryError> {
     let all = all_repos(db).await?;
     match all.iter().find(|r| r.key == key) {
-        Some(repo) => repo_candidates(db, repo).await,
+        Some(repo) => repo_candidates(db, repo, true).await,
         None => Ok(Vec::new()),
     }
 }
@@ -1008,6 +1098,101 @@ mod tests {
     const LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
     const MAN: &str = "application/vnd.docker.distribution.manifest.v2+json";
 
+    #[tokio::test]
+    async fn docker_idle_cleanup_uses_manifest_downloads_across_aliases() {
+        use crate::api::handlers::oci_v2::manifest_storage_key;
+        use crate::api::handlers::test_db_helpers::Fixture;
+
+        let Some(fx) = Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let now = Utc::now();
+        let old = now - Duration::days(60);
+        let recent = now - Duration::days(1);
+        let index = digest('1');
+        let child = digest('2');
+        let child_of_stale_index = digest('3');
+        let stale_index = digest('4');
+        let unused = digest('5');
+        for (tag, manifest, content_type, published_at) in [
+            ("v1", &index, LIST, old),
+            ("stable", &index, LIST, old),
+            ("child-only-pull", &stale_index, LIST, old),
+            ("unused", &unused, MAN, old),
+            ("new-alias", &unused, MAN, recent),
+        ] {
+            arsenal_store::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type, updated_at) \
+                 VALUES ($1, 'img', $2, $3, $4, $5)",
+            )
+            .bind(fx.repo_id)
+            .bind(tag)
+            .bind(manifest)
+            .bind(content_type)
+            .bind(published_at)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+        for (parent, platform) in [(&index, &child), (&stale_index, &child_of_stale_index)] {
+            arsenal_store::query(
+                "INSERT INTO oci_manifest_refs (repository_id, parent_digest, child_digest, created_at) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(fx.repo_id)
+            .bind(parent)
+            .bind(platform)
+            .bind(old)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+        for (reference, manifest, pulled_at) in [
+            ("stable", &index, old),
+            ("former-alias", &index, recent),
+            ("platform-by-digest", &child_of_stale_index, recent),
+            ("unused", &unused, old),
+        ] {
+            let artifact_id: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key, is_deleted) \
+                 VALUES ($1, $2, $3, 10, $4, $5, $6, $7) RETURNING id",
+            )
+            .bind(fx.repo_id)
+            .bind(format!("v2/img/manifests/{reference}"))
+            .bind(format!("img:{reference}"))
+            .bind(manifest.strip_prefix("sha256:").unwrap())
+            .bind(MAN)
+            .bind(manifest_storage_key(manifest))
+            .bind(reference == "former-alias")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            arsenal_store::query(
+                "INSERT INTO download_statistics (artifact_id, downloaded_at) VALUES ($1, $2)",
+            )
+            .bind(artifact_id)
+            .bind(pulled_at)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+
+        let selected = matching(
+            &fx.pool,
+            &json!({"searchCriteria": {
+                "packageTypes": ["docker"],
+                "repos": [fx.repo_key],
+                "includeAllProjects": true,
+                "lastDownloadedBeforeInDays": 30
+            }}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.len(), 1, "{selected:#?}");
+        assert_eq!(selected[0].version, "unused");
+        fx.teardown().await;
+    }
+
     /// REQ-AF-CLEANUP-022: tags v1/v2 are two-platform lists, v3 a single
     /// manifest; keep-last-1 selects the two lists and their four platform
     /// manifests, and keeps v3.
@@ -1038,7 +1223,7 @@ mod tests {
             child(digest('2'), digest('c'), 40),
             child(digest('2'), digest('d'), 35),
         ];
-        let all = docker_candidates("r", tags, &children, &HashMap::new());
+        let all = docker_candidates("r", tags, &children, &HashMap::new(), &HashMap::new());
         assert_eq!(all.len(), 7, "{all:#?}");
         let c =
             crit(json!({"packageTypes":["docker"],"keepLastNVersions":1,"createdBeforeInDays":0}));

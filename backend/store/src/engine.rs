@@ -11,6 +11,7 @@ mod catalog;
 mod eval;
 pub(crate) mod overview;
 mod read;
+mod rows;
 mod scalar;
 mod write;
 use catalog::*;
@@ -66,7 +67,7 @@ type KeyMaps = (Weak<Rows>, Vec<HashMap<Vec<u8>, i64>>);
 /// a non-text value, which a scan serves.
 type EqIndex = HashMap<(String, Vec<usize>), (Weak<Rows>, Option<HashMap<Vec<u8>, Vec<i64>>>)>;
 type Names = Arc<Vec<String>>;
-type Rows = BTreeMap<i64, Data>;
+pub(crate) use rows::Rows;
 type Events = Arc<Mutex<Vec<(String, String)>>>;
 /// Whether an index built from `seen` still describes `rows`.
 ///
@@ -376,6 +377,21 @@ impl Engine {
         self.named.truncate(idx + usize::from(restore));
         Ok(true)
     }
+    /// Reused readers should not keep large indexes for obsolete table versions
+    /// until a query happens to use that exact combination of columns again.
+    pub(crate) fn read_snapshot(&mut self, state: Snapshot) {
+        let matches = |table: &str, seen: &Weak<Rows>| {
+            state
+                .tables
+                .get(table)
+                .is_some_and(|rows| current(seen, rows))
+        };
+        self.keys.retain(|table, (seen, _)| matches(table, seen));
+        self.eq_index
+            .retain(|(table, _), (seen, _)| matches(table, seen));
+        self.state = state;
+    }
+
     pub fn begin(&mut self) {
         self.stack.push(self.state.clone());
     }
@@ -530,6 +546,21 @@ impl Engine {
 #[cfg(test)]
 mod interrupt_tests {
     use super::*;
+
+    #[test]
+    fn reader_releases_only_obsolete_indexes() {
+        let mut reader = Engine::new(Events::default()).unwrap();
+        reader.build_keys("users").unwrap();
+        reader.build_keys("artifacts").unwrap();
+        reader.eq_rows("artifacts", vec![0], &[]).unwrap();
+        assert_eq!(reader.eq_index.len(), 1);
+        let mut next = reader.state.clone();
+        next.put("artifacts", 1, None).unwrap();
+        reader.read_snapshot(next);
+        assert!(reader.keys.contains_key("users"));
+        assert!(!reader.keys.contains_key("artifacts"));
+        assert!(reader.eq_index.is_empty());
+    }
 
     fn code(e: &Error) -> Option<String> {
         e.as_database_error()
