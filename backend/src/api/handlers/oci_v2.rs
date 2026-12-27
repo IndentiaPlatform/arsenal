@@ -14037,7 +14037,7 @@ pub async fn replicate_oci_blob(
     let reuse = headers.contains_key(BLOB_CACHE_HEADER);
     let received = if reuse {
         if headers.contains_key(axum::http::header::CONTENT_RANGE)
-            || axum::body::to_bytes(body, 0).await.is_err()
+            || collect_request_body_with_exact_limit(body, 0).await.is_err()
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
