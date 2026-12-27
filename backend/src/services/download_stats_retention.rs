@@ -9,7 +9,7 @@
 //!   on. Unset, zero, negative or not a number leaves it off, which is the
 //!   default: nothing is deleted unless a period was explicitly configured.
 //! - Rows whose `downloaded_at` is older than the period are deleted in
-//!   batches of [`DOWNLOAD_STATS_RETENTION_BATCH_SIZE`], one short statement
+//!   batches of [`DOWNLOAD_STATS_RETENTION_BATCH_SIZE`], one short transaction
 //!   each, so a large backlog never holds one long transaction or lock.
 //! - It runs every `DOWNLOAD_STATS_RETENTION_INTERVAL_SECS` (default one hour,
 //!   at least [`MIN_INTERVAL_SECS`]), on one replica at a time (scheduler
@@ -52,17 +52,21 @@ pub const MAX_RETENTION_DAYS: i32 = 365_000;
 
 /// Each batch selects the oldest matching ids from the time index and
 /// deletes those rows by primary key in the same registry transaction.
-const HOSTED_BATCH: &str = "DELETE FROM download_statistics WHERE id IN ( \
-         SELECT id FROM download_statistics \
+const RETAINED_TABLES: [(&str, &str, &str); 2] = [
+    (
+        "download_statistics",
+        "SELECT id FROM download_statistics \
          WHERE downloaded_at < NOW() - make_interval(days => $1) \
-         ORDER BY downloaded_at LIMIT $2)";
-const PROXY_BATCH: &str = "DELETE FROM proxy_download_statistics WHERE id IN ( \
-         SELECT id FROM proxy_download_statistics \
+         ORDER BY downloaded_at LIMIT $2",
+        "DELETE FROM download_statistics WHERE id = ANY($1)",
+    ),
+    (
+        "proxy_download_statistics",
+        "SELECT id FROM proxy_download_statistics \
          WHERE downloaded_at < NOW() - make_interval(days => $1) \
-         ORDER BY downloaded_at LIMIT $2)";
-const RETAINED_TABLES: [(&str, &str); 2] = [
-    ("download_statistics", HOSTED_BATCH),
-    ("proxy_download_statistics", PROXY_BATCH),
+         ORDER BY downloaded_at LIMIT $2",
+        "DELETE FROM proxy_download_statistics WHERE id = ANY($1)",
+    ),
 ];
 
 /// The retention period an environment value configures: `Some(days)` for a
@@ -125,19 +129,40 @@ pub async fn apply_retention(
         return Ok(report);
     };
     let batch_size = batch_size.max(1);
-    for (table, sql) in RETAINED_TABLES {
+    for (table, select, delete) in RETAINED_TABLES {
         loop {
             if lost.is_some_and(CancellationToken::is_cancelled) {
                 report.interrupted = true;
                 return Ok(report);
             }
-            let deleted = arsenal_store::query(sql)
+            // The registry would re-run a DELETE subquery for every candidate row.
+            let mut tx = db
+                .begin()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let ids: Vec<uuid::Uuid> = arsenal_store::query_scalar(select)
                 .bind(days)
                 .bind(batch_size)
-                .execute(db)
+                .fetch_all(&mut *tx)
                 .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .rows_affected();
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let deleted = if ids.is_empty() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                0
+            } else {
+                let deleted = arsenal_store::query(delete)
+                    .bind(ids)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?
+                    .rows_affected();
+                tx.commit()
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                deleted
+            };
             if table == "download_statistics" {
                 report.hosted_rows_deleted += deleted;
             } else {
@@ -341,15 +366,17 @@ mod tests {
 
         // shortcut: the registry API does not expose query plans, restore a plan assertion when it does.
         // time_indexes_are_in_projection_schema checks both time indexes.
-        for (table, sql) in RETAINED_TABLES {
-            let deleted = arsenal_store::query(sql)
-                .bind(MAX_RETENTION_DAYS)
-                .bind(DOWNLOAD_STATS_RETENTION_BATCH_SIZE)
-                .execute(&pool)
-                .await
-                .expect("empty batch");
-            assert_eq!(deleted.rows_affected(), 0, "{table}");
-        }
+        let report = apply_retention(
+            &pool,
+            Some(MAX_RETENTION_DAYS),
+            DOWNLOAD_STATS_RETENTION_BATCH_SIZE,
+            None,
+        )
+        .await
+        .expect("empty batches");
+        assert_eq!(report.hosted_rows_deleted, 0);
+        assert_eq!(report.proxy_rows_deleted, 0);
+        assert_eq!(report.batches, 2);
         drop_seed(&pool, &s).await;
     }
 
