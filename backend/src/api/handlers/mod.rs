@@ -3335,7 +3335,8 @@ mod replication_peer_identity_gate_5455 {
         ("api/handlers/incus.rs", 2),
         ("api/handlers/maven.rs", 2),
         ("api/handlers/npm.rs", 1),
-        ("api/handlers/oci_v2.rs", 1),
+        // Replication route entry and manifest fan-out suppression.
+        ("api/handlers/oci_v2.rs", 2),
         ("api/handlers/pypi.rs", 1),
         ("api/handlers/repositories.rs", 2),
         ("api/handlers/upload.rs", 1),
