@@ -15,6 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 const COOKIE: &str = "__Host-arsenal-session";
+const SESSION_HINT: &str = "ak_session";
 const LIFE: i64 = 900;
 const MAX_LIFE: i64 = 28800;
 
@@ -54,7 +55,24 @@ fn cookie(headers: &HeaderMap) -> ApiResult<String> {
 fn response(token: &str, ttl: i64) -> Response {
     let value =
         format!("{COOKIE}={token}; Max-Age={ttl}; Path=/; Secure; HttpOnly; SameSite=Strict");
-    ([(SET_COOKIE,value)],Json(json!({"access_token":"","refresh_token":"","token_type":"cookie","expires_in":ttl,"must_change_password":false}))).into_response()
+    let hint_value = if ttl > 0 { "1" } else { "" };
+    let hint =
+        format!("{SESSION_HINT}={hint_value}; Max-Age={ttl}; Path=/; Secure; SameSite=Strict");
+    let mut response = (
+        [(SET_COOKIE, value)],
+        Json(json!({
+            "access_token": "",
+            "refresh_token": "",
+            "token_type": "cookie",
+            "expires_in": ttl,
+            "must_change_password": false,
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .append(SET_COOKIE, hint.parse().expect("valid session hint cookie"));
+    response
 }
 async fn issue(db: &Db, user: &Identity, until: i64) -> ApiResult<Response> {
     let now = Utc::now().timestamp();
@@ -170,4 +188,30 @@ pub(super) async fn me(Extension(user): Extension<Identity>) -> Json<Value> {
     Json(
         json!({"runtime":"indentiadb","id":user.id,"username":user.name,"email":"","is_admin":user.admin,"totp_enabled":false}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_responses_set_and_clear_separate_cookies() {
+        for (token, ttl, marker) in [("session-token", LIFE, "1"), ("", 0, "")] {
+            let response = response(token, ttl);
+            let cookies: Vec<_> = response
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|header| header.to_str().unwrap())
+                .collect();
+            let credential = format!(
+                "{COOKIE}={token}; Max-Age={ttl}; Path=/; Secure; HttpOnly; SameSite=Strict"
+            );
+            let hint =
+                format!("{SESSION_HINT}={marker}; Max-Age={ttl}; Path=/; Secure; SameSite=Strict");
+            assert_eq!(cookies.len(), 2);
+            assert!(cookies.contains(&credential.as_str()), "{cookies:?}");
+            assert!(cookies.contains(&hint.as_str()), "{cookies:?}");
+        }
+    }
 }
