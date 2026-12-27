@@ -591,9 +591,8 @@ jobs:
     # cost nothing on a green run. 45, not 30 (2026-11-18): with the crate's
     # growth the hosted 16 GB VM now runs clippy past 30 under memory pressure
     # (cancelled at the ceiling on main and five PRs that day, 6-12 min
-    # otherwise). A hang still dies well inside 45; root cause tracked
-    # separately.
-    timeout-minutes: 45
+    # otherwise). Give self-hosted runners extra time for the test targets.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 65 || 45 }}
     needs: [changes, release-bump]
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
@@ -759,7 +758,7 @@ jobs:
         # command, so the lint coverage is exactly what it was -- finds all
         # of that fresh and runs only the lib-test and bin-test rustcs.
         #
-        # A STALL LEAVES EVIDENCE. Clippy gets 30 of the job's 45 minutes;
+        # A STALL LEAVES EVIDENCE. Leave 15 minutes outside Clippy's limit;
         # past that it is stopped here, and the sampler's summary, the top
         # processes and any kernel OOM lines are printed while the runner
         # can still upload its log. A job cancelled at its own ceiling keeps
@@ -767,6 +766,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
+          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 50 || 30 }}
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
@@ -774,12 +774,12 @@ jobs:
         # MemTotal minus 2.75 GiB: past it the kernel swaps the compiler's
         # pages instead of the runner agent's, so a heavy swap slows clippy
         # down instead of freezing the VM. A Check Rust on PR #6313 sat in
-        # this step for 50+ minutes, past both the 30-minute `timeout` below
-        # and the 45-minute job ceiling: nothing on the VM could run, the
+        # this step for 50+ minutes, past both the Clippy and job deadlines:
+        # nothing on the VM could run, the
         # `timeout` included.
         run: |
           rc=0
-          ./scripts/ci/memory-cap.sh -- timeout --signal=TERM --kill-after=60s 30m bash -c '
+          ./scripts/ci/memory-cap.sh -- timeout --signal=TERM --kill-after=60s "${CLIPPY_TIMEOUT_MINUTES}m" bash -c '
             set -e
             echo "::group::clippy pass 1: lib, bins, example, integration tests"
             cargo clippy --workspace --lib --bins --examples --test "*" -- -D warnings
@@ -788,7 +788,7 @@ jobs:
             cargo clippy --workspace --all-targets -- -D warnings
           ' || rc=$?
           if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-            echo "::error title=Clippy stopped after 30 minutes::cargo clippy ran past 30 minutes (5-8 normally) and was stopped so this job keeps its log. The memory numbers below say whether the VM was swapping (#6242)."
+            echo "::error title=Clippy stopped after ${CLIPPY_TIMEOUT_MINUTES} minutes::cargo clippy reached its time limit and was stopped so this job keeps its log. The memory numbers below say whether the VM was swapping (#6242)."
             ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
             free -m
             ps -eo pid,rss,etime,stat,comm --sort=-rss | head -15
