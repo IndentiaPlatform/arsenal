@@ -128,6 +128,7 @@ mod tests {
         middleware,
         routing::put,
     };
+    use http_body_util::{BodyExt, Limited};
     use tower::ServiceExt;
 
     #[test]
@@ -234,9 +235,11 @@ mod tests {
         );
         let stopped = app.clone().oneshot(req(Method::PUT)).await.unwrap();
         assert_eq!(stopped.status(), StatusCode::FORBIDDEN);
-        let bytes = axum::body::to_bytes(stopped.into_body(), 4096)
+        let bytes = Limited::new(stopped.into_body(), 4096)
+            .collect()
             .await
-            .unwrap();
+            .unwrap()
+            .to_bytes();
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap()["errors"][0]["code"],
             "DENIED"
