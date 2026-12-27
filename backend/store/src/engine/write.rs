@@ -394,8 +394,8 @@ impl Engine {
     /// Foreign-key check for one row. With `index`, parent keys are looked up
     /// in a set built once per (parent, columns) for the current state, so a
     /// whole-table verify is linear instead of scanning the parent per row.
-    /// Without it, a parent whose unique key is exactly the referred columns
-    /// answers from its kept unique-key index. Keys holding a `Real` keep the
+    /// Reuse a current unique index even in a batch, so verifying many downloads
+    /// never rebuilds an already indexed parent. Keys holding a `Real` keep the
     /// scan: `f64` equality is not the same as equality of its encoding
     /// (`-0.0`, `NaN`).
     fn check_references(
@@ -411,7 +411,13 @@ impl Engine {
             }
             let parent = name(&fk.foreign_table);
             let exact = keys.iter().any(|c| matches!(c, Cell::Real(_)));
-            let unique = if exact || index.is_some() {
+            let indexed = self.keys.get(&parent).is_some_and(|(seen, _)| {
+                self.state
+                    .tables
+                    .get(&parent)
+                    .is_some_and(|rows| super::current(seen, rows))
+            });
+            let unique = if exact || (index.is_some() && !indexed) {
                 None
             } else {
                 parent_key(&parent, &fk.referred_columns)
@@ -434,7 +440,7 @@ impl Engine {
                     );
                     if !index.contains_key(&slot) {
                         let mut set = std::collections::HashSet::new();
-                        for (&id, v) in self.state.rows(&parent)? {
+                        for (&id, v) in self.state.rows(&parent)?.iter() {
                             if let Ok(vs) =
                                 fields(&record(&parent, id, v.clone()), &fk.referred_columns)
                             {
@@ -567,7 +573,7 @@ impl Engine {
             };
         }
         let id = self.prepare_id(table, &mut b)?;
-        if self.state.rows(table)?.contains_key(&id) {
+        if self.state.rows(table)?.get(&id).is_some() {
             return Err(invalid("duplicate row identifier"));
         }
         self.forget_eq_index(table);
@@ -915,7 +921,7 @@ impl Engine {
     }
     fn remove(&mut self, t: &str, b: &Binding) -> Result<()> {
         let id = b.id.unwrap();
-        if !self.state.rows(t)?.contains_key(&id) {
+        if self.state.rows(t)?.get(&id).is_none() {
             return Ok(());
         }
         // A child rule can update another child before both are removed. Check
