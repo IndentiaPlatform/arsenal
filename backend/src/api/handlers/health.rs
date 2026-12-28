@@ -454,6 +454,30 @@ async fn check_service_health(
     }
 }
 
+// One live catalog query proves both connectivity and migration status.
+// Bound the whole operation, including checkout and a slow registry head.
+async fn probe_registry(db: &arsenal_store::StorePool) -> (CheckStatus, CheckStatus) {
+    let query = arsenal_store::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM registry_catalog WHERE type='table' AND name='users')",
+    )
+    .fetch_one(db);
+    let healthy = || CheckStatus {
+        status: STATUS_HEALTHY.to_string(),
+        message: None,
+    };
+    let unhealthy = |message: &str| CheckStatus {
+        status: STATUS_UNHEALTHY.to_string(),
+        message: Some(message.to_owned()),
+    };
+    let database = match tokio::time::timeout(READYZ_DEPENDENCY_TIMEOUT, query).await {
+        Ok(Ok(true)) => return (healthy(), healthy()),
+        Ok(Ok(false)) => return (healthy(), unhealthy("No successful migrations found")),
+        Ok(Err(_)) => unhealthy("Database unreachable"),
+        Err(_) => unhealthy("Database probe timed out"),
+    };
+    (database, unhealthy("Could not verify migrations"))
+}
+
 /// Health check endpoint -- rich status page for dashboards.
 ///
 /// Checks database, storage (real write/read probe), optional services (Trivy,
@@ -461,9 +485,7 @@ async fn check_service_health(
 ///
 /// Every dependency sub-check is served through [`cached_check`], so repeated
 /// polling of this unauthenticated endpoint cannot drive one probe per request
-/// (#3127). The database check is left uncached deliberately: it is a single
-/// `SELECT 1` against an already-established pool connection, which is the
-/// cheapest thing on the page and the one signal that most needs to be live.
+/// (#3127). The registry check always verifies the current tenant head.
 #[utoipa::path(
     get,
     path = "/health",
@@ -475,17 +497,7 @@ async fn check_service_health(
     )
 )]
 pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
-        Ok(_) => CheckStatus {
-            status: STATUS_HEALTHY.to_string(),
-            message: None,
-        },
-        Err(e) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some(format!("Database connection failed: {}", e)),
-        },
-    };
-
+    let (db_check, _) = probe_registry(&state.db).await;
     let storage_check = check_storage_health(&state.config, &state.storage).await;
 
     // Every dependency sub-check below runs behind a short-TTL, single-flight
@@ -610,41 +622,12 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     )
 )]
 pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
-        Ok(_) => CheckStatus {
-            status: STATUS_HEALTHY.to_string(),
-            message: None,
-        },
-        Err(e) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some(format!("Database unreachable: {}", e)),
-        },
-    };
-
-    let migrations_check = match arsenal_store::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM registry_catalog WHERE type='table' AND name='users')",
-    )
-    .fetch_one(&state.db)
-    .await
-    {
-        Ok(true) => CheckStatus {
-            status: STATUS_HEALTHY.to_string(),
-            message: None,
-        },
-        Ok(false) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some("No successful migrations found".to_string()),
-        },
-        Err(e) => CheckStatus {
-            status: STATUS_UNHEALTHY.to_string(),
-            message: Some(format!("Migration check failed: {}", e)),
-        },
-    };
+    let ((db_check, migrations_check), dependencies) =
+        tokio::join!(probe_registry(&state.db), probe_readyz_dependencies(&state),);
 
     let setup_required = state
         .setup_required
         .load(std::sync::atomic::Ordering::Relaxed);
-    let dependencies = probe_readyz_dependencies(&state).await;
     let (status_code, response) =
         build_readyz_response(db_check, migrations_check, setup_required, dependencies);
     if !response.failing.is_empty() {
@@ -3661,6 +3644,30 @@ mod tests {
             second < Duration::from_millis(500),
             "the timeout is cached, not paid again: {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn readyz_bounds_pool_wait_and_never_uses_stale_success() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let _lock = HEALTH_CACHE_TEST_LOCK.lock().await;
+        reset_health_caches().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = pool.sibling(1).unwrap();
+        let state = readyz_state(db.clone(), dir.path(), dead_port().await, false);
+        assert_eq!(get_readyz(state.clone()).await.0, StatusCode::OK);
+        let held = db.acquire().await.unwrap();
+        let (status, body, _) = tokio::time::timeout(
+            READYZ_DEPENDENCY_TIMEOUT + Duration::from_secs(1),
+            get_readyz(state.clone()),
+        )
+        .await
+        .expect("readiness must bound a saturated registry pool");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["checks"]["database"]["status"], "unhealthy");
+        drop(held);
+        assert_eq!(get_readyz(state).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

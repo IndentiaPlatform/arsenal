@@ -70,6 +70,7 @@ enum Shape {
     Siesta,
     XoText(String),
     ServerText(String),
+    PoolExhausted,
     ErrorObj(String),
     Plain(String),
     Empty,
@@ -337,6 +338,9 @@ impl IntoResponse for NexusError {
                 "text/plain",
                 format!("ERROR: (ID {}) {message}", fault_id()),
             ),
+            Shape::PoolExhausted => {
+                AppError::Store(arsenal_store::Error::PoolTimedOut).into_response()
+            }
             Shape::ErrorObj(message) => json_body(
                 status,
                 "application/json",
@@ -378,6 +382,12 @@ impl IntoResponse for NexusError {
 /// the generic message (the detail is logged, never sent).
 impl From<AppError> for NexusError {
     fn from(err: AppError) -> Self {
+        if err.is_pool_timeout() {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                shape: Shape::PoolExhausted,
+            };
+        }
         let (status, code) = err.status_and_code();
         let message = err.user_message();
         if status.is_server_error() {
@@ -442,6 +452,23 @@ mod tests {
             body,
             r#"[{"id":"ApiCreateUser.createUser.arg0.emailAddress","message":"must be a well-formed email address"},{"id":"name","message":"must not be empty"}]"#
         );
+    }
+
+    #[tokio::test]
+    async fn database_pool_timeouts_keep_the_retryable_response() {
+        for error in [
+            AppError::Store(arsenal_store::Error::PoolTimedOut),
+            AppError::Database(arsenal_store::Error::PoolTimedOut.to_string()),
+        ] {
+            let (status, _, headers, body) = render(NexusError::from(error)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                headers[header::RETRY_AFTER],
+                crate::error::RETRY_AFTER_SECS_ON_503
+            );
+            let error: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["code"], "POOL_EXHAUSTED");
+        }
     }
 
     #[tokio::test]
