@@ -444,6 +444,7 @@ pub fn is_lease(sql: &str) -> bool {
         sql.split_once('(').map(|p| p.0.trim()),
         Some(
             "SELECT registry_lease"
+                | "SELECT registry_lease_held"
                 | "SELECT registry_release"
                 | "SELECT registry_tx_lease"
                 | "SELECT registry_try_lease"

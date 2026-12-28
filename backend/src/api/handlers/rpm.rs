@@ -1282,8 +1282,7 @@ pub(crate) struct RenderStats {
 }
 
 /// Render the repodata set for the live `.rpm` rows of `repo_ids` under
-/// `prefix` without holding the whole catalogue in memory (#4544): the
-/// on-request render, into memory, healing as it goes.
+/// `prefix` in batches, healing as the on-request render progresses.
 ///
 /// The bytes are identical to [`render_repodata_at`] over the same rows, and
 /// the uncompressed documents to the ones the whole-catalogue render built.
@@ -1301,7 +1300,7 @@ async fn render_repodata_streamed(
         batch_bytes,
         RPM_REPODATA_DOC_SPILL_BYTES,
         [Vec::new(), Vec::new(), Vec::new()],
-        RenderHeal::InSnapshot,
+        RenderHeal::DuringRender,
     )
     .await?;
     let docs = render.docs;
@@ -1323,9 +1322,8 @@ async fn render_repodata_streamed(
 /// block (#3801) as it reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderHeal {
-    /// Heal inside the snapshot (the on-request render): one request does
-    /// everything, at the cost of holding the snapshot across storage reads.
-    InSnapshot,
+    /// Heal each decoded batch during the on-request render.
+    DuringRender,
     /// The caller healed beforehand ([`heal_root`], the precomputed
     /// builder); a package still lacking its block only marks the render
     /// incomplete.
@@ -1350,19 +1348,9 @@ pub(crate) struct SnapshotRender<W> {
 /// Render the repodata set for the live `.rpm` rows of `repo_ids` under
 /// `prefix` into `sinks` (primary, filelists, other) from one snapshot.
 ///
-/// One `REPEATABLE READ` read-only transaction gives the count (the
-/// `packages=` attribute every document opens with) and the row stream the
-/// same snapshot, so the documents agree with each other exactly as the
-/// single-query render did. Rows are accumulated until `batch_bytes` of
-/// metadata, then (with [`RenderHeal::InSnapshot`]) healed (#3801), appended
-/// to the three gzip streams off the async runtime and dropped.
-///
-/// The transaction stays open for the whole render, so on a large root it
-/// holds back the vacuum horizon (its snapshot xmin) for that long, like any
-/// long-running read. It is read-only and takes no row locks; rows changed
-/// meanwhile are reclaimed by the first vacuum after it ends. With
-/// [`RenderHeal::InSnapshot`] that includes the heal's storage reads; the
-/// precomputed builder heals first and renders with [`RenderHeal::Before`].
+/// The store materializes one ordered result. Its length and the writer's
+/// latest timestamp describe the same rows. Decode only a batch at a time,
+/// with the projection free for heal writes and other requests.
 pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
     state: &SharedState,
     repo_ids: &[uuid::Uuid],
@@ -1372,8 +1360,6 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
     sinks: [W; 3],
     heal: RenderHeal,
 ) -> Result<SnapshotRender<W>, Response> {
-    use futures::TryStreamExt;
-
     let render_failed = |e: tokio::task::JoinError| {
         error!(error = %e, "RPM repodata render task failed");
         (
@@ -1383,26 +1369,15 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
             .into_response()
     };
 
-    let mut tx = state.db.begin().await.map_err(super::db_err)?;
-    tx.read_only();
-    let (count, latest_update): (i64, Option<chrono::DateTime<chrono::Utc>>) =
-        arsenal_store::query_as(
-            r#"
-        SELECT COUNT(*), MAX(a.updated_at)
-        FROM artifacts a
-        WHERE a.repository_id = ANY($1) AND a.is_deleted = false
-          AND a.path LIKE '%.rpm'
-          AND starts_with(a.path, $2)
-        "#,
-        )
+    let mut rows = arsenal_store::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
         .bind(repo_ids)
         .bind(prefix)
-        .fetch_one(&mut *tx)
+        .fetch_iter(&state.db)
         .await
         .map_err(super::db_err)?;
-
+    let count = rows.len();
     let mut writer = Some(RepodataWriter::with_sinks(
-        usize::try_from(count).unwrap_or(0),
+        count,
         prefix,
         spill_bytes,
         sinks,
@@ -1413,12 +1388,8 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
     let mut batch: Vec<RpmArtifact> = Vec::new();
     let mut held = 0usize;
     {
-        let mut rows = arsenal_store::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
-            .bind(repo_ids)
-            .bind(prefix)
-            .fetch(&mut *tx);
         loop {
-            let row = rows.try_next().await.map_err(super::db_err)?;
+            let row = rows.next().transpose().map_err(super::db_err)?;
             let done = row.is_none();
             if let Some(row) = row {
                 held += row.metadata.as_ref().map_or(0, json_weight);
@@ -1438,7 +1409,7 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
             stats.max_batch_rows = stats.max_batch_rows.max(rows_now.len());
             held = 0;
             heal_complete &= match heal {
-                RenderHeal::InSnapshot => heal_rpm_repodata_info(state, &mut rows_now).await,
+                RenderHeal::DuringRender => heal_rpm_repodata_info(state, &mut rows_now).await,
                 RenderHeal::Before => !rows_now.iter().any(needs_repodata_heal),
             };
             valid_until = match (valid_until, earliest_retry_deadline(&rows_now)) {
@@ -1459,25 +1430,8 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
             }
         }
     }
-    // Read-only: ending the transaction releases the snapshot.
-    let _ = tx.rollback().await;
-    if i64::try_from(stats.packages).ok() != Some(count) {
-        // One snapshot answers both queries, so this cannot happen; if it
-        // ever does, refuse the render rather than serve documents whose
-        // `packages=` disagrees with their contents.
-        error!(
-            counted = count,
-            streamed = stats.packages,
-            "RPM repodata render: row count changed within one snapshot"
-        );
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to render repository metadata",
-        )
-            .into_response());
-    }
-
     let w = writer.take().expect("writer present after the last batch");
+    let latest_update = w.latest_update;
     let docs = tokio::task::spawn_blocking(move || w.finish_docs())
         .await
         .map_err(render_failed)?
@@ -1494,7 +1448,7 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
         stats,
         heal_complete,
         valid_until,
-        count,
+        count: count as i64,
         latest_update,
     })
 }

@@ -700,7 +700,9 @@ impl StoreConnection {
         } else {
             &mut self.locks
         };
-        let ok = if unlock {
+        let ok = if query.starts_with("SELECT registry_lease_held(") {
+            self.pool.remote()?.held(&key).await?
+        } else if unlock {
             if let Some(lock) = locks.remove(&key) {
                 lock.release().await;
                 true
