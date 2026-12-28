@@ -10766,6 +10766,28 @@ const DOCKER_TAG_ROWS_FROM_SQL: &str = r#"FROM (
 /// with `AND`. `$1` is bound exactly once, inside the subquery.
 const DOCKER_TAG_ROWS_WHERE_SQL: &str = "WHERE true";
 
+// A single repository already has unique (name, tag) pairs. Joining directly
+// lets the page predicate reach oci_tags without building and sorting a
+// de-duplicated set of every tag for each page.
+const DOCKER_TAG_ROWS_SINGLE_FROM_SQL: &str = r#"FROM oci_tags t
+        JOIN artifacts a
+          ON a.repository_id = t.repository_id
+         AND a.path = 'v2/' || t.name || '/manifests/' || t.tag
+         AND a.is_deleted = false"#;
+const DOCKER_TAG_ROWS_SINGLE_WHERE_SQL: &str =
+    "WHERE t.repository_id = ANY($1) AND POSITION(':' IN t.tag) = 0";
+
+fn docker_tag_rows_sql(repository_count: usize) -> (&'static str, &'static str) {
+    if repository_count == 1 {
+        (
+            DOCKER_TAG_ROWS_SINGLE_FROM_SQL,
+            DOCKER_TAG_ROWS_SINGLE_WHERE_SQL,
+        )
+    } else {
+        (DOCKER_TAG_ROWS_FROM_SQL, DOCKER_TAG_ROWS_WHERE_SQL)
+    }
+}
+
 /// The `?search=` substring filter for the docker-tag listing, as a format
 /// template over the parameter index.
 ///
@@ -10814,6 +10836,7 @@ async fn fetch_docker_tag_rows(
 ) -> Result<Vec<DockerTagRow>> {
     use arsenal_store::Row;
 
+    let (from_sql, where_sql) = docker_tag_rows_sql(repository_ids.len());
     let mut sql = format!(
         r#"SELECT
                 a.id            AS artifact_id,
@@ -10830,8 +10853,8 @@ async fn fetch_docker_tag_rows(
                            FROM scan_results sr
                           WHERE sr.artifact_id = a.id) latest
                   WHERE latest.ordinal = 1) AS scan_statuses
-            {DOCKER_TAG_ROWS_FROM_SQL}
-            {DOCKER_TAG_ROWS_WHERE_SQL}"#
+            {from_sql}
+            {where_sql}"#
     );
     let mut next_param = 2;
     if search_query.is_some() {
@@ -10912,7 +10935,8 @@ async fn count_docker_tag_rows(
     repository_ids: &[Uuid],
     search_query: Option<&str>,
 ) -> Result<i64> {
-    let mut sql = format!("SELECT COUNT(*) {DOCKER_TAG_ROWS_FROM_SQL} {DOCKER_TAG_ROWS_WHERE_SQL}");
+    let (from_sql, where_sql) = docker_tag_rows_sql(repository_ids.len());
+    let mut sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
     if search_query.is_some() {
         sql.push_str(&docker_tag_search_sql(2));
     }
