@@ -43,7 +43,7 @@
 //! without a coordination primitive; a Redis-side tombstone is the known
 //! follow-up if the bounded window ever matters in practice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,11 +72,9 @@ pub const NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS: u64 =
 /// when the background refresh keeps failing.
 pub const NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS: u64 = 86_400;
 
-/// Soft cap on in-process cache entries, mirroring
-/// [`crate::api::SIGNED_RELEASE_CACHE_MAX_ENTRIES`]. A large install
-/// re-resolve touches ~1k packuments; four variants each (full/corgi x
-/// identity/gzip) fit comfortably, while the cap bounds worst-case memory.
+/// Bound both the number of variants and their combined response bodies.
 pub const NPM_PACKUMENT_CACHE_MAX_ENTRIES: usize = 8_192;
+const NPM_PACKUMENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Versioned namespace for encoded entries and their invalidation indexes.
 /// Keep this in sync with [`REDIS_ENTRY_VERSION`] so mixed-version replicas
@@ -493,12 +491,29 @@ trait SharedCacheBackend: Send + Sync {
 // In-process backend
 // ---------------------------------------------------------------------------
 
-/// Default backend: a process-local map in the same style as the cargo
-/// `IndexCache`, with expiry sweeps on write and a soft entry cap.
+#[derive(Default)]
+struct LocalEntries {
+    items: HashMap<Arc<str>, (CachedPackument, Instant)>,
+    oldest_first: VecDeque<Arc<str>>,
+    bytes: usize,
+}
+
+impl LocalEntries {
+    fn remove(&mut self, key: &str) -> bool {
+        let Some((entry, _)) = self.items.remove(key) else {
+            return false;
+        };
+        self.bytes -= entry.bytes.len();
+        true
+    }
+}
+
+/// Entries expire in insertion order, so a cold install only visits evictions.
 pub struct InProcessPackumentCache {
-    entries: RwLock<HashMap<String, (CachedPackument, Instant)>>,
+    entries: RwLock<LocalEntries>,
     stale_max: Duration,
     max_entries: usize,
+    max_bytes: usize,
 }
 
 impl InProcessPackumentCache {
@@ -508,9 +523,10 @@ impl InProcessPackumentCache {
 
     pub fn with_max_entries(stale_max: Duration, max_entries: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::default(),
             stale_max,
             max_entries: max_entries.max(1),
+            max_bytes: NPM_PACKUMENT_CACHE_MAX_BYTES,
         }
     }
 
@@ -518,10 +534,8 @@ impl InProcessPackumentCache {
     /// staleness paths are exercised without sleeping.
     #[cfg(test)]
     async fn set_with_stored_at(&self, key: &str, entry: CachedPackument, stored_at: Instant) {
-        self.entries
-            .write()
-            .await
-            .insert(key.to_string(), (entry, stored_at));
+        self.set(key, "", entry).await;
+        self.entries.write().await.items.get_mut(key).unwrap().1 = stored_at;
     }
 }
 
@@ -529,7 +543,7 @@ impl InProcessPackumentCache {
 impl PackumentCacheBackend for InProcessPackumentCache {
     async fn get(&self, key: &str) -> Option<CacheHit> {
         let entries = self.entries.read().await;
-        let (entry, stored_at) = entries.get(key)?;
+        let (entry, stored_at) = entries.items.get(key)?;
         let age = stored_at.elapsed();
         if is_expired(age, self.stale_max) {
             return None;
@@ -542,26 +556,35 @@ impl PackumentCacheBackend for InProcessPackumentCache {
 
     async fn set(&self, key: &str, _prefix: &str, entry: CachedPackument) {
         let mut entries = self.entries.write().await;
-        entries.retain(|_, (_, at)| !is_expired(at.elapsed(), self.stale_max));
-        if entries.len() >= self.max_entries && !entries.contains_key(key) {
-            // At cap with only live entries left: evict the oldest so the
-            // map never exceeds the cap.
-            if let Some(oldest) = entries
-                .iter()
-                .max_by_key(|(_, (_, at))| at.elapsed())
-                .map(|(k, _)| k.clone())
-            {
-                entries.remove(&oldest);
-            }
+        if entries.remove(key) {
+            entries.oldest_first.retain(|k| k.as_ref() != key);
         }
-        entries.insert(key.to_string(), (entry, Instant::now()));
+        let size = entry.bytes.len();
+        if size > self.max_bytes {
+            return;
+        }
+        let now = Instant::now();
+        while let Some(oldest) = entries.oldest_first.front() {
+            if entries.items.len() < self.max_entries
+                && entries.bytes <= self.max_bytes - size
+                && !is_expired(now.duration_since(entries.items[oldest].1), self.stale_max)
+            {
+                break;
+            }
+            let oldest = entries.oldest_first.pop_front().unwrap();
+            entries.remove(&oldest);
+        }
+        let key = Arc::<str>::from(key);
+        entries.bytes += size;
+        entries.oldest_first.push_back(key.clone());
+        entries.items.insert(key, (entry, now));
     }
 
     async fn invalidate_prefix(&self, prefix: &str) {
-        self.entries
-            .write()
-            .await
-            .retain(|k, _| !k.starts_with(prefix));
+        let mut entries = self.entries.write().await;
+        entries.items.retain(|k, _| !k.starts_with(prefix));
+        entries.oldest_first.retain(|k| !k.starts_with(prefix));
+        entries.bytes = entries.items.values().map(|(e, _)| e.bytes.len()).sum();
     }
 }
 
@@ -1717,7 +1740,7 @@ mod tests {
 
         // A write sweeps the expired entry out of the map entirely.
         backend.set("new", "", entry(b"{}")).await;
-        assert!(!backend.entries.read().await.contains_key("old"));
+        assert!(!backend.entries.read().await.items.contains_key("old"));
         assert!(backend.get("new").await.is_some());
     }
 
@@ -1746,7 +1769,29 @@ mod tests {
         );
         assert!(backend.get("older").await.is_some());
         assert!(backend.get("newest").await.is_some());
-        assert!(backend.entries.read().await.len() <= 2);
+        assert!(backend.entries.read().await.items.len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn local_body_budget_handles_replacement_invalidation_and_oversize() {
+        let mut backend = InProcessPackumentCache::new(Duration::from_secs(60));
+        backend.max_bytes = 6;
+        for key in ["a", "b", "c"] {
+            backend.set(key, "", entry(b"12")).await;
+        }
+        backend.set("a", "", entry(b"1")).await;
+        backend.set("d", "", entry(b"12345")).await;
+        assert!(backend.get("b").await.is_none());
+        assert!(backend.get("c").await.is_none());
+        assert!(backend.get("a").await.is_some());
+        backend.invalidate_prefix("d").await;
+        backend.set("e", "", entry(b"12345")).await;
+        backend.set("e", "", entry(b"1234567")).await;
+        assert!(backend.get("e").await.is_none());
+        assert!(backend.get("a").await.is_some());
+        let cache = backend.entries.read().await;
+        assert_eq!(cache.bytes, 1);
+        assert_eq!(cache.oldest_first.len(), 1);
     }
 
     #[tokio::test]

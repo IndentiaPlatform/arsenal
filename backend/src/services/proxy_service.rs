@@ -6168,6 +6168,7 @@ impl OwnedBufferedFill {
 #[derive(Clone)]
 pub struct ProxyService {
     db: StorePool,
+    pub(crate) downloads: Arc<proxy_catalog::downloads::Writer>,
     storage: Arc<StorageService>,
     /// Per-Remote proxy-cache byte cap (#4660), shared with the persister.
     cache_cap: Arc<ProxyCacheCap>,
@@ -6399,6 +6400,7 @@ impl ProxyService {
 
         Self {
             db,
+            downloads: Arc::default(),
             storage,
             cache_cap,
             cache_store,
@@ -22880,7 +22882,7 @@ mod tests {
                 .expect("an over-quota object is still streamed to the client");
             assert_eq!(drain_stream(handle.body).await.len(), jar.len());
             crate::api::handlers::proxy_helpers::record_proxy_download_via(
-                &pool, &proxy, repo_id, &repo_key, jar_path, &ctx,
+                &proxy, repo_id, &repo_key, jar_path, &ctx,
             )
             .await;
         }
