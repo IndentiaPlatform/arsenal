@@ -974,8 +974,9 @@ jobs:
     # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
     # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
     # tests, plus the instrumented dependency graph when the cache misses.
-    # 100 on a self-hosted runner (vars.LINUX_RUNNER), which two jobs share.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    # Keep time for provisioning, tests and coverage after the longer
+    # instrumented router build on a shared self-hosted runner.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 120 || 100) || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1159,9 +1160,10 @@ jobs:
       # log, instead of running into the 60-minute job ceiling.
       - name: Build instrumented test binaries
         id: build
-        # 50 on a self-hosted runner (vars.LINUX_RUNNER): two Rust jobs share
-        # its cores there, and the router leg ran past 30 under that load.
-        timeout-minutes: ${{ vars.LINUX_RUNNER && 50 || 30 }}
+        # The self-hosted router leg compiles both targets sequentially.
+        # Run 52048989638 took 40m29s for the library alone before the
+        # combined 50-minute budget expired while the bins were building.
+        timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 90 || 60) || 30 }}
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace

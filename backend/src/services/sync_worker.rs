@@ -2024,7 +2024,7 @@ const RESUME_PAUSE: Duration = if cfg!(test) {
 /// Drive the same claim, transfer plan, HTTP requests and accounting as the
 /// background worker, after a test client has finished its early pull.
 #[cfg(test)]
-#[allow(dead_code)] // Only the OCI handler shard calls this helper.
+#[allow(dead_code)] // Only the handler shard calls this shared test helper.
 pub(crate) async fn deliver_test_artifact(db: &StorePool, peer_id: Uuid, endpoint: &str) -> i64 {
     let claimed = claim_pending_sync_tasks(db, peer_id, 1, 1, 3, "peer-test", 60.0)
         .await
