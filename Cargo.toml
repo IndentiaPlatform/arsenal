@@ -154,12 +154,12 @@ opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto",
 tracing-opentelemetry = "0.34"
 
 # Metrics
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 # `layers::Fanout` puts the Prometheus and OTel recorders side by side (#4337);
 # it needs no feature. The backend's dev-dependencies add `debugging` for the
 # `DebuggingRecorder` tests.
-metrics-util = { version = "0.20", default-features = false }
+metrics-util = { version = "0.21", default-features = false }
 
 # Error handling
 thiserror = "2.0"
