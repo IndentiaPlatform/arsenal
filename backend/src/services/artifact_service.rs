@@ -6725,17 +6725,18 @@ mod tests {
         assert_eq!(hosted_after, 0, "re-delete must not decrement again");
     }
 
-    // ---- #3064 migration 192: seeded backfill behaviour ------------------
+    // ---- Maven coordinate lookup schema -----------------------------------
 
     #[test]
-    fn registry_schema_carries_maven_package_versions() {
+    fn registry_schema_indexes_maven_coordinates() {
         let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
-        let (_, versions) = ddl
-            .split_once("CREATE TABLE \"package_versions\" (")
-            .expect("catalog version table");
-        let (versions, _) = versions.split_once("\n);").expect("end of version table");
-        assert!(versions.contains("\"version\" TEXT NOT NULL"));
-        assert!(versions.contains("UNIQUE (package_id, version)"));
+        for required in [
+            "idx_artifact_metadata_maven_gav",
+            "metadata ->> 'groupId'",
+            "metadata ->> 'artifactId'",
+        ] {
+            assert!(ddl.contains(required), "missing {required}");
+        }
     }
 
     /// #3411: the generic upload API must still emit `artifact.uploaded`

@@ -13258,14 +13258,10 @@ mod tests {
              repository` here, which told the holder of a self-service scoped token that the \
              repository exists"
         );
-        assert_eq!(
-            missing_head,
-            (StatusCode::NOT_FOUND, String::new()),
-            "a missing repository answers HEAD with 404 and no body"
-        );
+        assert_eq!(missing_head, (StatusCode::NOT_FOUND, String::new()));
         assert_eq!(
             private_head, missing_head,
-            "#3717: HEAD must give the same response for private and missing repositories"
+            "#3717: HEAD must hide repository existence"
         );
 
         // The `non_mutating_post` routes take the read shape too.
