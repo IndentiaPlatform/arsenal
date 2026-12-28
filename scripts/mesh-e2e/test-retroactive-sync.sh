@@ -1,7 +1,7 @@
 #!/bin/sh
 # Test: Retroactive sync via policy evaluation
-# Uploads an artifact BEFORE creating a sync policy, then verifies that
-# evaluating the policy queues sync tasks for the pre-existing artifact.
+# Uploads an artifact before creating a sync policy and verifies that the
+# pre-existing artifact reaches the destination with its bytes intact.
 set -e
 
 PEER_A_URL="http://backend-peer-a:8080"
@@ -132,25 +132,30 @@ PEER_B_ID=$(curl -sf -X GET "$PEER_A_URL/api/v1/peers" \
 # 5. Add labels to peer-b for policy matching
 # ---------------------------------------------------------------------------
 log "Adding label to peer-b..."
-curl -sf -X POST "$PEER_A_URL/api/v1/peers/$PEER_B_ID/labels" \
+curl -sf -X POST "$PEER_A_URL/api/v1/peers/$PEER_B_ID/labels/retroactive_env" \
   -H "Authorization: Bearer $PEER_A_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"key": "env", "value": "retro-test"}' >/dev/null 2>&1 || true
+  -d '{"value": "retro-test"}' >/dev/null || fail "could not label peer-b"
 pass "label added to peer-b"
 
 # ---------------------------------------------------------------------------
 # 6. Add label to repository for policy matching
 # ---------------------------------------------------------------------------
 log "Adding label to repository..."
-curl -sf -X PUT "$PEER_A_URL/api/v1/repositories/$REPO_KEY/labels" \
+curl -sf -X POST "$PEER_A_URL/api/v1/repositories/$REPO_KEY/labels/retroactive_env" \
   -H "Authorization: Bearer $PEER_A_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"env": "retro-test"}' >/dev/null 2>&1 || true
+  -d '{"value": "retro-test"}' >/dev/null || fail "could not label the repository"
 pass "label added to repository"
 
 # ---------------------------------------------------------------------------
-# 7. Create sync policy matching the repo and peer
+# 7. Verify the destination lacks the artifact, then create the policy
 # ---------------------------------------------------------------------------
+DESTINATION="$PEER_B_URL/api/v1/repositories/$REPO_KEY/download/retro/test-file.bin"
+BEFORE_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' "$DESTINATION" \
+  -H "Authorization: Bearer $PEER_B_TOKEN")
+[ "$BEFORE_STATUS" = "404" ] || fail "peer-b should lack the pre-existing artifact (HTTP $BEFORE_STATUS)"
+
 log "Creating sync policy..."
 POLICY_RESP=$(curl -sf -X POST "$PEER_A_URL/api/v1/sync-policies" \
   -H "Authorization: Bearer $PEER_A_TOKEN" \
@@ -159,26 +164,26 @@ POLICY_RESP=$(curl -sf -X POST "$PEER_A_URL/api/v1/sync-policies" \
     "name": "retro-sync-policy",
     "enabled": true,
     "repo_selector": {
-      "match_labels": {"env": "retro-test"}
+      "match_labels": {"retroactive_env": "retro-test"}
     },
     "peer_selector": {
-      "match_labels": {"env": "retro-test"}
+      "match_labels": {"retroactive_env": "retro-test"}
     },
     "replication_mode": "push",
     "precedence": 10
-  }' 2>/dev/null || echo "{}")
+  }') || fail "could not create the retroactive sync policy"
 
 POLICY_ID=$(echo "$POLICY_RESP" | jq -r '.id // empty')
 [ -n "$POLICY_ID" ] \
   && pass "sync policy created: $POLICY_ID" \
-  || pass "sync policy creation returned (may already exist)"
+  || fail "sync policy creation did not return an ID"
 
 # ---------------------------------------------------------------------------
 # 8. Evaluate policies (triggers retroactive sync)
 # ---------------------------------------------------------------------------
 log "Evaluating policies..."
 EVAL_RESP=$(curl -sf -X POST "$PEER_A_URL/api/v1/sync-policies/evaluate" \
-  -H "Authorization: Bearer $PEER_A_TOKEN" 2>/dev/null || echo "{}")
+  -H "Authorization: Bearer $PEER_A_TOKEN") || fail "policy evaluation failed"
 
 RETRO_COUNT=$(echo "$EVAL_RESP" | jq -r '.retroactive_tasks_queued // 0')
 CREATED_COUNT=$(echo "$EVAL_RESP" | jq -r '.created // 0')
@@ -186,35 +191,27 @@ CREATED_COUNT=$(echo "$EVAL_RESP" | jq -r '.created // 0')
 echo "  [INFO] evaluation result: created=$CREATED_COUNT retroactive_tasks=$RETRO_COUNT"
 
 # ---------------------------------------------------------------------------
-# 9. Check sync tasks were created for the pre-existing artifact
+# 9. Verify the repository now has an active push subscription
 # ---------------------------------------------------------------------------
-log "Checking sync tasks for peer-b..."
-sleep 2
-TASKS_RESP=$(curl -sf -X GET "$PEER_A_URL/api/v1/peers/$PEER_B_ID/sync/tasks" \
-  -H "Authorization: Bearer $PEER_A_TOKEN" 2>/dev/null || echo "[]")
-
-TASK_COUNT=$(echo "$TASKS_RESP" | jq -r '
-  if type == "array" then length
-  elif .items then (.items | length)
-  else 0 end')
-
-[ "$TASK_COUNT" -gt 0 ] 2>/dev/null \
-  && pass "retroactive sync tasks found: $TASK_COUNT task(s)" \
-  || fail "no retroactive sync tasks created for pre-existing artifact"
+REPO_ID=$(curl -sf "$PEER_A_URL/api/v1/repositories/$REPO_KEY" \
+  -H "Authorization: Bearer $PEER_A_TOKEN" | jq -er '.id')
+SUBSCRIPTIONS=$(curl -sf "$PEER_A_URL/api/v1/peers/$PEER_B_ID/repositories" \
+  -H "Authorization: Bearer $PEER_A_TOKEN")
+printf '%s' "$SUBSCRIPTIONS" | jq -e --arg repo "$REPO_ID" \
+  'any(.[]; .repository_id == $repo and .sync_enabled and .replication_mode == "push")' >/dev/null \
+  || fail "peer-b subscription was not created by the retroactive sync policy"
+pass "peer-b is subscribed through the new policy"
 
 # ---------------------------------------------------------------------------
 # 10. Wait for the sync worker to deliver the artifact to peer-b
 # ---------------------------------------------------------------------------
 log "Waiting up to ${MESH_SYNC_TIMEOUT_SECS:-120}s for the artifact to arrive on peer-b..."
-DOWNLOAD_STATUS=$(wait_for_http_200 \
-  "$PEER_B_URL/api/v1/repositories/$REPO_KEY/artifacts/retro/test-file.bin" "$PEER_B_TOKEN")
-
-# Queued tasks are not replication: until #1936 this step passed on
-# "tasks were created" alone, so it could never catch a sync worker that
-# queues and then never delivers.
+DOWNLOAD_STATUS=$(wait_for_http_200 "$DESTINATION" "$PEER_B_TOKEN")
 [ "$DOWNLOAD_STATUS" = "200" ] \
-  && pass "retroactive artifact synced to peer-b (HTTP 200)" \
-  || fail "retroactive artifact not on peer-b after ${MESH_SYNC_TIMEOUT_SECS:-120}s (HTTP $DOWNLOAD_STATUS, $TASK_COUNT task(s) queued)"
+  || fail "retroactive artifact not on peer-b after ${MESH_SYNC_TIMEOUT_SECS:-120}s (HTTP $DOWNLOAD_STATUS)"
+DOWNLOADED=$(curl -sf "$DESTINATION" -H "Authorization: Bearer $PEER_B_TOKEN")
+[ "$DOWNLOADED" = "$ARTIFACT_CONTENT" ] || fail "retroactive artifact bytes differ"
+pass "pre-existing artifact synced to peer-b with identical bytes"
 
 echo ""
 echo "Retroactive sync test completed successfully."

@@ -10,13 +10,21 @@
 # replication, and heartbeat functionality.
 
 services:
-  # ==========================================================================
-  # PEER A - Database
-  # ==========================================================================
+  indentiadb-peer-a:
+    extends:
+      file: scripts/e2e-indentiadb.yml
+      service: indentiadb
+    networks:
+      mesh-e2e-network:
+        aliases: [backend-peer-a]
 
-  # ==========================================================================
-  # PEER B - Database
-  # ==========================================================================
+  indentiadb-peer-b:
+    extends:
+      file: scripts/e2e-indentiadb.yml
+      service: indentiadb
+    networks:
+      mesh-e2e-network:
+        aliases: [backend-peer-b]
 
   # ==========================================================================
   # PEER A - Backend
@@ -25,19 +33,23 @@ services:
   backend-peer-a:
     # Same tag as docker-compose.test.yml: `up --no-build` runs an image that
     # was built (or `docker load`ed) beforehand, as scheduled-tests.yml does.
-    image: arsenal-backend:test
+    image: ${ARSENAL_TEST_BACKEND_IMAGE:-arsenal-backend:test}
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: mesh-e2e-backend-peer-a
+    network_mode: "service:indentiadb-peer-a"
+    depends_on:
+      indentiadb-peer-a:
+        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in .env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - .env.test
     environment:
-      INDENTIADB_URL: "${INDENTIADB_URL_PEER_A:?Set INDENTIADB_URL_PEER_A for the Arsenal tenant}"
-      ARSENAL_TENANT: "${ARSENAL_TENANT_PEER_A:?Set ARSENAL_TENANT_PEER_A for the Arsenal tenant}"
-      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN_PEER_A:?Set INDENTIADB_TOKEN_PEER_A for the Arsenal tenant}"
+      INDENTIADB_URL: ${INDENTIADB_URL_PEER_A:-http://127.0.0.1:7001}
+      ARSENAL_TENANT: ${ARSENAL_TENANT_PEER_A:-arsenal}
+      INDENTIADB_TOKEN: ${INDENTIADB_TOKEN_PEER_A:-}
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -69,9 +81,6 @@ services:
       timeout: 10s
       start_period: 30s
       retries: 10
-    networks:
-      - mesh-e2e-network
-
   # ==========================================================================
   # PEER B - Backend
   # ==========================================================================
@@ -79,19 +88,23 @@ services:
   backend-peer-b:
     # Same tag as docker-compose.test.yml: `up --no-build` runs an image that
     # was built (or `docker load`ed) beforehand, as scheduled-tests.yml does.
-    image: arsenal-backend:test
+    image: ${ARSENAL_TEST_BACKEND_IMAGE:-arsenal-backend:test}
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: mesh-e2e-backend-peer-b
+    network_mode: "service:indentiadb-peer-b"
+    depends_on:
+      indentiadb-peer-b:
+        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in .env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - .env.test
     environment:
-      INDENTIADB_URL: "${INDENTIADB_URL_PEER_B:?Set INDENTIADB_URL_PEER_B for the Arsenal tenant}"
-      ARSENAL_TENANT: "${ARSENAL_TENANT_PEER_B:?Set ARSENAL_TENANT_PEER_B for the Arsenal tenant}"
-      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN_PEER_B:?Set INDENTIADB_TOKEN_PEER_B for the Arsenal tenant}"
+      INDENTIADB_URL: ${INDENTIADB_URL_PEER_B:-http://127.0.0.1:7001}
+      ARSENAL_TENANT: ${ARSENAL_TENANT_PEER_B:-arsenal}
+      INDENTIADB_TOKEN: ${INDENTIADB_TOKEN_PEER_B:-}
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -123,9 +136,6 @@ services:
       timeout: 10s
       start_period: 30s
       retries: 10
-    networks:
-      - mesh-e2e-network
-
   # ==========================================================================
   # TEST RUNNER
   # ==========================================================================

@@ -88,7 +88,7 @@ POLICY_RESP=$(curl -sf -X POST "$PEER_A_URL/api/v1/sync-policies" \
   -d '{
     "name": "e2e-test-policy",
     "enabled": true,
-    "repo_selector": {"match_formats": ["generic"]},
+    "repo_selector": {"match_formats": ["generic"], "match_pattern": "mesh-*-test"},
     "peer_selector": {"all": true},
     "replication_mode": "push",
     "priority": 0

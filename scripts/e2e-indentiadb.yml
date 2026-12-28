@@ -1,0 +1,10 @@
+services:
+  indentiadb:
+    # Match the Community Edition build used by docker-compose.yml.
+    image: ${INDENTIADB_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/health"]
+      interval: 3s
+      timeout: 5s
+      start_period: 15s
+      retries: 20

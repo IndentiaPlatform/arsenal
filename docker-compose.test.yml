@@ -29,12 +29,25 @@ services:
   # INFRASTRUCTURE SERVICES (Always available)
   # ==========================================================================
 
+  # Sharing the test DB's network namespace keeps its HTTP API on loopback.
+  indentiadb:
+    extends:
+      file: scripts/e2e-indentiadb.yml
+      service: indentiadb
+    networks:
+      e2e-test-network:
+        aliases: [backend]
+
   backend:
-    image: arsenal-backend:test
+    image: ${ARSENAL_TEST_BACKEND_IMAGE:-arsenal-backend:test}
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: e2e-test-backend
+    network_mode: "service:indentiadb"
+    depends_on:
+      indentiadb:
+        condition: service_healthy
     # THROWAWAY CREDENTIAL — NOT for deployment (#3490). Supplies ADMIN_PASSWORD
     # (and, for the test containers below, ADMIN_PASS). The value is defined
     # ONCE, in .env.test at the repository root, and nowhere else: a default
@@ -51,9 +64,9 @@ services:
     env_file:
       - .env.test
     environment:
-      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
-      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
-      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
+      INDENTIADB_URL: ${INDENTIADB_URL:-http://127.0.0.1:7001}
+      ARSENAL_TENANT: ${ARSENAL_TENANT:-arsenal}
+      INDENTIADB_TOKEN: ${INDENTIADB_TOKEN:-}
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -83,9 +96,6 @@ services:
       timeout: 10s
       start_period: 30s
       retries: 10
-    networks:
-      - e2e-test-network
-
   trivy:
     image: ghcr.io/aquasecurity/trivy:0.76.0
     container_name: e2e-test-trivy
