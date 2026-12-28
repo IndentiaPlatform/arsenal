@@ -507,7 +507,11 @@ async fn held_configuration_lock_returns_conflict_without_partial_artifacts_4216
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    let mut config = f.pool.begin().await.unwrap();
+    // A competing node has its own projection and shares the layout lease.
+    let other = tdh::try_pool()
+        .await
+        .expect("independent configuration pool");
+    let mut config = other.begin().await.unwrap();
     rpm_layout::set_depth(&mut config, f.repo_id, 2)
         .await
         .unwrap();
@@ -826,7 +830,8 @@ async fn resending_the_current_depth_does_not_contend_with_uploads_4216() {
     };
     depth(&f, 1, StatusCode::OK).await;
     // An in-flight artifact write holds the shared layout lock until commit.
-    let mut upload = f.pool.begin().await.unwrap();
+    let other = tdh::try_pool().await.expect("independent upload pool");
+    let mut upload = other.begin().await.unwrap();
     arsenal_store::query("SELECT registry_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))")
         .bind(f.repo_id)
         .execute(&mut *upload)
