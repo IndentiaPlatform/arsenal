@@ -1,6 +1,9 @@
 //! Rebuildable in-process query evaluator. No file, network endpoint, or
 //! fallback persistence. Only IndentiaDB can acknowledge a write.
-use crate::engine::{Engine, Snapshot, overview::Overview};
+use crate::engine::{
+    Engine, Snapshot,
+    overview::{Overview, Section},
+};
 use crate::{Cell, Error, Response, Result, graph::Remote, plan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,9 +50,31 @@ fn decode(v: Value) -> Result<Cell> {
         ),
     })
 }
+// Revisions contain complete rows. Walking backwards only needs the first
+// value (including a deletion) for each row, even across a long history.
+fn replay_latest(state: &mut Snapshot, changes: Vec<Change>) -> Result<()> {
+    for c in changes.into_iter().rev() {
+        let fields = c
+            .fields
+            .map(|v| {
+                v.into_iter()
+                    .map(decode)
+                    .collect::<Result<Vec<_>>>()
+                    .map(Arc::new)
+            })
+            .transpose()?;
+        let key = (c.table, c.id);
+        if !state.dirty.contains(&key) {
+            state.put(&key.0, c.id, fields)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct View {
     pub db: Engine,
-    overview: Option<Overview>,
+    pub(crate) indexes: std::collections::HashMap<Section, Overview>,
+    pub(crate) building: Arc<tokio::sync::Mutex<()>>,
     head: String,
     pub invalidations: Arc<Mutex<Vec<(String, String)>>>,
 }
@@ -57,19 +82,23 @@ impl View {
     pub fn new() -> Result<Self> {
         let invalidations = Arc::default();
         let db = Engine::new(Arc::clone(&invalidations))?;
-        let overview = Some(Overview::rebuild(&db.state)?);
         Ok(Self {
             db,
-            overview,
+            indexes: Default::default(),
+            building: Arc::default(),
             head: String::new(),
             invalidations,
         })
     }
-    pub(crate) fn overview(&mut self) -> Result<(&Overview, &Snapshot)> {
-        if self.overview.is_none() {
-            self.overview = Some(Overview::rebuild(&self.db.state)?);
+    #[cfg(test)]
+    pub(crate) fn overview(
+        &mut self,
+        kind: Section,
+    ) -> Result<(&Overview, &crate::engine::Snapshot)> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.indexes.entry(kind) {
+            slot.insert(Overview::rebuild(&self.db.state, kind)?);
         }
-        Ok((self.overview.as_ref().unwrap(), &self.db.state))
+        Ok((&self.indexes[&kind], &self.db.state))
     }
 
     /// Apply only the final delta after successful publication or validated
@@ -80,14 +109,15 @@ impl View {
             .stack
             .last()
             .ok_or(Error::InvalidSavePointStatement)?;
-        if !self.db.state.dirty.is_empty()
-            && let Some(index) = &mut self.overview
-            && let Err(error) = index.update(before, &self.db.state)
-        {
-            // A committed write must never be reported as failed because of
-            // a derived index. Discard partial state and retry on the next read.
-            tracing::warn!(%error, "discarding registry overview index");
-            self.overview = None;
+        if !self.db.state.dirty.is_empty() {
+            self.indexes.retain(|kind, index| {
+                if let Err(error) = index.update(*kind, before, &self.db.state) {
+                    // A derived index must never turn a committed write into an error.
+                    tracing::warn!(%error, ?kind, "discarding registry overview index");
+                    return false;
+                }
+                true
+            });
         }
         self.db.release()?;
         self.db.state.dirty.clear();
@@ -101,31 +131,24 @@ impl View {
     pub fn head(&self) -> &str {
         &self.head
     }
+    #[cfg(test)]
     fn apply(&mut self, items: Vec<Revision>) -> Result<()> {
-        self.db.begin();
-        let applied = (|| {
-            for revision in items.into_iter().rev() {
-                for c in revision.changes {
-                    let fields = c
-                        .fields
-                        .map(|v| {
-                            v.into_iter()
-                                .map(decode)
-                                .collect::<Result<Vec<_>>>()
-                                .map(Arc::new)
-                        })
-                        .transpose()?;
-                    self.db.state.put(&c.table, c.id, fields)?;
-                }
-            }
-            self.db.verify(true)
-        })();
-        if applied.is_ok() {
-            self.finish_revision()?;
-        } else {
-            self.db.rollback();
+        let mut state = self.db.state.clone();
+        state.dirty.clear();
+        for revision in items {
+            replay_latest(&mut state, revision.changes)?;
         }
-        applied
+        self.install(state)
+    }
+
+    fn install(&mut self, state: Snapshot) -> Result<()> {
+        self.db.begin();
+        self.db.state = state;
+        if let Err(e) = self.db.verify(true) {
+            self.db.rollback();
+            return Err(e);
+        }
+        self.finish_revision()
     }
     pub async fn refresh(&mut self, remote: &Remote) -> Result<Vec<(String, String)>> {
         self.abort();
@@ -135,7 +158,10 @@ impl View {
         if self.head == head {
             return Ok(vec![]);
         }
-        let mut changes = vec![];
+        // Keep replay private until the entire chain has passed verification.
+        let mut state = self.db.state.clone();
+        state.dirty.clear();
+        let mut events = Vec::new();
         let mut next = head.clone();
         while next != self.head {
             if next.is_empty() {
@@ -144,15 +170,12 @@ impl View {
             let data = remote.load(&next).await?;
             let revision: Revision =
                 serde_json::from_str(&data).map_err(|_| Error::invalid("revision payload"))?;
-            next = revision.parent.clone();
-            changes.push(revision);
+            next = revision.parent;
+            replay_latest(&mut state, revision.changes)?;
+            events.extend(revision.events.into_iter().rev());
         }
-        let events = changes
-            .iter_mut()
-            .rev()
-            .flat_map(|revision| std::mem::take(&mut revision.events))
-            .collect();
-        self.apply(changes)?;
+        events.reverse();
+        self.install(state)?;
         self.head = head;
         Ok(events)
     }
@@ -346,7 +369,7 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     let mut chunk = vec![];
     let mut bytes = 0;
     for table in archive::tables() {
-        for (&id, row) in view.db.state.rows(table)? {
+        for (&id, row) in view.db.state.rows(table)?.iter() {
             let fields = row.iter().cloned().map(encode).collect();
             let change = Change {
                 table: table.to_string(),
@@ -409,7 +432,7 @@ fn fingerprint(db: &Engine) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     for table in crate::archive::tables() {
-        for (&id, row) in db.state.rows(table)? {
+        for (&id, row) in db.state.rows(table)?.iter() {
             let data = std::iter::once(Cell::Integer(id))
                 .chain(row.iter().cloned())
                 .map(encode)
@@ -467,7 +490,7 @@ mod tests {
         let second = publish(&mut writer);
         // IndentiaDB returns the latest revision first.
         reader.apply(vec![second, first]).unwrap();
-        let totals = &reader.overview().unwrap().0.totals;
+        let totals = &reader.overview(Section::Storage).unwrap().0.totals;
         assert_eq!(totals.repositories[&repo], (1, 1, 200));
         assert_eq!((totals.binaries_count, totals.binaries_bytes), (1, 200));
 
@@ -481,13 +504,29 @@ mod tests {
             fields: None,
         });
         assert!(reader.apply(vec![invalid]).is_err());
-        assert_eq!(reader.overview().unwrap().0.totals.artifacts_count, 1);
+        assert_eq!(
+            reader
+                .overview(Section::Storage)
+                .unwrap()
+                .0
+                .totals
+                .artifacts_count,
+            1
+        );
         reader
             .apply(vec![revision(
                 json!([{"table":"artifacts","id":deletion,"fields":null}]),
             )])
             .unwrap();
-        assert_eq!(reader.overview().unwrap().0.totals.artifacts_count, 0);
+        assert_eq!(
+            reader
+                .overview(Section::Storage)
+                .unwrap()
+                .0
+                .totals
+                .artifacts_count,
+            0
+        );
     }
 
     /// `n` permission targets and one principal per target, as revision changes.
@@ -1264,7 +1303,7 @@ mod tests {
     fn rows_move_on_write_while_an_index_holds_a_weak_reference() {
         // `engine::current` relies on this: a write through `make_mut` never
         // leaves the rows at the address an index recorded.
-        let mut rows: Arc<std::collections::BTreeMap<i64, Arc<Vec<Cell>>>> = Arc::default();
+        let mut rows: Arc<crate::engine::Rows> = Arc::default();
         let seen = Arc::downgrade(&rows);
         let before = Arc::as_ptr(&rows);
         Arc::make_mut(&mut rows).insert(1, Arc::new(vec![]));
@@ -1482,7 +1521,10 @@ mod tests {
                 .len(),
             1
         );
-        v.apply(vec![revision(json!([deletion]))]).unwrap();
+        // An older value in the same catch-up must not resurrect a deleted row.
+        v.apply(vec![revision(json!([deletion])), revision(json!([change]))])
+            .unwrap();
+        assert_eq!(v.db.state.tables["advisory_deltas"].len(), 0);
         let created = v
             .run(
                 "INSERT INTO advisory_deltas(ecosystem,name) VALUES ('maven',$1) RETURNING id",

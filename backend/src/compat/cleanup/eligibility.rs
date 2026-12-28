@@ -8,9 +8,8 @@
 //! any letter case), the threshold (a number `>= 0`, in days) and the
 //! packages list (1 to 1000 entries). A valid request answers
 //! `{"packages":[...]}` holding the entries that name an existing package
-//! (and version, when given) whose last download (its creation when never
-//! downloaded) is older than the threshold; unknown packages and
-//! repositories give an empty list.
+//! (and version, when given) whose creation and any recorded download precede
+//! the threshold; unknown packages and repositories give an empty list.
 
 use axum::{
     extract::{Path, State},
@@ -102,11 +101,9 @@ fn text<'a>(entry: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
         .find_map(|k| entry.get(*k).and_then(Value::as_str))
 }
 
-/// Whether a package version was last downloaded (created, when never
-/// downloaded) more than `days` ago.
+/// Whether a package version was created more than `days` ago and has no newer download.
 fn stale(cand: &Candidate, days: f64, now: DateTime<Utc>) -> bool {
-    let last = cand.last_downloaded.unwrap_or(cand.created);
-    last < now - Duration::seconds((days * 86_400.0) as i64)
+    cand.last_activity() < now - Duration::seconds((days * 86_400.0) as i64)
 }
 
 /// The entries naming an existing, stale package (and version, when the
