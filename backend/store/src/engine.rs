@@ -301,6 +301,19 @@ pub(crate) struct Engine {
     fixtures: Vec<Arc<Rule>>,
 }
 impl Engine {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn has_equality_index(&self, table: &str, columns: &[&str]) -> bool {
+        self.eq_index.iter().any(|((name, positions), (_, index))| {
+            name == table
+                && index.is_some()
+                && columns.iter().all(|column| {
+                    positions
+                        .iter()
+                        .any(|&i| CAT.tables[table].fields[i] == *column)
+                })
+        })
+    }
+
     pub fn new(events: Events) -> Result<Self> {
         let mut functions = plan::Functions::default();
         plan::register(&mut functions, events.clone())?;
