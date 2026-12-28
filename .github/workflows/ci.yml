@@ -3587,6 +3587,13 @@ jobs:
             memory=${{ runner.environment == 'self-hosted' && '32g' || '12g' }}
             memory-swap=${{ runner.environment == 'self-hosted' && '36g' || '27g' }}
 
+      # Buildx setup only applies driver options when creating a builder.
+      - name: Apply memory limit to the retained builder
+        if: ${{ runner.environment == 'self-hosted' }}
+        env:
+          BUILDKIT_NODE: ${{ fromJSON(steps.buildx.outputs.nodes)[0].name }}
+        run: docker update --memory 32g --memory-swap 36g "buildx_buildkit_${BUILDKIT_NODE}"
+
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
