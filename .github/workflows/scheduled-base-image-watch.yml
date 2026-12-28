@@ -1,20 +1,7 @@
 name: Scheduled Base Image Watch
 
-# Ask, off the release path, the questions the Docker Publish security gate
-# only asks at the worst possible moment (#3755).
-#
-# docker/Dockerfile.scanner-adapter pins its trivy stage by digest because the
-# sibling repository rebuilds weekly; the comment above that `FROM` says in so
-# many words that "the digest below will need moving again". Until this
-# workflow existed, nothing here noticed when it did: the first signal was the
-# `Trivy gate - Scanner Adapter` step in docker-publish.yml going red during a
-# cut, which is how CVE-2026-84304 blocked a release until the sibling was
-# patched, tagged and repointed by hand (#3753).
-#
-# Deliberately separate from scheduled-container-scan.yml: that one scans the
-# images we PUBLISH (visibility only, exit-code 0, nothing gated); this one
-# scans an image we CONSUME and it gates, because a finding here is a publish
-# that is already going to fail.
+# Look for vulnerabilities in the current Trivy build before Docker Publish.
+# The build stays local to the runner. The scan uses the publish gate's policy.
 
 on:
   schedule:
@@ -29,7 +16,7 @@ permissions:
 
 jobs:
   base-image-watch:
-    name: Pinned base image watch
+    name: Scanner Trivy build watch
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
@@ -40,42 +27,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The scan target is aquasecurity/trivy; Trivy reads the
-      # docker config this writes.
-      - name: Log in to Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      # NOTE: trivy binary extracted from the official GHCR image because the
-      # aquasecurity/trivy GitHub repo was wiped (no releases/tags). Same
-      # technique and same version as scheduled-container-scan.yml.
+      - name: Build the bundled Trivy image
+        run: |
+          docker buildx build --file docker/Dockerfile.scanner-adapter \
+            --target trivy --tag "arsenal-trivy-watch:${GITHUB_SHA}" --load .
+
       - name: Install Trivy
         run: |
-          CONTAINER_ID=$(docker create ghcr.io/aquasecurity/trivy:0.76.0)
-          docker cp "$CONTAINER_ID:/usr/local/bin/trivy" /usr/local/bin/trivy
-          docker rm "$CONTAINER_ID"
-          trivy --version
+          container_id=$(docker create --pull=always ghcr.io/aquasecurity/trivy:0.76.0)
+          trap 'docker rm "$container_id" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          docker cp "$container_id:/usr/local/bin/trivy" "$RUNNER_TEMP/trivy-bin/trivy"
+          "$RUNNER_TEMP/trivy-bin/trivy" --version
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
 
-      # exit 0 = clean (possibly stale), 1 = a CRITICAL/HIGH fixed finding on a
-      # pinned digest, 2 = something could not be measured. The three are kept
-      # apart here for the same reason the script keeps them apart: an
-      # unmeasured pin must never be reported as a clean one.
-      - name: Check pinned base images
+      - name: Scan the rebuilt Trivy image
         id: watch
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          ./scripts/ci/check-pinned-base-images.sh 2>&1 | tee base-image-watch.txt
+          ./scripts/ci/check-pinned-base-images.sh --local-image "arsenal-trivy-watch:${GITHUB_SHA}" 2>&1 | tee base-image-watch.txt
           status=${PIPESTATUS[0]}
           set -e
           echo "status=${status}" >> "$GITHUB_OUTPUT"
           {
-            echo "## Pinned Base Image Watch"
+            echo "## Scanner Trivy Build Watch"
             echo
             echo '```'
             cat base-image-watch.txt
@@ -119,10 +97,7 @@ jobs:
             });
             const tracker = existing.data.find(i => i.title.includes(TITLE_KEY));
 
-            // status 2 is INFRA: we could not measure, which is not a finding
-            // about anyone's image. Filing a security issue for a dead token or
-            // a 5xx would train people to close these unread, so the job just
-            // fails loudly below and no issue is written.
+            // An unmeasurable image fails the job without opening a vulnerability issue.
             if (status !== '1') {
               if (status === '0' && tracker) {
                 // The condition cleared — say so and close, so the tracker
@@ -132,9 +107,8 @@ jobs:
                   repo: context.repo.repo,
                   issue_number: tracker.number,
                   body: [
-                    'Every digest-pinned base image now scans clean under the publish',
-                    'gate\'s configuration. Closing; the weekly watch will reopen a',
-                    'tracker if this regresses.',
+                    'The Trivy build now scans clean under the publish gate policy.',
+                    'The weekly watch will open a new issue if this regresses.',
                     '',
                     '```',
                     report.trim(),
@@ -154,14 +128,10 @@ jobs:
             }
 
             const body = [
-              '## Pinned base image carries a CRITICAL/HIGH fixed finding',
+              '## Scanner Trivy build carries a CRITICAL/HIGH fixed finding',
               '',
-              'A base image pinned by digest in `docker/` no longer scans clean under',
-              'the **same** configuration the publish gate applies',
-              '(`--severity CRITICAL,HIGH --ignore-unfixed --ignorefile .trivyignore`,',
-              '`Trivy gate - Scanner Adapter` in `.github/workflows/docker-publish.yml`).',
-              'The next Docker Publish will fail on that arm. This is the pre-warning',
-              'that did not exist when CVE-2026-84304 blocked a cut (#3753, #3755).',
+              'The bundled Trivy build no longer scans clean under the publish gate',
+              'policy (`--severity CRITICAL,HIGH --ignore-unfixed --ignorefile .trivyignore`).',
               '',
               '### What the watch found',
               '',
@@ -171,16 +141,9 @@ jobs:
               '',
               '### Remedy',
               '',
-              'In order — a `.trivyignore` suppression is **not** the remedy while a',
-              'fixed dependency exists to build against:',
-              '',
-              '1. Open the dependency override PR in the sibling repository named above',
-              '   (for the trivy stage: `aquasecurity/trivy`).',
-              '2. Merge and tag it as the next `-rN` (the publish job renders the tag',
-              '   without its leading `v`).',
-              '3. Repoint the digest in `docker/Dockerfile.scanner-adapter` and bump',
-              '   `docker/scanner-adapter/VERSION` here — exact version tags are never',
-              '   republished, so the adapter needs a new one.',
+              '1. Update the patched versions in `docker/Dockerfile.scanner-adapter`.',
+              '2. Build and scan the scanner adapter for amd64 and arm64.',
+              '3. Bump `docker/scanner-adapter/VERSION` if its exact version was already published.',
               '',
               `[View run](${runUrl}) · updated ${new Date().toISOString().split('T')[0]}`,
             ].join('\n');
@@ -197,18 +160,18 @@ jobs:
               const created = await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                title: `${TITLE_KEY}: a digest-pinned base image needs an upstream override`,
+                title: `${TITLE_KEY}: the bundled Trivy build needs a patch`,
                 body,
                 labels: ['type:security'],
               });
               console.log(`Opened tracking issue #${created.data.number}`);
             }
 
-      - name: Fail on a finding or an unmeasurable pin
+      - name: Fail on a finding or an incomplete scan
         if: always()
         run: |
           case "${{ steps.watch.outputs.status }}" in
-            0) echo "All digest-pinned base images scan clean." ;;
-            1) echo "::error title=Pinned base image vulnerable::A digest-pinned base image carries a CRITICAL/HIGH fixed finding; see the tracking issue."; exit 1 ;;
-            *) echo "::error title=Base image watch could not measure::The freshness or vulnerability state of a pinned base image could not be determined. Unmeasured is not clean; re-run once the cause is cleared."; exit 1 ;;
+            0) echo "The bundled Trivy build scans clean." ;;
+            1) echo "::error title=Trivy build vulnerable::The bundled Trivy build carries a CRITICAL/HIGH fixed finding; see the tracking issue."; exit 1 ;;
+            *) echo "::error title=Trivy scan incomplete::The bundled Trivy image could not be built or scanned."; exit 1 ;;
           esac

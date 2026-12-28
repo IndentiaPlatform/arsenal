@@ -240,6 +240,43 @@ else
   fail=$((fail + 1))
 fi
 
+# The source-built Trivy stage is scanned only from the Docker daemon. An
+# empty or malformed report must leave its vulnerability state unmeasured.
+unset PINNED_BASE_SCAN_CMD
+mkdir "$tmp/bin"
+export PATH="$tmp/bin:$PATH"
+make_repo "$tmp/local" ''
+export STUB_ARGS_LOG="$tmp/local-args.log"
+
+check_local() {
+  local label="$1" expected="$2" report="$3" status=0 out
+  make_stub "$tmp/bin/trivy" 0 "$report"
+  out="$("$GUARD" --local-image arsenal-trivy-watch:test "$tmp/local" 2>&1)" || status=$?
+  if [[ "$status" == "$expected" ]]; then
+    echo "  ok   $label (exit $status)"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL $label: expected exit $expected, got $status"
+    printf '       | %s\n' "$out"
+    fail=$((fail + 1))
+  fi
+}
+
+check_local 'local build scans clean' 0 '{"SchemaVersion":2,"Results":[]}'
+check_local 'local build with a finding fails' 1 \
+  '{"SchemaVersion":2,"Results":[{"Vulnerabilities":[{"Severity":"HIGH","VulnerabilityID":"CVE-test"}]}]}'
+check_local 'local scan with an empty report is INFRA' 2 ''
+check_local 'local scan with a malformed report is INFRA' 2 'invalid json'
+if grep -qxF -- '--image-src' "$STUB_ARGS_LOG" &&
+   grep -qxF docker "$STUB_ARGS_LOG" &&
+   grep -qxF arsenal-trivy-watch:test "$STUB_ARGS_LOG"; then
+  echo "  ok   source-built image is scanned from the Docker daemon"
+  pass=$((pass + 1))
+else
+  echo "  FAIL local build scan did not restrict the image source to Docker"
+  fail=$((fail + 1))
+fi
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
