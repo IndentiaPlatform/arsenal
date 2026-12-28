@@ -1097,37 +1097,42 @@ impl PackageService {
         checksum_sha256: &str,
         size_bytes: i64,
     ) {
-        // The `packages` row carries the representative size for the version
-        // it currently points at, so it is synchronized in the same statement
-        // -- and only when it still points at THIS version.
-        let result = arsenal_store::query(
-            r#"
-            WITH bumped AS (
-                UPDATE package_versions pv
-                   SET size_bytes = $5
-                  FROM packages p
-                 WHERE p.id = pv.package_id
-                   AND p.repository_id = $1
-                   AND p.name = $2
-                   AND pv.version = $3
-                   AND pv.checksum_sha256 = $4
-                   AND pv.size_bytes < $5
-                RETURNING pv.package_id, pv.version, pv.size_bytes
+        // Use both unique keys. UPDATE FROM pairs every version with every package under the write lock.
+        let result = async {
+            let mut tx = self.db.begin().await?;
+            let id: Option<Uuid> = arsenal_store::query_scalar(
+                "SELECT id FROM packages WHERE repository_id = $1 AND name = $2",
             )
-            UPDATE packages
-               SET size_bytes = bumped.size_bytes,
-                   updated_at = NOW()
-              FROM bumped
-             WHERE packages.id = bumped.package_id
-               AND packages.version = bumped.version
-            "#,
-        )
-        .bind(repository_id)
-        .bind(name)
-        .bind(version)
-        .bind(checksum_sha256)
-        .bind(size_bytes)
-        .execute(&self.db)
+            .bind(repository_id)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(id) = id else {
+                return tx.commit().await;
+            };
+            let bumped = arsenal_store::query(
+                "UPDATE package_versions SET size_bytes = $1
+                 WHERE package_id = $2 AND version = $3 AND checksum_sha256 = $4 AND size_bytes < $1",
+            )
+            .bind(size_bytes)
+            .bind(id)
+            .bind(version)
+            .bind(checksum_sha256)
+            .execute(&mut *tx)
+            .await?;
+            if bumped.rows_affected() != 0 {
+                arsenal_store::query(
+                    "UPDATE packages SET size_bytes = $1, updated_at = NOW()
+                     WHERE id = $2 AND version = $3",
+                )
+                .bind(size_bytes)
+                .bind(id)
+                .bind(version)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await
+        }
         .await;
 
         if let Err(e) = result {
@@ -1686,6 +1691,46 @@ mod tests {
         assert_eq!(row.0, 300);
         assert_eq!(row.1, 300);
         assert_eq!(row.2, checksum_a);
+    }
+
+    #[tokio::test]
+    async fn child_size_only_grows_the_matching_published_manifest() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let service = PackageService::new(fx.pool.clone());
+        let digest = "a".repeat(64);
+        let stale = "b".repeat(64);
+        for tag in ["1.0", "2.0"] {
+            service
+                .create_or_update_from_artifact(fx.repo_id, "app", tag, 10, &digest, None, None)
+                .await
+                .unwrap();
+        }
+        for (tag, checksum, size) in [
+            ("2.0", &digest, 20),
+            ("2.0", &stale, 90),
+            ("2.0", &digest, 15),
+            ("1.0", &digest, 30),
+            ("missing", &digest, 40),
+        ] {
+            service
+                .try_bump_version_size(fx.repo_id, "app", tag, checksum, size)
+                .await;
+        }
+        let sizes: Vec<(String, i64, i64)> = arsenal_store::query_as(
+            "SELECT pv.version, pv.size_bytes, p.size_bytes FROM packages p
+             JOIN package_versions pv ON p.id = pv.package_id
+             WHERE p.repository_id = $1 AND p.name = 'app' ORDER BY pv.version",
+        )
+        .bind(fx.repo_id)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+        fx.teardown().await;
+        assert_eq!(sizes, vec![("1.0".into(), 30, 20), ("2.0".into(), 20, 20)]);
     }
 
     #[tokio::test]

@@ -1093,6 +1093,9 @@ RUN ["/usr/bin/rm", "-f", \
 WORKDIR /app
 USER 1001
 
+# Reclaim freed registry and proxy buffers even when a CI burst ends abruptly.
+ENV _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
+
 # Grype defaults `db.auto-update=true` and `db.validate-age=true`. With those
 # defaults, Grype at scan time checks the pre-seeded DB's build timestamp; if
 # it is older than `db.max-allowed-built-age` (5 days), Grype refuses to use

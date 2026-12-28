@@ -17,6 +17,8 @@
 //! query bodies stay out of the jscpd Rust-duplication window and the write
 //! path stays small.
 
+pub(crate) mod downloads;
+
 use arsenal_store::StorePool;
 use uuid::Uuid;
 
@@ -774,8 +776,8 @@ pub async fn find_cached_entry(
 /// probe never inflates the count. Best-effort: a failure is logged by the
 /// caller, never surfaced to the client.
 #[allow(clippy::too_many_arguments)]
-pub async fn record_proxy_download(
-    db: &StorePool,
+pub async fn record_proxy_download<'a>(
+    db: impl arsenal_store::GraphExecutor<'a>,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
@@ -837,20 +839,29 @@ pub async fn attribute_fill_downloads(
     checksum_sha256: &str,
     since: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
-    let res = arsenal_store::query(
-        r#"
-        UPDATE proxy_download_statistics d
-           SET checksum_sha256 = $3
-          FROM proxy_cache_artifacts c
-         WHERE c.repository_id = $1
-           AND c.path = $2
-           AND d.proxy_cache_id = c.id
-           AND d.checksum_sha256 IS NULL
-           AND d.downloaded_at >= $4
-        "#,
+    // A joined UPDATE scans the download history under the registry write lock.
+    // Resolve the stable catalog ID first so the update only visits its rows.
+    let cache_id: Option<Uuid> = arsenal_store::query_scalar(
+        "SELECT id FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
     )
     .bind(repository_id)
     .bind(path)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some(cache_id) = cache_id else {
+        return Ok(0);
+    };
+    let res = arsenal_store::query(
+        r#"
+        UPDATE proxy_download_statistics
+           SET checksum_sha256 = $2
+         WHERE proxy_cache_id = $1
+           AND checksum_sha256 IS NULL
+           AND downloaded_at >= $3
+        "#,
+    )
+    .bind(cache_id)
     .bind(checksum_sha256)
     .bind(since)
     .execute(db)
@@ -868,8 +879,8 @@ pub async fn attribute_fill_downloads(
 /// one already exists (whose `last_accessed_at` is bumped, as on a hit);
 /// otherwise `proxy_cache_id` stays NULL. Runtime-checked so the offline
 /// `.sqlx` cache is untouched.
-pub async fn record_uncached_proxy_download(
-    db: &StorePool,
+pub async fn record_uncached_proxy_download<'a>(
+    db: impl arsenal_store::GraphExecutor<'a>,
     repository_id: Uuid,
     path: &str,
     user_id: Option<Uuid>,
@@ -2204,6 +2215,19 @@ mod tests {
         .unwrap();
         let fill_started = chrono::Utc::now() - chrono::Duration::seconds(60);
         record().await.unwrap();
+        let other_path = format!("simple/fill/{}.whl", Uuid::new_v4());
+        record_proxy_download(
+            &pool,
+            repo,
+            &other_path,
+            &format!("proxy-cache/{repo}/{other_path}/__content__"),
+            &format!("proxy-cache/{repo}/{other_path}/__cache_meta__.json"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         upsert(
             &pool,
             repo,
@@ -2225,10 +2249,20 @@ mod tests {
 
         let rows: Vec<Option<String>> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM proxy_download_statistics \
-             WHERE repository_id = $1 ORDER BY downloaded_at",
+             WHERE repository_id = $1 AND path = $2 ORDER BY downloaded_at",
         )
         .bind(repo)
+        .bind(&path)
         .fetch_all(&pool)
+        .await
+        .unwrap();
+        let other: Option<String> = arsenal_store::query_scalar(
+            "SELECT checksum_sha256 FROM proxy_download_statistics \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(&other_path)
+        .fetch_one(&pool)
         .await
         .unwrap();
         let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
@@ -2238,6 +2272,7 @@ mod tests {
 
         assert_eq!(attributed, 1);
         assert_eq!(rows, vec![None, Some(digest.clone()), Some(digest)]);
+        assert_eq!(other, None);
     }
 
     /// The quarantine columns of one row, for the #5223 tests.
