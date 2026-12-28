@@ -1309,8 +1309,9 @@ jobs:
     # 60 is headroom for a cold rust-cache, since a cancellation at the
     # ceiling wastes the whole run.
     # On a self-hosted runner (vars.LINUX_RUNNER) two such jobs share one
-    # machine and its cores, so the ceilings stretch; hosted runners keep 60.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    # machine and its cores. A 100-minute run was still executing tests
+    # after 54 minutes of setup and compilation. Hosted runners keep 60.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
     # `tests != 'false'` fails open: an empty output (the gate died) runs it.
