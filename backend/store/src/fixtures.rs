@@ -25,7 +25,10 @@ mod tests {
     #[ignore = "requires a running IndentiaDB tenant"]
     async fn durable_registry_fixture_isolation_and_rollback() {
         let url = std::env::var("INDENTIADB_URL").unwrap();
-        let options = PoolOptions::new().isolated(&uuid::Uuid::new_v4().to_string());
+        // This fixture tests a queued reader. The next one tests concurrent snapshots.
+        let options = PoolOptions::new()
+            .snapshot_reads(false)
+            .isolated(&uuid::Uuid::new_v4().to_string());
         let a = options.clone().connect(&url).await.unwrap();
         let b = options.connect(&url).await.unwrap();
         let calls = a.fixture_counter("observe_insert").await.unwrap();

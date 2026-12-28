@@ -54226,7 +54226,9 @@ mod oci_push_replication_4790_tests {
                     let counter = counter.clone();
                     async move {
                         let (parts, body) = req.into_parts();
-                        let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                        let bytes = collect_request_body_with_exact_limit(body, 2 * 1024 * 1024)
+                            .await
+                            .unwrap();
                         counter.fetch_add(bytes.len(), Ordering::Relaxed);
                         next.run(Request::from_parts(parts, Body::from(bytes)))
                             .await

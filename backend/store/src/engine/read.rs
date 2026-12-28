@@ -712,6 +712,40 @@ impl Engine {
             .collect()
     }
     fn select(&mut self, s: &Select, outer: &Context, order: &[OrderByExpr]) -> Result<Relation> {
+        // System statistics count entire tables. Avoid a context per download.
+        if let [src] = s.from.as_slice()
+            && let TableFactor::Table {
+                name: object,
+                args: None,
+                alias: None,
+                ..
+            } = &src.relation
+            && src.joins.is_empty()
+            && s.selection.is_none()
+            && s.having.is_none()
+            && order.is_empty()
+            && matches!(&s.group_by, GroupByExpr::Expressions(groups, _) if groups.is_empty())
+            && let [item] = s.projection.as_slice()
+            && let Some(Expr::Function(f)) = item_expr(item)
+            && name(&f.name) == "count"
+            && f.filter.is_none()
+            && f.over.is_none()
+            && let FunctionArguments::List(args) = &f.args
+            && args.duplicate_treatment.is_none()
+            && args.clauses.is_empty()
+            && matches!(
+                args.args.as_slice(),
+                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+            )
+            && !self.ctes.contains_key(&name(object))
+            && let Some(rows) = self.state.tables.get(&name(object))
+        {
+            return Ok(Relation {
+                names: headings(outer, &s.projection)?,
+                rows: vec![Arc::new(vec![Cell::Integer(rows.len() as i64)])],
+                changes: 0,
+            });
+        }
         let (shape, rows) = if let [src] = s.from.as_slice() {
             self.join(
                 (outer.child(), vec![outer.child()]),
@@ -1481,6 +1515,28 @@ impl Engine {
         }
         if cols.is_empty() {
             return Ok(None);
+        }
+        // Reuse a single-column unique key for membership, including retention deletes.
+        if let (Some((_, set)), [col]) = (&many, cols.as_slice())
+            && set.iter().all(|v| !scalar::literal(v))
+            && let Some(i) = CAT.tables[table].keys.iter().position(|key| {
+                key.filter.is_none()
+                    && matches!(key.columns.as_slice(),
+                    [Expr::Identifier(id)] if id.value == CAT.tables[table].fields[*col])
+            })
+        {
+            self.build_keys(table)?;
+            let mut ids = Vec::new();
+            for value in set {
+                if let Some(&id) =
+                    self.keys[table].1[i].get(&tuple_key(std::slice::from_ref(value))?)
+                {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            return Ok(Some(ids));
         }
         let probes = match many {
             None => vec![values],

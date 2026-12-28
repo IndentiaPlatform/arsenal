@@ -293,9 +293,17 @@ async fn flush_worker(
         batch.clear();
         let received = {
             let mut guard = rx.lock().await;
+            let limit = if db.under_pressure() {
+                16
+            } else {
+                FLUSH_BATCH_MAX
+            };
             tokio::select! {
                 _ = shutdown.cancelled() => None,
-                n = guard.recv_many(&mut batch, FLUSH_BATCH_MAX) => Some(n),
+                n = guard.recv_many(&mut batch, limit) => {
+                    crate::services::metrics_service::set_download_event_queue_depth(guard.len() as f64);
+                    Some(n)
+                },
             }
         };
         match received {
@@ -368,6 +376,16 @@ async fn flush_stats_with_fallback(db: &StorePool, stats: Vec<DownloadStatsEvent
         Ok(counts) => {
             record_download_counts(&counts);
             0
+        }
+        // A timeout may follow a successful publish. Replaying all rows could
+        // double-count downloads and amplify an outage into hundreds of writes.
+        Err(
+            error @ (arsenal_store::Error::Io(_)
+            | arsenal_store::Error::PoolClosed
+            | arsenal_store::Error::PoolTimedOut),
+        ) => {
+            warn!(rows = stats.len(), %error, "download statistics flush unavailable");
+            stats.len()
         }
         Err(batch_err) => {
             warn!(

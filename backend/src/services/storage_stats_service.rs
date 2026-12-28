@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use arsenal_store::{Acquire, Row, StorePool};
+use arsenal_store::{Acquire, StorePool};
 use uuid::Uuid;
 
 use crate::error::{is_fk_violation, AppError, Result};
@@ -258,6 +258,35 @@ pub fn dedup_ratio(logical_bytes: i64, physical_bytes: i64) -> f64 {
     }
 }
 
+fn group_objects(objects: Vec<(Uuid, String, i64)>, scope: DedupScope) -> ComputedStats {
+    let mut keys = HashMap::<(Uuid, String), (i64, i64)>::new();
+    for (repo, key, size) in objects {
+        let entry = keys.entry((repo, key)).or_default();
+        entry.0 = entry.0.max(size);
+        entry.1 += 1;
+    }
+    let mut counts = HashMap::<String, i64>::new();
+    if scope == DedupScope::Instance {
+        for (_, key) in keys.keys() {
+            *counts.entry(key.clone()).or_default() += 1;
+        }
+    }
+    let rows = keys
+        .into_iter()
+        .map(
+            |((repository_id, dedup_key), (size_bytes, ref_count))| RepoObjectRow {
+                repository_id,
+                repo_count: counts.get(&dedup_key).copied().unwrap_or(1),
+                dedup_key,
+                size_bytes,
+                ref_count,
+            },
+        )
+        .collect::<Vec<_>>();
+    drop(counts);
+    compute_stats(&rows, scope)
+}
+
 /// Pure aggregation of `(repo, dedup_key)` rows into per-repo + instance
 /// figures under a given [`DedupScope`]. No I/O — this is the unit-tested core
 /// of the dedup model.
@@ -329,62 +358,33 @@ impl StorageStatsService {
         }
     }
 
-    /// Run the single heavy aggregate: normalise the three sources into
-    /// `repo_object`, then per `(repository_id, dedup_key)` compute the object
-    /// size, in-repo reference count, and global distinct-repo count.
-    async fn load_repo_object_rows(&self) -> Result<Vec<RepoObjectRow>> {
-        // `MAX(size_bytes)` per (repo, key) mirrors the proven GC `per_digest`
-        // pattern: identical-size content-addressed rows collapse to one
-        // physical size. `repo_count` is the global distinct-repo count for the
-        // key (the single expensive cross-repo pass, bounded by object count).
-        let sql = format!(
-            r#"
-            WITH repo_object AS ({union}),
-            per_repo_key AS (
-                SELECT repository_id,
-                       dedup_key,
-                       MAX(size_bytes) AS size_bytes,
-                       COUNT(*)        AS ref_count
-                FROM repo_object
-                GROUP BY repository_id, dedup_key
-            ),
-            key_repo_count AS (
-                SELECT dedup_key,
-                       COUNT(DISTINCT repository_id) AS repo_count
-                FROM repo_object
-                GROUP BY dedup_key
-            )
-            SELECT prk.repository_id,
-                   prk.dedup_key,
-                   prk.size_bytes,
-                   prk.ref_count,
-                   krc.repo_count
-            FROM per_repo_key prk
-            JOIN key_repo_count krc ON krc.dedup_key = prk.dedup_key
-            "#,
-            union = REPO_OBJECT_UNION_SQL,
-        );
-
-        let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
+    /// One committed read of the three sources. Avoid joining two unbounded
+    /// aggregates in the registry evaluator. Group away from the async worker.
+    async fn object_stats(&self) -> Result<ComputedStats> {
+        let objects = arsenal_store::query_as::<_, (Uuid, String, i64)>(REPO_OBJECT_UNION_SQL)
             .fetch_all(&self.db)
             .await
             .map_err(AppError::Store)?;
+        let scope = self.scope;
+        tokio::task::spawn_blocking(move || group_objects(objects, scope))
+            .await
+            .map_err(|e| AppError::Internal(format!("storage aggregation: {e}")))
+    }
 
-        rows.into_iter()
-            .map(|row| {
-                Ok(RepoObjectRow {
-                    repository_id: row
-                        .try_get("repository_id")
-                        .map_err(|e| AppError::Database(e.to_string()))?,
-                    dedup_key: row
-                        .try_get("dedup_key")
-                        .map_err(|e| AppError::Database(e.to_string()))?,
-                    size_bytes: row.try_get("size_bytes").unwrap_or(0),
-                    ref_count: row.try_get("ref_count").unwrap_or(0),
-                    repo_count: row.try_get("repo_count").unwrap_or(0),
-                })
-            })
-            .collect()
+    pub(crate) async fn refresh_if_stale(&self) {
+        let last = arsenal_store::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT computed_at FROM instance_storage_stats WHERE id = true",
+        )
+        .fetch_optional(&self.db)
+        .await;
+        match last {
+            Ok(Some(at)) if chrono::Utc::now() - at < chrono::Duration::hours(4) => {}
+            Ok(_) => {
+                self.scheduled_refresh(SCHEDULED_STORAGE_STATS_JOB_NAME, false)
+                    .await;
+            }
+            Err(error) => tracing::warn!(%error, "could not check storage snapshot age"),
+        }
     }
 
     /// Full refresh: recompute every repository's footprint + the instance
@@ -411,6 +411,13 @@ impl StorageStatsService {
     /// runs inside the storage-GC tick's own lease and calls
     /// [`Self::recompute_all`] directly.
     pub(crate) async fn run_scheduled_refresh(&self, job_name: &str) -> bool {
+        // Large instances can keep the folder rebuild on the post-GC schedule.
+        let objects_only = std::env::var("STORAGE_STATS_OBJECTS_ONLY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        self.scheduled_refresh(job_name, !objects_only).await
+    }
+
+    async fn scheduled_refresh(&self, job_name: &str, paths: bool) -> bool {
         let Some(lease) = crate::services::cluster_work::try_acquire_scheduler_lease_quiet(
             &self.db,
             job_name,
@@ -430,7 +437,11 @@ impl StorageStatsService {
         let lease_renewal =
             lease.spawn_renewal(self.db.clone(), Self::SCHEDULED_REFRESH_LEASE_TTL_SECS);
 
-        if let Err(e) = self.recompute_all().await {
+        if let Err(e) = if paths {
+            self.recompute_all().await
+        } else {
+            self.recompute_objects().await
+        } {
             // Past the deadlock retry budget, so this is not a transient a
             // re-run absorbs. Loud (#4004): this method still returns `true`
             // — it DID hold the lease and run — so a swallowed failure has no
@@ -464,10 +475,18 @@ impl StorageStatsService {
         crate::db::retry_on_deadlock("storage-stats recompute", || self.recompute_all_once()).await
     }
 
+    /// The dashboard does not need to rebuild the entire folder tree.
+    pub(crate) async fn recompute_objects(&self) -> Result<()> {
+        crate::db::retry_on_deadlock("storage summary", || self.persist_objects()).await
+    }
+
+    async fn persist_objects(&self) -> Result<()> {
+        let computed = self.object_stats().await?;
+        self.persist(&computed).await
+    }
+
     async fn recompute_all_once(&self) -> Result<()> {
-        let rows = self.load_repo_object_rows().await?;
-        let computed = compute_stats(&rows, self.scope);
-        self.persist(&computed).await?;
+        self.persist_objects().await?;
         // `recompute_path_stats_once`, not `recompute_path_stats`: the retry
         // is already wrapped around this whole method, and nesting the two
         // would multiply the attempt budget instead of bounding it.
@@ -847,6 +866,26 @@ mod tests {
         assert_eq!(dedup_ratio(0, 0), 1.0);
         assert_eq!(dedup_ratio(100, 0), 1.0);
         assert!((dedup_ratio(300, 100) - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn grouping_counts_each_layer_once_for_cloud_and_once_per_repo_for_disk() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let objects = vec![
+            (a, "layer".to_owned(), 10),
+            (a, "layer".to_owned(), 10),
+            (b, "layer".to_owned(), 10),
+            (b, "single".to_owned(), 5),
+        ];
+        let stats = group_objects(objects.clone(), DedupScope::Instance);
+        assert_eq!(stats.instance_unique_bytes, 15);
+        assert_eq!(stats.per_repo[&a].logical_bytes, 20);
+        assert_eq!(stats.per_repo[&b].shared_bytes, 10);
+        assert_eq!(
+            group_objects(objects, DedupScope::PerRepo).instance_unique_bytes,
+            25
+        );
     }
 
     #[test]

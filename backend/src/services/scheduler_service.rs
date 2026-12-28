@@ -853,7 +853,11 @@ pub fn spawn_all(
                 &config_clone.storage_backend,
             );
 
+            // A service restarted between cron ticks must catch up as well.
             let normalized = normalize_cron_expression(&config_clone.storage_stats_schedule);
+            if normalized == "0 0 */4 * * *" {
+                stats_service.refresh_if_stale().await;
+            }
             let schedule = match parse_cron_schedule(&normalized) {
                 Some(s) => s,
                 None => {
@@ -2113,19 +2117,23 @@ fn compute_next_run(cron_expr: &str) -> Option<chrono::DateTime<Utc>> {
 
 /// Update Prometheus gauge metrics from database state.
 async fn update_gauge_metrics(db: &StorePool) -> crate::error::Result<()> {
-    let stats = arsenal_store::query_as::<_, GaugeStats>(
-        r#"
-        SELECT
-            (SELECT COUNT(*) FROM repositories) as repos,
-            (SELECT COUNT(*) FROM artifacts WHERE is_deleted = false) as artifacts,
-            (SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts WHERE is_deleted = false) as storage,
-            (SELECT COUNT(*) FROM users) as users
-        "#,
-    )
-    .fetch_one(db)
-    .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-
+    let counts = db
+        .table_counts()
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    let totals = db
+        .storage_totals()
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    let stats = GaugeStats {
+        repos: counts["repositories"] as i64,
+        users: counts["users"] as i64,
+        artifacts: totals.artifacts_count,
+        storage: totals.artifacts_bytes,
+    };
+    for (table, count) in counts {
+        metrics::gauge!("ak_registry_projection_rows", "table" => table).set(count as f64);
+    }
     metrics_service::set_storage_gauge(stats.storage, stats.artifacts, stats.repos);
     metrics_service::set_user_gauge(stats.users);
     metrics_service::set_db_pool_gauges(db);
