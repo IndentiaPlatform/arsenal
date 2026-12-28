@@ -51,6 +51,10 @@ fi
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'IG_BIN=%s\nINDENTIADB_TEST_EDITION=%s\n' "$binary" "$edition" >> "$GITHUB_ENV"
+  # Avoid shared-disk stalls while the disposable test engine initializes.
+  if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted && -d /dev/shm && -w /dev/shm ]]; then
+    printf 'ARSENAL_TEST_STATE_DIR=/dev/shm\n' >> "$GITHUB_ENV"
+  fi
 else
   printf '%s\n' "$binary"
 fi
