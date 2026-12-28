@@ -477,42 +477,27 @@ impl AnalyticsService {
 
     /// Get download trends (daily counts) for a date range.
     ///
-    /// Hosted serves (`download_statistics`) and proxy pull-through serves
-    /// (`proxy_download_statistics`, #2537/#2704) are UNIONed by day — the
-    /// union `proxy_catalog::download_count_by_repo`'s docs anticipated —
-    /// and reported as separate fields so existing consumers of
-    /// `download_count` see unchanged values.
+    /// Keep hosted and proxy serves separate, including days with only one kind.
     pub async fn get_download_trends(
         &self,
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<DownloadTrend>> {
-        let trends = arsenal_store::query_as::<_, DownloadTrend>(
-            r#"
-            SELECT
-                u.date as date,
-                COALESCE(SUM(u.hosted), 0)::BIGINT as download_count,
-                COALESCE(SUM(u.proxied), 0)::BIGINT as proxy_download_count
-            FROM (
-                SELECT downloaded_at::DATE as date, 1 as hosted, 0 as proxied
-                FROM download_statistics
-                WHERE downloaded_at::DATE BETWEEN $1 AND $2
-                UNION ALL
-                SELECT downloaded_at::DATE as date, 0 as hosted, 1 as proxied
-                FROM proxy_download_statistics
-                WHERE downloaded_at::DATE BETWEEN $1 AND $2
-            ) u
-            GROUP BY u.date
-            ORDER BY u.date ASC
-            "#,
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(trends)
+        let days = self
+            .db
+            .download_days(from, to)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(days
+            .into_iter()
+            .map(
+                |(date, (download_count, proxy_download_count))| DownloadTrend {
+                    date,
+                    download_count,
+                    proxy_download_count,
+                },
+            )
+            .collect())
     }
 
     /// Cleanup old metric snapshots beyond retention period.
