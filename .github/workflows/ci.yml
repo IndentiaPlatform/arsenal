@@ -2689,7 +2689,7 @@ jobs:
       packages: read
     # Reads at most one registry manifest and only when a version-pinned
     # component actually changed; on every other PR it is a git diff.
-    timeout-minutes: 5
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 15 || 5 }}
     steps:
       - name: Checkout PR head with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
