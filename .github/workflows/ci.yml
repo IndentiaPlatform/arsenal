@@ -1163,7 +1163,7 @@ jobs:
         # The self-hosted router leg compiles both targets sequentially.
         # Run 52048989638 took 40m29s for the library alone before the
         # combined 50-minute budget expired while the bins were building.
-        timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 90 || 50) || 30 }}
+        timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 90 || 60) || 30 }}
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
