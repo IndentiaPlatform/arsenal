@@ -703,7 +703,7 @@ strum_macros 0.27.2 | MIT | L270 | https://github.com/Peternator7/strum
 strum_macros 0.28.0 | MIT | L270 | https://github.com/Peternator7/strum
 subtle 2.6.1 | BSD-3-Clause | L409 | https://github.com/dalek-cryptography/subtle
 symlink 0.1.0 | MIT/Apache-2.0 | L321,L361,L451 | https://gitlab.com/chris-morgan/symlink
-syn 2.0.117 | MIT OR Apache-2.0 | L076,L191 | https://github.com/dtolnay/syn
+syn 2.0.119 | MIT OR Apache-2.0 | L076,L191 | https://github.com/dtolnay/syn
 syn 3.0.10 | MIT OR Apache-2.0 | L076,L191 | https://github.com/dtolnay/syn
 sync_wrapper 1.0.2 | Apache-2.0 | L037 | https://github.com/Actyx/sync_wrapper
 synstructure 0.13.2 | MIT | L068 | https://github.com/mystor/synstructure
