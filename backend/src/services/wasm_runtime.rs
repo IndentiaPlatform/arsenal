@@ -115,7 +115,7 @@ impl ResourceLimiter for PluginContext {
         current: usize,
         desired: usize,
         maximum: Option<usize>,
-    ) -> anyhow::Result<bool> {
+    ) -> wasmtime::Result<bool> {
         self.limits.memory_growing(current, desired, maximum)
     }
 
@@ -124,7 +124,7 @@ impl ResourceLimiter for PluginContext {
         current: usize,
         desired: usize,
         maximum: Option<usize>,
-    ) -> anyhow::Result<bool> {
+    ) -> wasmtime::Result<bool> {
         self.limits.table_growing(current, desired, maximum)
     }
 }
@@ -170,9 +170,6 @@ impl WasmRuntime {
     pub fn new() -> WasmResult<Self> {
         let mut config = Config::new();
 
-        // Enable async support for Tokio integration
-        config.async_support(true);
-
         // Enable fuel-based execution metering
         config.consume_fuel(true);
 
@@ -185,8 +182,9 @@ impl WasmRuntime {
         // Enable relaxed SIMD if available
         config.wasm_relaxed_simd(true);
 
-        // Disable features we don't need for security
+        // Keep the previous runtime's proposal restrictions.
         config.wasm_threads(false);
+        config.wasm_gc(false);
 
         Ok(Self { config })
     }
@@ -744,7 +742,7 @@ mod tests {
     #[test]
     fn test_wasm_runtime_with_config() {
         let mut config = Config::new();
-        config.async_support(true);
+        config.consume_fuel(true);
         let runtime = WasmRuntime::with_config(config);
         let _ = &runtime.config;
     }
