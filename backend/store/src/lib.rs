@@ -22,7 +22,7 @@ pub use pool::*;
 pub use query::*;
 pub use row::*;
 mod engine;
-pub use engine::overview::{Publication, StorageTotals};
+pub use engine::overview::{PackageCatalog, PackageRecord, Publication, StorageTotals};
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub enum Cell {
     Null,

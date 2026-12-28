@@ -31,7 +31,7 @@ if (withIndex && community) {
   process.exit(0);
 }
 const arsenal = resolve(process.env.ARSENAL_TEST_BIN || 'target/debug/arsenal');
-const work = await mkdtemp(join(tmpdir(), 'arsenal-store-'));
+const work = await mkdtemp(join(process.env.ARSENAL_TEST_STATE_DIR || tmpdir(), 'arsenal-store-'));
 const loopback = '127.0.0.1';
 async function port() {
   const socket = createServer().listen(0, loopback);

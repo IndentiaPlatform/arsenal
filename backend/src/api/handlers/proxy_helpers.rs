@@ -4793,7 +4793,7 @@ async fn record_virtual_serve(
         }
         VirtualServeOrigin::Remote { repo_id, repo_key } => {
             if let Some(proxy) = proxy {
-                record_proxy_download_via_deferred(db, proxy, *repo_id, repo_key, path, ctx).await;
+                record_proxy_download_via_deferred(proxy, *repo_id, repo_key, path, ctx).await;
             }
         }
         VirtualServeOrigin::Hosted(_) | VirtualServeOrigin::Unrecorded => {}
@@ -8708,7 +8708,7 @@ pub(crate) async fn record_proxy_download(
     let Some(proxy) = state.proxy_service.as_deref() else {
         return;
     };
-    record_proxy_download_via(&state.db, proxy, repo_id, repo_key, path, ctx).await;
+    record_proxy_download_via(proxy, repo_id, repo_key, path, ctx).await;
 }
 
 /// `None` once [`MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS`] INLINE recordings are
@@ -8716,7 +8716,7 @@ pub(crate) async fn record_proxy_download(
 ///
 /// The sibling of #3778's limiter, over the same ceiling but a separate
 /// semaphore, because the two paths bound different things: that one bounds
-/// spawned tasks, this one bounds how many serve futures are inside a pool
+/// queued events, this one bounds how many serve futures are inside a pool
 /// acquire at once. Without it, a proxy storm puts one recording connection
 /// demand per concurrent serve into a pool sized for request handling, and the
 /// serves queue behind their own telemetry.
@@ -8741,7 +8741,6 @@ fn proxy_record_permit() -> Option<OwnedSemaphorePermit> {
 /// (#3844): the virtual resolvers record a Remote member's winning serve under
 /// the proxy they resolved it through. Same HEAD guard and best-effort posture.
 pub(crate) async fn record_proxy_download_via(
-    db: &StorePool,
     proxy: &ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -8769,45 +8768,31 @@ pub(crate) async fn record_proxy_download_via(
         );
         return;
     };
-    let ip = ctx.client_ip.map(|i| i.to_string());
-    // #4551: an object served without any cache write (over the repository
-    // quota) gets no catalog placeholder; the download is still recorded,
-    // keyed on `(repository_id, path)` (#4539).
-    let recorded = if proxy.served_without_cache(repo_id, path) {
-        crate::services::proxy_catalog::record_uncached_proxy_download(
-            db,
-            repo_id,
-            path,
-            ctx.user_id,
-            ip.as_deref(),
-            ctx.user_agent.as_deref(),
-        )
-        .await
-    } else {
-        crate::services::proxy_catalog::record_proxy_download(
-            db,
-            repo_id,
-            path,
-            &storage_key,
-            &metadata_key,
-            ctx.user_id,
-            ip.as_deref(),
-            ctx.user_agent.as_deref(),
-        )
-        .await
+    submit_proxy_download(proxy, repo_id, path, (storage_key, metadata_key), ctx, None).await;
+}
+
+async fn submit_proxy_download(
+    proxy: &ProxyService,
+    repo: Uuid,
+    path: &str,
+    keys: (String, String),
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+    permit: Option<OwnedSemaphorePermit>,
+) {
+    let download = crate::services::proxy_catalog::downloads::Download {
+        repo,
+        path: path.to_owned(),
+        // Over-quota serves must never create a placeholder (#4551).
+        keys: (!proxy.served_without_cache(repo, path)).then_some(keys),
+        user: ctx.user_id,
+        ip: ctx.client_ip.map(|ip| ip.to_string()),
+        agent: ctx.user_agent.clone(),
     };
-    if let Err(e) = recorded {
-        tracing::debug!(
-            repo_id = %repo_id,
-            path = %path,
-            error = %e,
-            "best-effort proxy download record failed"
-        );
-    }
+    proxy.downloads.record(proxy.db(), download, permit).await;
 }
 
 /// Max concurrent proxy-download recordings, applied once to the
-/// fire-and-forget tasks ([`record_proxy_download_deferred`]) and once to the
+/// deferred records ([`record_proxy_download_deferred`]) and once to the
 /// inline recordings ([`proxy_record_permit`]). Small relative to
 /// `DATABASE_MAX_CONNECTIONS` (default 50) — the same slice-of-the-pool
 /// reasoning as `ProxyService::MAX_CONCURRENT_CATALOG_BACKFILLS` — so
@@ -8818,7 +8803,7 @@ static PROXY_DOWNLOAD_RECORD_LIMITER: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS)));
 
 /// Fire-and-forget sibling of [`record_proxy_download`] (#3778): the
-/// catalog-upsert + statistics insert rides a spawned task, so PostgreSQL
+/// catalog-upsert + statistics insert runs on a bounded worker, so store
 /// latency is no longer part of the critical path of a warm proxy-cache hit
 /// (the serve itself reads only the cache + storage).
 ///
@@ -8837,7 +8822,7 @@ pub(crate) async fn record_proxy_download_deferred(
     let Some(proxy) = state.proxy_service.as_deref() else {
         return;
     };
-    record_proxy_download_via_deferred(&state.db, proxy, repo_id, repo_key, path, ctx).await;
+    record_proxy_download_via_deferred(proxy, repo_id, repo_key, path, ctx).await;
 }
 
 /// [`record_proxy_download_deferred`] against an explicit [`ProxyService`]
@@ -8845,7 +8830,6 @@ pub(crate) async fn record_proxy_download_deferred(
 /// the proxy they resolved it through, off the response path like Maven's
 /// direct Remote arm (#3778).
 pub(crate) async fn record_proxy_download_via_deferred(
-    db: &StorePool,
     proxy: &ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -8858,57 +8842,18 @@ pub(crate) async fn record_proxy_download_via_deferred(
     let Some((storage_key, metadata_key)) = proxy_record_keys(proxy, repo_key, path) else {
         return;
     };
-    let db = db.clone();
-    let path_owned = path.to_string();
-    let user_id = ctx.user_id;
-    let ip = ctx.client_ip.map(|i| i.to_string());
-    let user_agent = ctx.user_agent.clone();
-
-    let Ok(permit) = Arc::clone(&PROXY_DOWNLOAD_RECORD_LIMITER).try_acquire_owned() else {
-        // Saturated: record inline rather than drop a download event.
-        if let Err(e) = crate::services::proxy_catalog::record_proxy_download(
-            &db,
-            repo_id,
-            &path_owned,
-            &storage_key,
-            &metadata_key,
-            user_id,
-            ip.as_deref(),
-            user_agent.as_deref(),
-        )
-        .await
-        {
-            tracing::debug!(
-                repo_id = %repo_id,
-                path = %path_owned,
-                error = %e,
-                "best-effort proxy download record failed"
-            );
-        }
-        return;
-    };
-    tokio::spawn(async move {
-        let _permit = permit; // held for the task's lifetime, released on drop
-        if let Err(e) = crate::services::proxy_catalog::record_proxy_download(
-            &db,
-            repo_id,
-            &path_owned,
-            &storage_key,
-            &metadata_key,
-            user_id,
-            ip.as_deref(),
-            user_agent.as_deref(),
-        )
-        .await
-        {
-            tracing::debug!(
-                repo_id = %repo_id,
-                path = %path_owned,
-                error = %e,
-                "best-effort proxy download record failed"
-            );
-        }
-    });
+    let permit = Arc::clone(&PROXY_DOWNLOAD_RECORD_LIMITER)
+        .try_acquire_owned()
+        .ok();
+    submit_proxy_download(
+        proxy,
+        repo_id,
+        path,
+        (storage_key, metadata_key),
+        ctx,
+        permit,
+    )
+    .await;
 }
 
 /// The format the Remote arm of [`try_remote_or_virtual_download`] hands the
