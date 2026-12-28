@@ -9,10 +9,11 @@
 
 FROM docker.io/library/node:26-alpine AS build
 WORKDIR /src
-RUN corepack enable
 # vite.config.ts reads the product version from the workspace manifest.
 COPY Cargo.toml ./
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/
+# Node.js 26 no longer includes Corepack.
+RUN npm install --global "$(node -p "require('./web/package.json').packageManager")"
 COPY web/vendor web/vendor
 RUN cd web && pnpm install --frozen-lockfile
 COPY web web
