@@ -431,7 +431,7 @@ mime_guess 2.0.5 | MIT | L210 | https://github.com/abonander/mime_guess
 minimal-lexical 0.2.1 | MIT/Apache-2.0 | L077,L250,L434 | https://github.com/Alexhuszagh/minimal-lexical
 miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 | L028,L038,L134,L238 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | L028,L038,L134,L238 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
-mio 1.2.4 | MIT | L023 | https://github.com/tokio-rs/mio
+mio 1.2.6 | MIT | L023 | https://github.com/tokio-rs/mio
 ml-dsa 0.1.1 | Apache-2.0 OR MIT | L122,L146 | https://github.com/RustCrypto/signatures
 module-lattice 0.2.3 | Apache-2.0 OR MIT | L335,L416 | https://github.com/RustCrypto/KEMs
 moka 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 | L013,L248,L482 | https://github.com/moka-rs/moka
@@ -724,9 +724,9 @@ target-lexicon 0.13.5 | Apache-2.0 WITH LLVM-exception | L088 | https://github.c
 tempfile 3.27.0 | MIT OR Apache-2.0 | L270,L325 | https://github.com/Stebalien/tempfile
 termcolor 1.4.1 | Unlicense OR MIT | L010,L040 | https://github.com/BurntSushi/termcolor
 thiserror 1.0.69 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
-thiserror 2.0.21 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
+thiserror 2.0.24 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
 thiserror-impl 1.0.69 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
-thiserror-impl 2.0.21 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
+thiserror-impl 2.0.24 | MIT OR Apache-2.0 | L077,L194 | https://github.com/dtolnay/thiserror
 thread_local 1.1.9 | MIT OR Apache-2.0 | L325,L397 | https://github.com/Amanieu/thread_local-rs
 time 0.3.47 | MIT OR Apache-2.0 | L038,L084 | https://github.com/time-rs/time
 time-core 0.1.8 | MIT OR Apache-2.0 | L038,L084 | https://github.com/time-rs/time
@@ -736,7 +736,7 @@ tinyvec 1.10.0 | Zlib OR Apache-2.0 OR MIT | L255,L412,L492 | https://github.com
 tinyvec_macros 0.1.1 | MIT OR Apache-2.0 OR Zlib | L063,L135,L157 | https://github.com/Soveu/tinyvec_macros
 tls_codec 0.4.2 | Apache-2.0 OR MIT | L285,L335 | https://github.com/RustCrypto/formats
 tls_codec_derive 0.4.2 | Apache-2.0 OR MIT | L285,L335 | https://github.com/RustCrypto/formats
-tokio 1.54.2 | MIT | L085 | https://github.com/tokio-rs/tokio
+tokio 1.55.0 | MIT | L085 | https://github.com/tokio-rs/tokio
 tokio-macros 2.7.2 | MIT | L033 | https://github.com/tokio-rs/tokio
 tokio-native-tls 0.3.1 | MIT | L266 | https://github.com/tokio-rs/tls
 tokio-rustls 0.26.6 | MIT OR Apache-2.0 | L401,L445 | https://github.com/rustls/tokio-rustls
@@ -765,9 +765,9 @@ tower-http 0.6.11 | MIT | L162 | https://github.com/tower-rs/tower-http
 tower-http 0.7.1 | MIT | L162 | https://github.com/tower-rs/tower-http
 tower-layer 0.3.3 | MIT | L137 | https://github.com/tower-rs/tower
 tower-service 0.3.3 | MIT | L137 | https://github.com/tower-rs/tower
-tracing 0.1.44 | MIT | L266 | https://github.com/tokio-rs/tracing
+tracing 0.1.45 | MIT | L266 | https://github.com/tokio-rs/tracing
 tracing-appender 0.2.6 | MIT | L266 | https://github.com/tokio-rs/tracing
-tracing-attributes 0.1.31 | MIT | L266 | https://github.com/tokio-rs/tracing
+tracing-attributes 0.1.32 | MIT | L266 | https://github.com/tokio-rs/tracing
 tracing-core 0.1.36 | MIT | L266 | https://github.com/tokio-rs/tracing
 tracing-log 0.2.0 | MIT | L266 | https://github.com/tokio-rs/tracing
 tracing-opentelemetry 0.34.0 | MIT | L266 | https://github.com/tokio-rs/tracing-opentelemetry
@@ -806,7 +806,7 @@ utoipa 5.5.0 | MIT OR Apache-2.0 | L141,L251 | https://github.com/juhaku/utoipa
 utoipa-axum 0.2.0 | MIT OR Apache-2.0 | L141,L251 | https://github.com/juhaku/utoipa
 utoipa-gen 5.5.0 | MIT OR Apache-2.0 | L141,L251 | https://github.com/juhaku/utoipa
 utoipa-swagger-ui 9.0.2 | MIT OR Apache-2.0 | L141,L251 | https://github.com/juhaku/utoipa
-uuid 1.29.3 | Apache-2.0 OR MIT | L142,L325 | https://github.com/uuid-rs/uuid
+uuid 1.30.0 | Apache-2.0 OR MIT | L142,L325 | https://github.com/uuid-rs/uuid
 valuable 0.1.1 | MIT (no licence file in crate) | - | https://github.com/tokio-rs/valuable
 value-trait 0.12.2 | Apache-2.0/MIT | L002,L412 | https://github.com/simd-lite/value-trait
 vcpkg 0.2.15 | MIT/Apache-2.0 | L115,L496 | https://github.com/mcgoo/vcpkg-rs
@@ -939,15 +939,15 @@ zerotrie 0.2.3 | Unicode-3.0 | L476 | https://github.com/unicode-org/icu4x
 zerovec 0.11.5 | Unicode-3.0 | L476 | https://github.com/unicode-org/icu4x
 zerovec-derive 0.11.2 | Unicode-3.0 | L476 | https://github.com/unicode-org/icu4x
 zip 3.0.0 | MIT | L017 | https://github.com/zip-rs/zip2.git
-zip 9.10.0 | MIT | L179 | https://github.com/zip-rs/zip2
+zip 9.10.1 | MIT | L179 | https://github.com/zip-rs/zip2
 zlib-rs 0.6.10 | Zlib | L452 | https://github.com/trifectatechfoundation/zlib-rs
 zmij 1.0.20 | MIT | L077 | https://github.com/dtolnay/zmij
 zopfli 0.8.3 | Apache-2.0 | L009 | https://github.com/zopfli-rs/zopfli
 zstd 0.13.3 | MIT | L045 | https://github.com/gyscos/zstd-rs
-zstd 0.14.5 | BSD-3-Clause | L406 | https://github.com/gyscos/zstd-rs
+zstd 0.14.6 | BSD-3-Clause | L406 | https://github.com/gyscos/zstd-rs
 zstd-safe 7.2.4 | MIT OR Apache-2.0 | L038,L045,L329 | https://github.com/gyscos/zstd-rs
-zstd-safe 8.4.0 | BSD-3-Clause | L406 | https://github.com/gyscos/zstd-rs
-zstd-sys 2.2.0+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | L303,L378,L406 | https://github.com/gyscos/zstd-rs
+zstd-safe 8.5.0 | BSD-3-Clause | L406 | https://github.com/gyscos/zstd-rs
+zstd-sys 2.2.1+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | L303,L378,L406 | https://github.com/gyscos/zstd-rs
 zxcvbn 3.1.2 | MIT | L059 | https://github.com/shssoichiro/zxcvbn-rs
 
 Licence and notice texts
