@@ -1308,9 +1308,9 @@ jobs:
     # The acceptance bar for staying on PRs is 35 min and 12 GiB peak RSS;
     # 60 is headroom for a cold rust-cache, since a cancellation at the
     # ceiling wastes the whole run.
-    # A cold run on the shared runner reached 100 minutes partway through
-    # the database tests. Keep time for the rest of the suite and its report.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 60 }}
+    # On a cold shared-runner build, Tier 2 started about 90 minutes into
+    # the job. Allow another 90 minutes for the database suite and reports.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 180 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
     # `tests != 'false'` fails open: an empty output (the gate died) runs it.
