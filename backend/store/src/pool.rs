@@ -28,6 +28,12 @@ fn is_query(sql: &str) -> bool {
         .unwrap_or("");
     (word.eq_ignore_ascii_case("select") || word.eq_ignore_ascii_case("with"))
         && !crate::plan::is_lease(sql)
+        // Avoid speculative execution of writable CTEs and locking reads.
+        // The dirty/event check in snapshot_read is still authoritative.
+        && !sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|token| {
+            ["insert", "update", "delete", "merge", "registry_event"]
+                .iter().any(|op| token.eq_ignore_ascii_case(op))
+        })
 }
 type Events = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 #[derive(Clone, Debug)]
@@ -160,6 +166,43 @@ fn test_scope(var: impl Fn(&str) -> Option<String>) -> Option<String> {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "1".into());
     Some(format!("nextest/{attempt}/{try_no}"))
+}
+
+/// Time ownership separately from the time spent waiting. Report only
+/// statement fingerprints, including when a transaction is cancelled.
+pub(crate) struct Projection {
+    view: OwnedMutexGuard<View>,
+    since: Instant,
+    last_statement: Option<String>,
+}
+
+impl Deref for Projection {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+impl DerefMut for Projection {
+    fn deref_mut(&mut self) -> &mut View {
+        &mut self.view
+    }
+}
+impl Drop for Projection {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        tracing::debug!(
+            held_us = held.as_micros() as u64,
+            statement = self.last_statement.as_deref().unwrap_or("refresh/index"),
+            "registry projection released"
+        );
+        if held >= Duration::from_secs(1) {
+            tracing::warn!(
+                held_ms = held.as_millis() as u64,
+                statement = self.last_statement.as_deref().unwrap_or("refresh/index"),
+                "slow registry projection holder"
+            );
+        }
+    }
 }
 
 struct Pool {
@@ -309,13 +352,18 @@ impl StorePool {
         result.map_err(|_| Error::PoolTimedOut)
     }
 
-    pub(crate) async fn snapshot(&self) -> Result<OwnedMutexGuard<View>> {
+    pub(crate) async fn snapshot(&self) -> Result<Projection> {
         let remote = self.remote()?;
         #[cfg(feature = "test-support")]
         let waiting = crate::fixtures::Waiting::new(&self.0.waiters);
-        let mut view = self
+        let guard = self
             .wait_for("projection", self.0.view.clone().lock_owned())
             .await?;
+        let mut view = Projection {
+            view: guard,
+            since: Instant::now(),
+            last_statement: None,
+        };
         #[cfg(feature = "test-support")]
         drop(waiting);
         for event in view.refresh(remote).await? {
@@ -333,9 +381,9 @@ impl StorePool {
         }
     }
     /// Whether a query outside a transaction should run on the published
-    /// state: snapshot reads are on and the projection is busy.
+    /// state. Even the first expensive read must leave the writer free.
     fn reads_beside(&self, sql: &str) -> bool {
-        self.0.options.snapshot_reads && is_query(sql) && self.0.view.try_lock().is_err()
+        self.0.options.snapshot_reads && is_query(sql)
     }
     /// Run a query outside a transaction on the committed state at the
     /// current IndentiaDB head, on a read engine, without the projection
@@ -389,7 +437,7 @@ impl StorePool {
                     (Engine::new(events.clone())?, events)
                 }
             };
-            engine.state = state;
+            engine.read_snapshot(state);
             let result = crate::engine::interruptible(abandoned, || engine.run(&sql, args));
             let pure = engine.state.dirty.is_empty() && events.lock().unwrap().is_empty();
             engine.abort();
@@ -455,6 +503,18 @@ impl StorePool {
     pub async fn lease_held(&self, class: i32, obj: i32) -> Result<bool> {
         self.remote()?.held(&format!("hydrate/{class}/{obj}")).await
     }
+    /// Counts include tombstoned rows still occupying space in the projection.
+    pub async fn table_counts(&self) -> Result<HashMap<String, usize>> {
+        let view = self.snapshot().await?;
+        Ok(view
+            .db
+            .state
+            .tables
+            .iter()
+            .map(|(name, rows)| (name.clone(), rows.len()))
+            .collect())
+    }
+
     /// Read the committed tenant flag, including changes by other processes.
     pub async fn registry_read_only(&self) -> Result<bool> {
         self.snapshot().await?.db.state.registry_read_only()
@@ -495,7 +555,7 @@ impl<D> PoolConnection<D> {
 pub struct StoreConnection {
     pool: StorePool,
     writer: Option<Lease>,
-    view: Option<OwnedMutexGuard<View>>,
+    view: Option<Projection>,
     depth: usize,
     pristine: bool,
     #[cfg(feature = "test-support")]
@@ -743,6 +803,7 @@ impl StoreConnection {
                 return Err(Error::BeginFailed);
             }
             v.db.readonly = self.read_only;
+            v.last_statement = Some(crate::graph::hash(trimmed)[..12].to_owned());
             return v.statement(&query, args).await;
         }
         if self.pool.reads_beside(trimmed)
@@ -762,12 +823,9 @@ impl StoreConnection {
                     .is_some_and(|op| op.eq_ignore_ascii_case("SELECT")),
             )
             .await?;
-            let result = self
-                .view
-                .as_mut()
-                .unwrap()
-                .statement(&query, args.clone())
-                .await;
+            let view = self.view.as_mut().unwrap();
+            view.last_statement = Some(crate::graph::hash(trimmed)[..12].to_owned());
+            let result = view.statement(&query, args.clone()).await;
             if result.is_err() {
                 self.abort();
                 return result;
@@ -994,6 +1052,16 @@ mod tests {
     }
 
     #[test]
+    fn first_read_also_leaves_the_projection_free() {
+        let pool = super::PoolOptions::new()
+            .snapshot_reads(true)
+            .connect_lazy("http://127.0.0.1:1")
+            .unwrap();
+        assert!(pool.reads_beside("WITH a AS (SELECT 1) SELECT * FROM a"));
+        assert!(!pool.reads_beside("SELECT * FROM groups FOR UPDATE"));
+    }
+
+    #[test]
     fn only_a_query_that_is_not_a_lease_may_run_beside_the_projection() {
         for sql in [
             "SELECT 1",
@@ -1009,6 +1077,10 @@ mod tests {
             "DELETE FROM groups",
             "SELECT registry_lease($1)",
             "SELECT registry_try_tx_lease($1)",
+            "WITH x AS (DELETE FROM groups RETURNING *) SELECT * FROM x",
+            "WITH x AS (SELECT 1) UPDATE groups SET name='b'",
+            "SELECT name FROM groups FOR UPDATE",
+            "SELECT registry_event('subject','event')",
             "SAVEPOINT a",
             "SELECTED",
             "",
