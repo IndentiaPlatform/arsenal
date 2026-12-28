@@ -3568,8 +3568,8 @@ jobs:
       # docker-publish.yml, which this fork does not run, so every build
       # cooked the Rust dependency graph cold and ran into the 90-minute
       # ceiling. That runner has no swap file to stretch 12 GiB either, so
-      # its builder gets 24 GiB. Hosted runners keep a throwaway builder.
-      # One per runner: two builds in one 24 GiB builder do not fit.
+      # its builder gets 32 GiB. Hosted runners keep a throwaway builder.
+      # Keep one builder per runner so concurrent jobs have separate limits.
       #
       # The build step names its builder. Runners on one machine share
       # buildx's "current builder", and setup-buildx does not select a named
@@ -3584,8 +3584,8 @@ jobs:
           keep-state: ${{ runner.environment == 'self-hosted' }}
           cleanup: ${{ runner.environment != 'self-hosted' }}
           driver-opts: |
-            memory=${{ runner.environment == 'self-hosted' && '24g' || '12g' }}
-            memory-swap=${{ runner.environment == 'self-hosted' && '28g' || '27g' }}
+            memory=${{ runner.environment == 'self-hosted' && '32g' || '12g' }}
+            memory-swap=${{ runner.environment == 'self-hosted' && '36g' || '27g' }}
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
