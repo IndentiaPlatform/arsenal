@@ -10814,7 +10814,7 @@ fn docker_tag_search_sql(param: usize) -> String {
 /// Paging is a `(name, tag)` keyset served by the
 /// `UNIQUE(repository_id, name, tag)` index (#2520); `keyset` takes
 /// precedence over `offset`, which remains for shallow `page=`-style
-/// requests. The LATERAL scan rollup therefore runs for at most `limit`
+/// requests. The scan rollup therefore runs for at most `limit`
 /// rows instead of the whole repository.
 ///
 /// Scan-status rollup (#1497): an artifact can have multiple scan_results
@@ -10822,7 +10822,7 @@ fn docker_tag_search_sql(param: usize) -> String {
 /// ...). Returning only the most-recent row's status silently masked a
 /// failed format-native scanner whenever a generic scanner (e.g. grype)
 /// finished after it. We project per-scan-type latest rows and aggregate
-/// their statuses with `array_agg(DISTINCT ...)`; the Rust-side
+/// their statuses with `json_group_array(DISTINCT ...)`; the Rust-side
 /// `rollup_scan_status` helper collapses the set into a single label
 /// (`completed`, `partial`, `failed`, `running`, `pending`) honoring the
 /// precedence in its doc comment.
@@ -10837,24 +10837,27 @@ async fn fetch_docker_tag_rows(
     use arsenal_store::Row;
 
     let (from_sql, where_sql) = docker_tag_rows_sql(repository_ids.len());
+    // The native store evaluates projections before LIMIT. Page the live
+    // manifests first so only this page needs the per-scanner rollup.
     let mut sql = format!(
-        r#"SELECT
-                a.id            AS artifact_id,
-                t.name          AS image,
-                t.tag           AS tag,
-                t.manifest_digest AS manifest_digest,
-                t.manifest_content_type AS manifest_content_type,
-                a.size_bytes    AS manifest_size_bytes,
-                t.updated_at    AS last_pushed_at,
+        r#"SELECT p.*,
                 (SELECT json_group_array(DISTINCT latest.status)
                    FROM (SELECT sr.status,
                                 ROW_NUMBER() OVER (PARTITION BY sr.scan_type
                                     ORDER BY sr.created_at DESC, sr.id) AS ordinal
                            FROM scan_results sr
-                          WHERE sr.artifact_id = a.id) latest
+                          WHERE sr.artifact_id = p.artifact_id) latest
                   WHERE latest.ordinal = 1) AS scan_statuses
-            {from_sql}
-            {where_sql}"#
+            FROM (
+                SELECT a.id AS artifact_id,
+                       t.name AS image,
+                       t.tag AS tag,
+                       t.manifest_digest AS manifest_digest,
+                       t.manifest_content_type AS manifest_content_type,
+                       a.size_bytes AS manifest_size_bytes,
+                       t.updated_at AS last_pushed_at
+                {from_sql}
+                {where_sql}"#
     );
     let mut next_param = 2;
     if search_query.is_some() {
@@ -10870,7 +10873,7 @@ async fn fetch_docker_tag_rows(
         next_param += 2;
     }
     sql.push_str(&format!(
-        " ORDER BY t.name, t.tag LIMIT ${} OFFSET ${}",
+        " ORDER BY t.name, t.tag LIMIT ${} OFFSET ${}) p ORDER BY p.image, p.tag",
         next_param,
         next_param + 1
     ));
