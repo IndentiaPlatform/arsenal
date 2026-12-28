@@ -54,6 +54,18 @@ A failed refresh cannot authorize a request from a stale projection. A
 timeout during publication can leave the outcome unknown. Check the actual
 record before retrying a non-idempotent operation.
 
+On startup and catch-up, Arsenal walks revisions from newest to oldest and
+verifies each block. Each change contains a complete row or a deletion.
+Arsenal keeps the first change it sees for each row and checks the resulting
+state before making it visible. Replay still needs to read the entire missing
+chain. Allow time for this step before routing requests to a restarted server.
+
+The server enables snapshot reads by default. An independent query may read
+the committed state while a writer is busy, after checking the tenant head.
+Setting `ARSENAL_STORE_SNAPSHOT_READS=false` serializes reads with the writer.
+Snapshots share unchanged pages. A reused reader releases indexes for table
+versions it no longer reads.
+
 Quick search can run against the authorized projection without a separate
 index; the bundled IndentiaDB Community Edition works this way. For
 installations using the search API of IndentiaDB Enterprise, configure
@@ -68,10 +80,13 @@ the IndentiaDB tenant at the same write boundary.
 
 ## Overview page
 
-Each process maintains storage totals and ordered publication and build
-indexes in its tenant projection. A successful commit or replay updates the
-changed rows. An aborted transaction leaves the indexes unchanged. The
-storage summary reports the last calculation time in `computedAt`. It counts
+Storage totals, recent publications and recent builds have separate indexes.
+The first request for each index builds it on a snapshot outside the writer
+lock. The metrics scheduler also requests storage totals. Before installing
+an index, Arsenal reconciles pages changed during the build. Subsequent
+commits and replays update the changed rows. A rollback leaves the indexes
+unchanged. The storage summary reports the last calculation time in
+`computedAt`. It counts
 live files per repository and counts a shared SHA-256 digest once across the
 instance for binary storage.
 
@@ -80,6 +95,12 @@ Path permissions and package grouping apply before the result limit.
 `GET /artifactory/api/build?recent=5` returns the five most recently started
 distinct build names the caller can read. Add `&project=KEY` to select a
 project. Omitting `recent` keeps the standard build listing.
+
+The package browser can restrict a catalog request with `repos=repo-a,repo-b`.
+On first use, Arsenal groups file, property and tag rows by repository within
+each page. Changes invalidate the groups on the affected pages. A scoped
+catalog build processes only the requested readable repositories. The
+response still applies the caller's path permissions.
 
 To measure local index construction and reads with 100,000 and 1,000,000
 synthetic files, run the following command on a machine with spare memory.
@@ -94,6 +115,46 @@ requests, permissions and package parsing. Test concurrent uploads, many
 repositories, restrictive path rules and repeated publications of a single
 package separately. These cases can require reading many more candidates.
 Allow memory for the indexes and measure initial replay time on each replica.
+
+## Download history and CI latency
+
+The proxy worker combines up to four ready download records per transaction.
+It never waits for a batch to fill. Under pool pressure it takes at most two,
+and hosted download workers reduce their batch limit to 16. Each serve still
+has its own history row. A cache fill resolves the catalog entry first and
+attributes its checksum only to recent downloads of that entry.
+
+Daily totals for hosted and proxy downloads and the last hosted pull per
+artifact are computed from retained history. Each page caches its summary
+until that page changes. The first calculation reads the detail rows outside
+the writer lock. Deleting history also removes its contribution to summaries.
+
+Leave `DOWNLOAD_STATS_RETENTION_DAYS` unset to keep history. Before setting
+it, check the longest analytics, audit and cleanup window, including every
+`no_downloads_days` policy. A shorter period can make a recently used
+artifact look unused. Retention selects expired rows on a snapshot, checks
+their age again during deletion and yields under pool pressure.
+
+To investigate delays, compare these signals over the same time interval.
+
+| Signal | What to check |
+| --- | --- |
+| `ak_registry_projection_rows{table="…"}` | Row counts by table, including soft-deleted rows. This gauge measures rows, not bytes. |
+| `ak_proxy_download_batch_size` | Number of proxy records in each flush. |
+| `ak_download_event_queue_depth` and `ak_download_events_dropped_total` | Whether workers keep up with downloads and whether events are lost. |
+| `registry store contention` and `slow registry projection holder` | Compare wait time with lock duration and the last statement fingerprint. Debug logs include `held_us` for short holds. |
+| Process memory, major page faults and Linux I/O pressure | A stalled working set can block even `/livez`. Check the memory budget of all services sharing the same container. |
+
+`/readyz` checks the database and applied schema in a single uncached query
+with a two-second deadline. It runs the other dependency probes concurrently.
+If the database check times out, the server reports HTTP 503. These deadlines
+depend on the runtime being able to schedule work.
+
+When Arsenal and IndentiaDB share a host, measure both processes during
+startup, concurrent pulls, replication and the idle period that follows.
+Include scan workers, swap activity and any separate search service in the
+host budget. The [backend allocator guide](operations/backend-memory-allocator.md)
+describes cache limits and how to release unused memory between builds.
 
 ## Offline import
 

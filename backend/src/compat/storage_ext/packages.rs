@@ -5,13 +5,16 @@
 //! every repository. On a registry with tens of thousands of image tags that
 //! query reads each manifest from storage to list its layers, and it cannot
 //! be cancelled. Here the packages come from an index kept in memory and
-//! built the way `storage/tree` is: in keyset pages of [`PAGE`] rows, at
-//! most one build at a time, answered at once from the last build and
-//! rebuilt in the background once it is older than [`FRESH`].
+//! built from shared immutable tables on a worker thread. The list can use
+//! a previous build during refresh. Missing package versions read live.
+//!
+//! The list does not need manifest sizes. Image details join the selected
+//! image's tags and manifests separately.
 //!
 //! * A container repository's packages are its images, its versions the
 //!   tags in `oci_tags`. No manifest is read; a reference by digest is no
-//!   version.
+//!   version. Details read one image's tags live, like Recent reads live
+//!   publications.
 //! * Any other repository's files are mapped onto `name` + `version` by
 //!   [`coordinates_of`], the rules the web UI applied to the AQL listing.
 //!
@@ -49,12 +52,8 @@ use super::super::storage::db_err;
 
 type ApiResult<T> = std::result::Result<T, ArtifactoryError>;
 
-/// Rows read per statement.
-const PAGE: i64 = 5_000;
 /// Age after which a request starts a background rebuild.
 const FRESH: Duration = Duration::from_secs(300);
-/// Upper bound of the coordinate property and manifest rows one build reads.
-const ROW_CAP: i64 = 2_000_000;
 /// Repositories a caller may read before the request is refused (AQL's cap).
 const REPO_CAP: i64 = 100_000;
 /// Default and ceiling of the `limit` parameter.
@@ -350,7 +349,16 @@ pub struct Pkg {
     pub kind: String,
     pub label: String,
     pub name: String,
+    sources: BTreeSet<Uuid>,
     pub versions: BTreeMap<String, Vec<FileRef>>,
+}
+
+impl Pkg {
+    fn compare_key(&self, name: &str, kind: &str) -> Ordering {
+        natural_cmp(&self.name, name)
+            .then_with(|| self.name.as_str().cmp(name))
+            .then_with(|| self.kind.as_str().cmp(kind))
+    }
 }
 
 /// The finished index: packages by name, then type.
@@ -379,18 +387,18 @@ impl Builder {
         let Some(info) = self.repos.get(&file.repo) else {
             return;
         };
-        self.pkgs
+        let pkg = self
+            .pkgs
             .entry((info.kind.clone(), c.name.clone()))
             .or_insert_with(|| Pkg {
                 kind: info.kind.clone(),
                 label: info.label.clone(),
                 name: c.name,
                 versions: BTreeMap::new(),
-            })
-            .versions
-            .entry(c.version)
-            .or_default()
-            .push(file);
+                sources: BTreeSet::new(),
+            });
+        pkg.sources.insert(file.repo);
+        pkg.versions.entry(c.version).or_default().push(file);
     }
 
     /// A file of a repository that is not a container repository.
@@ -443,11 +451,7 @@ impl Builder {
 
     pub fn finish(self) -> Index {
         let mut pkgs: Vec<Pkg> = self.pkgs.into_values().collect();
-        pkgs.sort_by(|a, b| {
-            natural_cmp(&a.name, &b.name)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.kind.cmp(&b.kind))
-        });
+        pkgs.sort_by(|a, b| a.compare_key(&b.name, &b.kind));
         Index {
             pkgs,
             repos: self.repos,
@@ -584,27 +588,49 @@ pub fn list_body(index: &Index, scope: &ReadScope, q: &ListQuery) -> ListBody {
     let repo = q.repo.as_deref().filter(|s| !s.is_empty());
     let mut types = BTreeSet::new();
     let mut repositories = BTreeSet::new();
-    let mut rows = Vec::new();
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+    let mut rows = Vec::with_capacity(limit);
     let mut all = 0;
+    let mut total = 0;
     for pkg in &index.pkgs {
-        let versions = visible(index, scope, pkg);
-        if versions.is_empty() {
+        let mut allowed = false;
+        let mut matches_repo = repo.is_none();
+        for id in &pkg.sources {
+            let Some((_, grant)) = scope.repos.get(id) else {
+                continue;
+            };
+            if !matches!(grant, RepoScope::Whole)
+                && !pkg
+                    .versions
+                    .values()
+                    .flatten()
+                    .any(|f| f.repo == *id && admits(scope, &index.repos, f))
+            {
+                continue;
+            }
+            let key = &index.repos[id].key;
+            allowed = true;
+            matches_repo |= repo == Some(key.as_str());
+            repositories.insert(key.as_str());
+        }
+        if !allowed {
             continue;
         }
         all += 1;
-        let r = row(index, pkg, &versions);
-        types.insert((pkg.label.clone(), pkg.kind.clone()));
-        repositories.extend(r.repos.iter().cloned());
-        let wanted = matcher.as_ref().is_none_or(|m| m.is_match(&pkg.name))
-            && kind.is_none_or(|k| k == pkg.kind)
-            && repo.is_none_or(|k| r.repos.iter().any(|x| x == k));
-        if wanted {
-            rows.push(r);
+        types.insert((pkg.label.as_str(), pkg.kind.as_str()));
+        if !matches_repo
+            || kind.is_some_and(|k| k != pkg.kind)
+            || matcher.as_ref().is_some_and(|m| !m.is_match(&pkg.name))
+        {
+            continue;
         }
+        if total >= offset && rows.len() < limit {
+            rows.push(row(index, pkg, &visible(index, scope, pkg)));
+        }
+        total += 1;
     }
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let offset = q.offset.unwrap_or(0).min(rows.len());
-    let total = rows.len();
+    let offset = offset.min(total);
     ListBody {
         all,
         total,
@@ -612,10 +638,13 @@ pub fn list_body(index: &Index, scope: &ReadScope, q: &ListQuery) -> ListBody {
         limit,
         types: types
             .into_iter()
-            .map(|(label, kind)| TypeFacet { kind, label })
+            .map(|(label, kind)| TypeFacet {
+                label: label.into(),
+                kind: kind.into(),
+            })
             .collect(),
-        repositories: repositories.into_iter().collect(),
-        packages: rows.into_iter().skip(offset).take(limit).collect(),
+        repositories: repositories.into_iter().map(String::from).collect(),
+        packages: rows,
     }
 }
 
@@ -666,10 +695,10 @@ pub fn package_view<'a>(
     kind: &str,
     name: &str,
 ) -> Option<(PackageView, Vec<&'a FileRef>)> {
-    let pkg = index
+    let pkg = &index.pkgs[index
         .pkgs
-        .iter()
-        .find(|p| p.kind == kind && p.name == name)?;
+        .binary_search_by(|p| p.compare_key(name, kind))
+        .ok()?];
     let mut versions = visible(index, scope, pkg);
     if versions.is_empty() {
         return None;
@@ -770,30 +799,6 @@ async fn load_repos(state: &SharedState) -> ApiResult<HashMap<Uuid, RepoInfo>> {
         .collect())
 }
 
-/// The coordinate properties of every file, by `(repo, path)`.
-async fn load_props(state: &SharedState) -> ApiResult<HashMap<(Uuid, String), Props>> {
-    let rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
-        "SELECT repository_id, path, key, value FROM compat_properties WHERE key = ANY($1) LIMIT $2",
-    )
-    .bind(coordinate_keys())
-    .bind(ROW_CAP)
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?;
-    let mut out: HashMap<(Uuid, String), Props> = HashMap::new();
-    for (repo, path, key, value) in rows {
-        out.entry((repo, path.trim_matches('/').to_string()))
-            .or_default()
-            .entry(key)
-            .or_default()
-            .push(value);
-    }
-    for props in out.values_mut() {
-        props.values_mut().for_each(|v| v.sort());
-    }
-    Ok(out)
-}
-
 /// One finished index.
 pub struct Built {
     index: Index,
@@ -803,79 +808,141 @@ pub struct Built {
     rows: usize,
 }
 
-async fn load(state: &SharedState) -> ApiResult<Built> {
+async fn load(
+    state: &SharedState,
+    scope: Option<&ReadScope>,
+    target: Option<&PackageQuery>,
+) -> ApiResult<Built> {
     let started = Instant::now();
     let at = Utc::now();
-    let mut b = Builder::new(load_repos(state).await?);
-    let props = load_props(state).await?;
-    let none = Props::new();
-    let mut rows = 0;
-
-    let mut after = Uuid::nil();
-    loop {
-        let page: Vec<(Uuid, Uuid, String, i64, DateTime<Utc>)> = arsenal_store::query_as(
-            "SELECT id, repository_id, path, size_bytes, updated_at FROM artifacts \
-             WHERE is_deleted = false AND id > $1 ORDER BY id LIMIT $2",
-        )
-        .bind(after)
-        .bind(PAGE)
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
-        rows += page.len();
-        for (_, repo, path, size, modified) in &page {
-            let p = props
-                .get(&(*repo, path.trim_matches('/').to_string()))
-                .unwrap_or(&none);
-            b.add_file(*repo, path, *size, *modified, p);
-        }
-        match page.last() {
-            Some(last) if page.len() as i64 == PAGE => after = last.0,
-            _ => break,
-        }
+    let mut repos = load_repos(state).await?;
+    if let Some(scope) = scope {
+        repos.retain(|id, _| scope.repos.contains_key(id));
     }
-
-    let sizes: HashMap<(Uuid, String), i64> = arsenal_store::query_as::<_, (Uuid, String, i64)>(
-        "SELECT repository_id, digest, size_bytes FROM oci_manifests LIMIT $1",
-    )
-    .bind(ROW_CAP)
-    .fetch_all(&state.db)
+    if let Some(q) = target {
+        repos.retain(|_, info| !info.container && info.kind == q.kind);
+    }
+    let snapshot = state.db.package_catalog().await.map_err(db_err)?;
+    let name = target.map(|q| q.name.clone());
+    let (index, rows) = tokio::task::spawn_blocking(move || {
+        use arsenal_store::PackageRecord;
+        let (images, files) = repos.keys().copied().partition(|id| repos[id].container);
+        let mut builder = Builder::new(repos);
+        let mut rows = 0;
+        snapshot.visit(
+            &files,
+            &images,
+            &coordinate_keys().into_iter().collect(),
+            |repo, item| {
+                rows += 1;
+                match item {
+                    PackageRecord::File {
+                        path,
+                        size,
+                        modified,
+                        properties,
+                    } => {
+                        let path = path.trim_matches('/');
+                        if let Some(c) =
+                            coordinates_of(&builder.repos[&repo].kind, path, &properties)
+                                .filter(|c| name.as_ref().is_none_or(|n| n == &c.name))
+                        {
+                            builder.add(
+                                c,
+                                FileRef {
+                                    repo,
+                                    path: path.into(),
+                                    size,
+                                    modified,
+                                    manifest: None,
+                                },
+                            );
+                        }
+                    }
+                    PackageRecord::Tag {
+                        name,
+                        tag,
+                        digest,
+                        content_type,
+                        updated,
+                    } => {
+                        builder.add_tag(
+                            repo,
+                            &oci_storage::TagRow {
+                                name,
+                                tag,
+                                digest,
+                                content_type,
+                                updated,
+                            },
+                            0,
+                        );
+                    }
+                }
+            },
+        )?;
+        Ok::<_, arsenal_store::Error>((builder.finish(), rows))
+    })
     .await
-    .map_err(db_err)?
-    .into_iter()
-    .map(|(repo, digest, size)| ((repo, digest), size))
-    .collect();
-    let mut after = Uuid::nil();
-    loop {
-        type TagPage = (Uuid, Uuid, String, String, String, String, DateTime<Utc>);
-        let page: Vec<TagPage> = arsenal_store::query_as(
-            "SELECT id, repository_id, name, tag, manifest_digest, manifest_content_type, updated_at \
-             FROM oci_tags WHERE id > $1 ORDER BY id LIMIT $2",
+    .map_err(|_| {
+        ArtifactoryError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Package catalog worker stopped",
         )
-        .bind(after)
-        .bind(PAGE)
+    })?
+    .map_err(db_err)?;
+    Ok(Built {
+        index,
+        at,
+        started,
+        elapsed: started.elapsed(),
+        rows,
+    })
+}
+
+async fn load_image(state: &SharedState, scope: &ReadScope, q: &PackageQuery) -> ApiResult<Built> {
+    let started = Instant::now();
+    let at = Utc::now();
+    let mut repos = load_repos(state).await?;
+    repos.retain(|id, info| {
+        info.container
+            && info.kind == q.kind
+            && scope
+                .repos
+                .get(id)
+                .is_some_and(|(_, grant)| matches!(grant, RepoScope::Whole))
+    });
+    let mut builder = Builder::new(repos);
+    let mut rows = 0;
+    if !builder.repos.is_empty() {
+        let repo_ids: Vec<Uuid> = builder.repos.keys().copied().collect();
+        type Tag = (Uuid, String, String, String, DateTime<Utc>, i64);
+        let tags: Vec<Tag> = arsenal_store::query_as(
+            "SELECT t.repository_id, t.tag, t.manifest_digest, t.manifest_content_type, \
+                    t.updated_at, COALESCE(m.size_bytes, 0) \
+             FROM oci_tags t LEFT JOIN oci_manifests m \
+                 ON m.repository_id = t.repository_id AND m.digest = t.manifest_digest \
+             WHERE t.name = $1 AND t.repository_id = ANY($2)",
+        )
+        .bind(&q.name)
+        .bind(&repo_ids)
         .fetch_all(&state.db)
         .await
         .map_err(db_err)?;
-        rows += page.len();
-        for (_, repo, name, tag, digest, content_type, updated) in &page {
-            let size = sizes.get(&(*repo, digest.clone())).copied().unwrap_or(0);
+        rows = tags.len();
+        for (repo, tag, digest, content_type, updated, size) in tags {
             let row = oci_storage::TagRow {
-                name: name.clone(),
-                tag: tag.clone(),
-                digest: digest.clone(),
-                content_type: content_type.clone(),
-                updated: *updated,
+                name: q.name.clone(),
+                tag,
+                digest,
+                content_type,
+                updated,
             };
-            b.add_tag(*repo, &row, size);
-        }
-        match page.last() {
-            Some(last) if page.len() as i64 == PAGE => after = last.0,
-            _ => break,
+            builder.add_tag(repo, &row, size);
         }
     }
     Ok(Built {
-        index: b.finish(),
+        index: builder.finish(),
         at,
         started,
         elapsed: started.elapsed(),
@@ -897,7 +964,7 @@ async fn rebuild(state: &SharedState, asked: Instant) -> ApiResult<Arc<Built>> {
     if let Some(b) = cached().filter(|b| b.started >= asked) {
         return Ok(b);
     }
-    let built = Arc::new(load(state).await?);
+    let built = Arc::new(load(state, None, None).await?);
     tracing::info!(
         rows = built.rows,
         packages = built.index.pkgs.len(),
@@ -979,7 +1046,14 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Value>> {
     let scope = caller_scope(&state, &auth, &user, &headers, q.repos.as_deref()).await?;
-    let (built, refreshing) = current(&state, q.refresh && user.is_admin).await?;
+    // A project-scoped cold read must not populate the shared all-project cache.
+    let refresh = q.refresh && user.is_admin;
+    let (built, refreshing) =
+        if q.repos.is_some() && !refresh && cached().is_none_or(|b| b.started.elapsed() >= FRESH) {
+            (Arc::new(load(&state, Some(&scope), None).await?), false)
+        } else {
+            current(&state, refresh).await?
+        };
     let mut out = header(&built, refreshing);
     if let Value::Object(body) = json!(list_body(&built.index, &scope, &q)) {
         out.extend(body);
@@ -1132,6 +1206,7 @@ async fn recent(
 
 #[derive(Debug, Deserialize)]
 pub struct PackageQuery {
+    pub version: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,
@@ -1198,7 +1273,34 @@ async fn package(
     Query(q): Query<PackageQuery>,
 ) -> ApiResult<Json<Value>> {
     let scope = caller_scope(&state, &auth, &user, &headers, q.repos.as_deref()).await?;
-    let (built, refreshing) = current(&state, false).await?;
+    let (built, refreshing) = if oci_storage::is_container_format(&q.kind)
+        || PackageType::parse(&q.kind)
+            .is_some_and(|p| oci_storage::is_container_format(p.format.as_key()))
+    {
+        (Arc::new(load_image(&state, &scope, &q).await?), false)
+    } else {
+        // Recent and package links identify the exact version. A cached miss
+        // must not become a 404 while a background refresh is still pending.
+        let hit = cached().filter(|b| {
+            b.index
+                .pkgs
+                .binary_search_by(|p| p.compare_key(&q.name, &q.kind))
+                .ok()
+                .is_some_and(|at| {
+                    b.index.pkgs[at].versions.iter().any(|(version, files)| {
+                        q.version.as_ref().is_none_or(|v| v == version)
+                            && files
+                                .iter()
+                                .any(|file| admits(&scope, &b.index.repos, file))
+                    })
+                })
+        });
+        if let Some(index) = hit.filter(|b| b.started.elapsed() < FRESH) {
+            (index, false)
+        } else {
+            (Arc::new(load(&state, Some(&scope), Some(&q)).await?), false)
+        }
+    };
     let Some((mut view, refs)) = package_view(&built.index, &scope, &q.kind, &q.name) else {
         return Err(ArtifactoryError::not_found(format!(
             "No package {} of type {}",
@@ -1409,6 +1511,137 @@ mod tests {
             (DOCKER, "docker", RepoScope::Whole),
             (SCOPED, "team", RepoScope::Whole),
         ])
+    }
+
+    #[tokio::test]
+    async fn recent_file_opens_before_the_package_index_refreshes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::compat::auth::CompatPrincipal;
+        use axum::{
+            body::{to_bytes, Body, Bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        for (kind, path) in [
+            ("npm", "demo/-/demo-1.0.0.tgz"),
+            ("pypi", "demo/1.0.0/demo-1.0.0.tar.gz"),
+            ("generic", "demo/1.0.0/file.txt"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("local", kind).await else {
+                return;
+            };
+            let app = routes(CompatAuthState::new(&fx.state))
+                .layer(Extension(CompatPrincipal::User(tdh::make_auth(
+                    fx.user_id,
+                    &fx.username,
+                ))))
+                .with_state(fx.state.clone());
+            let get = |path: String| {
+                app.clone()
+                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            };
+            let base = "/artifactory/api/v1/packages/index";
+            assert_eq!(
+                get(format!("{base}?repos={}", fx.repo_key))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                path,
+                path,
+                "demo",
+                "1.0.0",
+                "application/octet-stream",
+                Bytes::from_static(b"content"),
+                fx.user_id,
+            )
+            .await;
+            let detail = format!("{base}/package?type={kind}&name=demo&version=1.0.0");
+            let result = get(format!("{detail}&repos={}", fx.repo_key))
+                .await
+                .unwrap();
+            assert_eq!(result.status(), StatusCode::OK, "{kind}");
+            let json: Value =
+                serde_json::from_slice(&to_bytes(result.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(json["package"]["versions"][0]["version"], "1.0.0");
+            assert_eq!(
+                get(format!("{detail}&repos=unrelated"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            fx.teardown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_container_tag_opens_before_the_package_index_refreshes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::compat::auth::CompatPrincipal;
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let principal = CompatPrincipal::User(tdh::make_auth(fx.user_id, &fx.username));
+        let app = routes(CompatAuthState::new(&fx.state))
+            .layer(Extension(principal))
+            .with_state(fx.state.clone());
+        let get = |path: String| {
+            app.clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        };
+        let body = |response: axum::response::Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let base = "/artifactory/api/v1/packages/index";
+        let repo = &fx.repo_key;
+        let catalog = get(format!("{base}?repos={repo}")).await.unwrap();
+        assert_eq!(catalog.status(), StatusCode::OK);
+
+        arsenal_store::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'library/golang', 'latest', $2, 'application/vnd.oci.image.index.v1+json')",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("sha256:{}", "a".repeat(64)))
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+        let recent = get(format!("{base}/recent?repos={repo}")).await.unwrap();
+        let recent = body(recent).await;
+        assert_eq!(recent["images"][0]["name"], "library/golang");
+        assert_eq!(recent["images"][0]["version"], "latest");
+
+        let detail = format!("{base}/package?type=docker&name=library%2Fgolang");
+        let detail_in_repo = get(format!("{detail}&repos={repo}")).await.unwrap();
+        let detail_in_repo = body(detail_in_repo).await;
+        assert_eq!(
+            detail_in_repo["package"]["versions"][0]["version"],
+            "latest"
+        );
+        assert_eq!(
+            detail_in_repo["package"]["versions"][0]["repos"][0],
+            repo.as_str()
+        );
+
+        let outside_scope = get(format!("{detail}&repos=unrelated")).await.unwrap();
+        assert_eq!(outside_scope.status(), StatusCode::NOT_FOUND);
+        fx.teardown().await;
     }
 
     fn recent_releases<'a>(
