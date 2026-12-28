@@ -3631,20 +3631,21 @@ jobs:
           # defaults to 8 for the self-hosted pools (see
           # docker/Dockerfile.backend).
           #
-          # CARGO_PROFILE=ci: release without LTO, 16 codegen units,
-          # opt-level 2 (root Cargo.toml). This image only feeds the smoke
-          # job (via the backend-image artifact) and is never pushed, so it
-          # does not need the shipped binary's size optimisation; measured at
-          # -j8 the compile is 317 s vs 601 s, at the same peak memory. This
-          # is the ONLY build of the Dockerfile that passes it:
-          # docker-publish.yml (whose output release.yml certifies) and
-          # e2e.yml keep the default `release`. `buildcache-amd64` is warmed
-          # with `release`, so this profile's cook only hits
-          # `buildcache-ci-amd64` (#6133); before that tag existed it was
-          # always cold here (cook ~13.5 min on 2026-11-16, run 43852119667).
+          # The smoke-test image uses the ci profile with cached dependencies
+          # and lower optimization for the backend crate (see Dockerfile.backend).
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
+
+      # For a retained builder the peak and OOM counters span its lifetime.
+      - name: Report backend builder memory
+        if: ${{ always() && runner.environment == 'self-hosted' && steps.buildx.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          BUILDKIT_NODE: ${{ fromJSON(steps.buildx.outputs.nodes)[0].name }}
+        run: >-
+          docker exec "buildx_buildkit_${BUILDKIT_NODE}" grep -H .
+          /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
 
       - name: Verify backend image contains the server
         run: docker run --rm arsenal-backend:pr-test arsenal --version
