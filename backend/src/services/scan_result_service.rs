@@ -6412,34 +6412,34 @@ mod tests {
             assert!(def.contains("= 'completed'"), "{def}");
         }
 
-        /// Check the production lookup against the working projection's
-        /// planner, including the two leading terms of the partial index.
+        /// The native projection builds equality indexes on demand.
         #[tokio::test]
         async fn find_reusable_scan_can_use_the_dedup_index() {
-            use arsenal_store::Row as _;
-
             let Some(pool) = db_helpers::try_pool().await else {
                 return;
             };
-            let plan = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-                "EXPLAIN QUERY PLAN {FIND_REUSABLE_SCAN_SQL}"
-            )))
-            .bind("abc")
-            .bind("grype")
-            .bind("30")
-            .bind("1")
-            .bind(Option::<String>::None)
-            .fetch_all(&pool)
-            .await
-            .expect("explain");
-            let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+            let keys = &["checksum_sha256", "scan_type"];
+            assert!(!pool
+                .fixture_has_equality_index("scan_results", keys)
+                .await
+                .unwrap());
+            // Use the writer projection so the index remains observable.
+            let mut tx = pool.begin().await.unwrap();
+            arsenal_store::query(FIND_REUSABLE_SCAN_SQL)
+                .bind("abc")
+                .bind("grype")
+                .bind("30")
+                .bind("1")
+                .bind(Option::<String>::None)
+                .fetch_all(&mut *tx)
+                .await
+                .expect("dedup lookup");
+            tx.commit().await.unwrap();
             assert!(
-                details
-                    .iter()
-                    .any(|line| line.contains("idx_scan_results_dedup_local")
-                        && line.contains("checksum_sha256=?")
-                        && line.contains("scan_type=?")),
-                "expected an indexed checksum and scan type lookup, got {details:?}"
+                pool.fixture_has_equality_index("scan_results", keys)
+                    .await
+                    .unwrap(),
+                "dedup lookup must index checksum and scan type"
             );
         }
 
@@ -7448,7 +7448,16 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_recalculations(&pool, 2).await;
+            // The first worker owns the repository lease. The second holds
+            // a connection while waiting for that lease, outside the projection.
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while pool.num_idle() + 3 > pool.size() as usize {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("second recalculation did not acquire a connection");
+            assert_eq!(pool.projection_waiters(), 1);
 
             blocker.commit().await.expect("release score row");
             let r1 = r1.await.expect("join r1");
@@ -8852,7 +8861,8 @@ mod tests {
             // Hold the advisory lock in a separate transaction. This
             // mimics another replica running `cleanup_stuck_scans` in
             // parallel.
-            let mut holder_tx = pool.begin().await.expect("begin holder tx");
+            let other = db_helpers::try_pool().await.expect("second replica");
+            let mut holder_tx = other.begin().await.expect("begin holder tx");
             let acquired: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
                 .bind(STUCK_SCAN_LOCK_ID)
                 .fetch_one(&mut *holder_tx)
