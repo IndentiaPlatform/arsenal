@@ -141,7 +141,8 @@ async fn flush(db: &StorePool, batch: &[Pending]) {
     }
 }
 
-#[cfg(all(test, ak_test_shard = "services-1"))]
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;

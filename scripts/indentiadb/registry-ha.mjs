@@ -179,6 +179,42 @@ async function fullRegistry(abrupt) {
   console.log('Passed concurrent writes, cross-node reads, maintenance, failover and restart.', abrupt ? '(SIGKILL)' : '(SIGTERM)');
 }
 
+async function checkNativeBrowserSession(node, password) {
+  const session = '__Host-arsenal-session';
+  const browser = (path, method, cookie, body) => fetch(node.origin + '/api/v1/auth/' + path, {
+    method,
+    headers: {
+      'sec-fetch-site': 'same-origin',
+      ...(cookie && { cookie }),
+      ...(body && { 'content-type': 'application/json' }),
+    },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  const cookies = async (res, active) => {
+    assert.equal(res.status, 200);
+    const { expires_in: ttl } = await res.json();
+    assert(active ? ttl > 0 : ttl === 0);
+    const headers = res.headers.getSetCookie();
+    const hint = `ak_session=${active ? '1' : ''}`;
+    assert(headers.includes(`${hint}; Max-Age=${ttl}; Path=/; Secure; SameSite=Strict`));
+    const credential = headers.find(value => value.startsWith(session + '='));
+    assert(credential?.endsWith(`; Max-Age=${ttl}; Path=/; Secure; HttpOnly; SameSite=Strict`));
+    const pair = credential.split(';')[0];
+    assert(active ? pair.length > session.length + 1 : pair === session + '=');
+    return `${pair}; ${hint}`;
+  };
+  const issued = await cookies(await browser('login', 'POST', undefined, { username: 'admin', password }), true);
+  const me = await browser('me', 'GET', issued);
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).username, 'admin');
+  const renewed = await cookies(await browser('refresh', 'POST', issued), true);
+  assert(issued !== renewed);
+  await cookies(await browser('logout', 'POST', renewed), false);
+  assert.equal((await browser('me', 'GET', renewed)).status, 401);
+  console.log('Passed native browser sign-in, session refresh and logout.');
+}
+
 async function nativeRegistry() {
   const graph = new IndentiaDB(env);
   const key = randomBytes(32).toString('base64url');
@@ -188,6 +224,7 @@ async function nativeRegistry() {
     kind: 'integrity', repository: 'libs', path: 'example.bin', sha256: 'a'.repeat(64),
   });
   const node = await start('native', true);
+  await checkNativeBrowserSession(node, key);
   token = 'user:' + key;
   await request(node, '/api/v1/admin/registry-mode', 'PUT', { read_only: true }, [403]);
   token = 'admin:' + key;
