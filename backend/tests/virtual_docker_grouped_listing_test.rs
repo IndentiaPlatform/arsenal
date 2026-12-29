@@ -179,6 +179,21 @@ async fn virtual_docker_grouped_view_lists_member_tags() {
     insert_tag(&pool, member_id, "app", "latest", "sha256:aaaa").await;
     insert_tag(&pool, member_id, "app", "v1", "sha256:bbbb").await;
 
+    // The page rollup must stay correlated to the tag's own manifest.
+    for (scanner, status) in [("grype", "completed"), ("incus", "failed")] {
+        arsenal_store::query(
+            "INSERT INTO scan_results (repository_id, artifact_id, scan_type, status) \
+             SELECT repository_id, id, $2, $3 FROM artifacts \
+             WHERE repository_id = $1 AND path = 'v2/app/manifests/v1'",
+        )
+        .bind(member_id)
+        .bind(scanner)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .expect("insert manifest scan");
+    }
+
     let state = build_state(pool.clone(), "/tmp/vdg-state");
     std::fs::create_dir_all("/tmp/vdg-state").unwrap();
 
@@ -204,7 +219,9 @@ async fn virtual_docker_grouped_view_lists_member_tags() {
     }
     // Keyset order is (image, tag).
     assert_eq!(tags[0].tag, "latest");
+    assert_eq!(tags[0].scan_status, None);
     assert_eq!(tags[1].tag, "v1");
+    assert_eq!(tags[1].scan_status.as_deref(), Some("partial"));
 
     cleanup(&pool, &[virtual_id, member_id]).await;
     let _ = std::fs::remove_dir_all("/tmp/vdg-state");
