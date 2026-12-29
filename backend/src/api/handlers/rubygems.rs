@@ -628,11 +628,15 @@ const SPECS_QUERY: &str = r#"
 "#;
 
 const LATEST_SPECS_QUERY: &str = r#"
-    SELECT DISTINCT ON (LOWER(name)) name, version, path
-    FROM artifacts
-    WHERE repository_id = $1
-      AND is_deleted = false
-    ORDER BY LOWER(name), created_at DESC
+    SELECT name, version, path
+    FROM (
+        SELECT DISTINCT ON (LOWER(name)) name, version, path
+        FROM artifacts
+        WHERE repository_id = $1
+          AND is_deleted = false
+        ORDER BY LOWER(name), created_at DESC, id DESC
+    ) latest
+    ORDER BY LOWER(name)
 "#;
 
 // Prerelease index: RubyGems treats a version as a prerelease when it contains a

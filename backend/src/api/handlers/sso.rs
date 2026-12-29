@@ -3646,11 +3646,10 @@ mod tests {
             .iter()
             .map(|v| v.to_str().unwrap().to_string())
             .collect();
-        assert_eq!(
-            cookies.len(),
-            2,
-            "must set both access and refresh cookies on the redirect, got {cookies:?}"
-        );
+        assert_eq!(cookies.len(), 3, "tokens and session marker: {cookies:?}");
+        assert!(cookies
+            .iter()
+            .any(|c| c == "ak_session=1; SameSite=Strict; Path=/; Max-Age=604800"));
         let access = cookies
             .iter()
             .find(|c| c.contains("ak_access_token="))
