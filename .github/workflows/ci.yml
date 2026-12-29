@@ -584,15 +584,9 @@ jobs:
     # estimate is 10-15 min cold, and the rust-cache below is saved from
     # `main` so PR runs are warm.
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # 30, not 20: a cold rust-cache is a full `cargo clippy` of the
-    # dependency graph, and the job has been cancelled at 20 with every step
-    # green, once inside the cache-save step itself (#3944). A cancellation
-    # at the ceiling throws the whole run away; ten more minutes of headroom
-    # cost nothing on a green run. 45, not 30 (2026-11-18): with the crate's
-    # growth the hosted 16 GB VM now runs clippy past 30 under memory pressure
-    # (cancelled at the ceiling on main and five PRs that day, 6-12 min
-    # otherwise). Give self-hosted runners extra time for the test targets.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 65 || 45 }}
+    # A cold first pass on the shared runner took 23m10s and left too little time
+    # for the unit targets. Reserve 15 minutes beyond Clippy for setup and logs.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 95 || 45 }}
     needs: [changes, release-bump]
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
@@ -766,7 +760,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
-          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 50 || 30 }}
+          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 80 || 30 }}
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
