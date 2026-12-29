@@ -460,6 +460,11 @@ impl StorePool {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn fixture_has_equality_index(&self, table: &str, columns: &[&str]) -> Result<bool> {
+        Ok(self.snapshot().await?.db.has_equality_index(table, columns))
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn fixture_sql(&self, sql: &str) -> Result<()> {
         self.snapshot().await?.db.fixture(sql)
     }

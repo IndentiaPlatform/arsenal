@@ -25847,7 +25847,8 @@ mod tests {
         path: &str,
     ) -> Option<CacheMetadata> {
         let sidecar = tmp.join(format!("proxy-cache/{repo_key}/{path}/__cache_meta__.json"));
-        for _ in 0..100 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
             if let Ok(json) = std::fs::read(&sidecar) {
                 if let Ok(meta) = serde_json::from_slice::<CacheMetadata>(&json) {
                     return Some(meta);

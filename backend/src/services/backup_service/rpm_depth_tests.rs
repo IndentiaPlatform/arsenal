@@ -283,7 +283,9 @@ async fn legacy_archive_restores_row_by_row_without_layout_locks_4216() {
     // A depth-zero archive installs no layout, so an upload in flight on one
     // of its repositories must not make the whole restore fail (it did while
     // every restore ran in one transaction holding exclusive layout locks).
-    let upload = hold_shared_layout_lock(&f.pool, f.repo_id).await;
+    // The uploader has its own view and holds the shared registry lease.
+    let uploader = tdh::try_pool().await.expect("independent uploader pool");
+    let upload = hold_shared_layout_lock(&uploader, f.repo_id).await;
     let restored = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         service.restore(legacy, options()),

@@ -12112,11 +12112,13 @@ mod tests {
             "every migrated version must be visible to maven-metadata.xml generation"
         );
 
-        // Sidecars and the source's own metadata document carry no GAV row.
+        // The sidecars may carry migration provenance, but never Maven coordinates.
         let sidecar_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 \
+               AND am.format = 'maven' AND am.metadata->>'groupId' IS NOT NULL \
+               AND am.metadata->>'artifactId' IS NOT NULL \
                AND (a.path LIKE '%.sha1' OR a.path LIKE '%maven-metadata.xml')",
         )
         .bind(repo_id)
