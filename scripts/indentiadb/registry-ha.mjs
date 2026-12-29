@@ -22,6 +22,7 @@ await access(bin, constants.X_OK);
 const work = await mkdtemp(join(tmpdir(), 'arsenal-ha-'));
 const local = '127.0.0.1';
 const env = {
+  RUNNER_TRACKING_ID: process.env.RUNNER_TRACKING_ID,
   HOME: work, TMPDIR: work, PATH: process.env.PATH, AK_ENV_FILE: '/dev/null',
   ENVIRONMENT: 'development', DISABLE_TELEMETRY: 'true', RUST_LOG: 'warn',
   ARSENAL_RUNTIME: 'full', ARSENAL_MULTI_NODE: 'true',
