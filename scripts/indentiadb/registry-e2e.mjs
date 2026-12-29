@@ -75,13 +75,27 @@ async function stop(c) {
   const timer = setTimeout(() => c.kill('SIGKILL'), 10000);
   try { await exited; } finally { clearTimeout(timer); }
 }
-async function wait(c, probe) {
-  for (let i=0;i<200;i++) {
-    if (!children.has(c)) throw Error('Process exited with ' + c.exitCode);
-    try { if (await probe()) return; } catch {}
-    await delay(150);
+async function wait(c, service, url, headers) {
+  // Cold startup on a shared runner can outlast the old 30-second window.
+  const deadline = performance.now() + 90_000;
+  let last = 'no response';
+  while (true) {
+    if (!children.has(c)) throw Error(service + ' exited with ' + (c.exitCode ?? c.signalCode));
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    try {
+      const response = await fetch(url, {
+        headers, signal:AbortSignal.timeout(Math.min(2_000, remaining))
+      });
+      last = 'HTTP ' + response.status;
+      await response.body?.cancel();
+      if (response.status === 200) return;
+    } catch (error) {
+      last = error.cause?.code ?? error.name;
+    }
+    await delay(Math.min(150, remaining));
   }
-  throw Error('Service did not become available');
+  throw Error(service + ' health check did not pass within 90 seconds (' + last + ')');
 }
 async function startEngine() {
   const searchArgs = withIndex ? ['--es-port', String(ports[2]), '--es-bind-address', loopback] : [];
@@ -89,7 +103,7 @@ async function startEngine() {
     ...(community ? {} : {SURREALDB_URL: 'surrealkv://'+filename('kv')}),
     IG_RDF_WAL_DIR:filename('wal'), RUST_LOG:'warn'
   }, 'engine');
-  await wait(db, async()=> (await fetch(ig+'/health',{headers:{authorization:'Bearer '+token}})).ok);
+  await wait(db, 'IndentiaDB', ig+'/health', {authorization:'Bearer '+token});
   return db;
 }
 const appEnv = {
@@ -106,7 +120,7 @@ if (withIndex) Object.assign(appEnv, {
 });
 async function startApp(base=origin) {
   const app = await start(arsenal,[],{...appEnv,BIND_ADDRESS:new URL(base).host},'registry');
-  await wait(app,async()=> (await fetch(base+'/health')).status===200);
+  await wait(app, 'Arsenal', base+'/health');
   return app;
 }
 let bearer;
