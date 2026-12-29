@@ -900,9 +900,11 @@ async fn claim_waits_for_fenced_writers_and_crashed_builds_retry_4544() {
         return;
     };
     upload(&f, "packages/one-1.0-1.noarch.rpm", "one", "1.0").await;
-    let mut writer = f.pool.begin().await.unwrap();
-    arsenal_store::query("SELECT registry_tx_lease(ak_rpm_repodata_fence($1, ''))")
+    let other = tdh::try_pool().await.expect("second replica");
+    let mut writer = other.begin().await.unwrap();
+    arsenal_store::query("SELECT registry_tx_lease(ak_rpm_repodata_fence($1, $2))")
         .bind(f.repo_id)
+        .bind("")
         .execute(&mut *writer)
         .await
         .unwrap();
@@ -945,13 +947,8 @@ async fn claim_waits_for_fenced_writers_and_crashed_builds_retry_4544() {
     f.teardown().await;
 }
 
-/// Two transactions that each dirty two clean roots, in opposite order, do
-/// not wait on each other: writers only append dirty marks (migration 309),
-/// so neither holds a lock the other needs. Under migration 308 alone the
-/// second write of each transaction waited on the other's root row and
-/// Postgres aborted one of them as a deadlock (#4544). Metadata writes are
-/// the case that matters: they change no stored size, so unlike uploads they
-/// do not already serialize on the repository's usage-ledger row.
+/// Writers touch the same two roots in opposite order. The projection
+/// serializes the transactions, and both must finish and dirty both roots.
 #[tokio::test]
 async fn writers_dirtying_two_roots_in_opposite_order_do_not_deadlock_4544() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
@@ -996,13 +993,26 @@ async fn writers_dirtying_two_roots_in_opposite_order_do_not_deadlock_4544() {
             .expect("metadata update");
     }
     let mut t1 = f.pool.begin().await.unwrap();
-    let mut t2 = f.pool.begin().await.unwrap();
     enrich(&mut t1, &f, "a/x1-1.0-1.noarch.rpm").await;
-    enrich(&mut t2, &f, "b/x3-1.0-1.noarch.rpm").await;
-    enrich(&mut t1, &f, "b/x4-1.0-1.noarch.rpm").await;
-    enrich(&mut t2, &f, "a/x2-1.0-1.noarch.rpm").await;
-    t1.commit().await.unwrap();
-    t2.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async {
+                while f.pool.projection_waiters() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                enrich(&mut t1, &f, "b/x4-1.0-1.noarch.rpm").await;
+                t1.commit().await.unwrap();
+            },
+            async {
+                let mut t2 = f.pool.begin().await.unwrap();
+                enrich(&mut t2, &f, "b/x3-1.0-1.noarch.rpm").await;
+                enrich(&mut t2, &f, "a/x2-1.0-1.noarch.rpm").await;
+                t2.commit().await.unwrap();
+            }
+        );
+    })
+    .await
+    .expect("writers deadlocked");
     assert!(row(&f, "a").await.unwrap().0.is_some(), "a dirtied");
     assert!(row(&f, "b").await.unwrap().0.is_some(), "b dirtied");
     f.teardown().await;

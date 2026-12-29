@@ -750,37 +750,27 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Fail-open guard: every gRPC service-trait method in this file must call
-    // `authorize_grpc_scope` as part of its body. All `async fn`s in this file
-    // are service-trait implementations (the conversion helpers are sync), so a
-    // future method that forgets the scope check fails THIS test, not open.
+    // `authorize_grpc_scope` as part of its body. The indented marker excludes
+    // free functions, and only production source may satisfy the assertion.
     // Mirrors the source-grep handler-dir gate pattern (#1316).
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_every_grpc_method_enforces_scope() {
-        let src = include_str!("sbom_server.rs");
-        // Collect each `async fn <name>(` and the slice of source until the next
-        // `async fn ` (or EOF), then assert that slice contains the authorizer.
-        let marker = "async fn ";
-        let positions: Vec<usize> = src.match_indices(marker).map(|(i, _)| i).collect();
+        let (src, _) = include_str!("sbom_server.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("SBOM implementation must precede its test module");
+        let methods: Vec<_> = src.split("\n    async fn ").skip(1).collect();
         assert!(
-            positions.len() >= 17,
+            methods.len() >= 17,
             "expected >=17 gRPC service methods, found {} — did the parser break?",
-            positions.len()
+            methods.len()
         );
-        for (idx, &start) in positions.iter().enumerate() {
-            let end = positions.get(idx + 1).copied().unwrap_or(src.len());
-            let body = &src[start..end];
-            // Method name for a clear failure message.
-            let name: String = body[marker.len()..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            // Skip the reference to `async fn` that appears inside this very test
-            // string literal (the include_str! self-reference), if any.
-            if name.is_empty() {
-                continue;
-            }
+        for method in methods {
+            let (name, body) = method.split_once('(').expect("gRPC method signature");
+            let (body, _) = body
+                .split_once("\n    }")
+                .expect("gRPC method closing brace");
             assert!(
                 body.contains("authorize_grpc_scope("),
                 "gRPC method `{}` is missing an `authorize_grpc_scope(...)` call \
