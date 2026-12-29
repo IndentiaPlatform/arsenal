@@ -113,16 +113,20 @@ ARG CARGO_PROFILE=release
 ENV GIT_SHA=${GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # Same jemalloc page size as the deps stage above.
+# Lower the backend's CI optimization after cooking dependencies to preserve their cache.
 RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi && \
     if [ -n "${APP_VERSION}" ]; then \
       CLEAN_VERSION=$(echo "${APP_VERSION}" | sed 's/^v//'); \
       sed -i "s/^version = \".*\"/version = \"${CLEAN_VERSION}\"/" Cargo.toml; \
     fi && \
+    set -- build --profile "$CARGO_PROFILE" --bin arsenal && \
+    if [ "$CARGO_PROFILE" = ci ]; then \
+      set -- --config 'profile.ci.package.arsenal-backend.opt-level=1' "$@"; \
+    fi && \
     if [ -n "$CARGO_FEATURES" ]; then \
-      cargo build --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --bin arsenal; \
-    else \
-      cargo build --profile "$CARGO_PROFILE" --bin arsenal; \
-    fi
+      set -- "$@" --features "$CARGO_FEATURES"; \
+    fi && \
+    cargo "$@"
 
 # ---------- Stage 4: Build minimal rootfs ----------
 FROM registry.access.redhat.com/ubi9/ubi:9.9 AS rootfs-builder

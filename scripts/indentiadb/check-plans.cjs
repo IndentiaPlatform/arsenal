@@ -78,10 +78,15 @@ record(gc + ':record_oci_gc_candidates', template(gc,
 record(gc + ':orphan', 'SELECT a.id FROM artifacts a JOIN repositories r ON a.repository_id = r.id WHERE ' +
   constant(gc, 'ORPHAN_PREDICATE_SQL'));
 const repos = 'api/handlers/repositories.rs';
-record(repos + ':docker_tags', template(repos, /r#"(SELECT\s+a.id\s+AS artifact_id,\s+t.name\s+AS image[\s\S]*?)"#/, {
-  DOCKER_TAG_ROWS_FROM_SQL:constant(repos, 'DOCKER_TAG_ROWS_FROM_SQL'),
-  DOCKER_TAG_ROWS_WHERE_SQL:constant(repos, 'DOCKER_TAG_ROWS_WHERE_SQL')
-}));
+const tagPage = quoted(repos, /fn fetch_docker_tag_rows[\s\S]*?(" ORDER BY t\.name, t\.tag LIMIT [^"]+")/)
+  .replace('{}', '2').replace('{}', '3');
+for (const variant of ['', '_SINGLE']) {
+  record(repos + ':docker_tags' + variant.toLowerCase(), template(repos,
+    /fn fetch_docker_tag_rows[\s\S]*?r#"(SELECT[\s\S]*?)"#/, {
+      from_sql: constant(repos, `DOCKER_TAG_ROWS${variant}_FROM_SQL`),
+      where_sql: constant(repos, `DOCKER_TAG_ROWS${variant}_WHERE_SQL`)
+    }) + tagPage);
+}
 const packages = 'services/package_service.rs';
 const writes = [...source.get(packages).matchAll(/r#"(\s*\{VERSION_UPSERT_CTE\}[\s\S]*?)"#/g)];
 if (writes.length !== 2) throw Error('Check package version upsert consumers');

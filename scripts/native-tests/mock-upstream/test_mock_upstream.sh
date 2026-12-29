@@ -27,22 +27,33 @@ expect_eq() { # desc expected actual
     if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$2', got '$3')"; fi
 }
 
-# An ephemeral port, so concurrent CI jobs on one runner cannot collide.
-PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-BASE="http://127.0.0.1:$PORT"
-
-python3 "$SCRIPT_DIR/mock_upstream.py" --port "$PORT" >/dev/null 2>&1 &
+# Let the server bind its own loopback port before publishing it.
+LISTENER="$(mktemp)" || exit 1
+python3 "$SCRIPT_DIR/mock_upstream.py" --host 127.0.0.1 --port 0 >"$LISTENER" &
 MOCK_PID=$!
-cleanup() { kill "$MOCK_PID" 2>/dev/null; wait "$MOCK_PID" 2>/dev/null; }
+cleanup() {
+    kill "$MOCK_PID" 2>/dev/null
+    wait "$MOCK_PID" 2>/dev/null
+    rm -f "$LISTENER"
+}
 trap cleanup EXIT
 
 READY=0
-for _ in $(seq 1 50); do
-    if curl -sf "$BASE/__mock__/health" >/dev/null 2>&1; then READY=1; break; fi
+deadline=$((SECONDS + 30))
+while (( SECONDS < deadline )); do
+    if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+        echo "FAIL: mock upstream exited during startup" >&2
+        exit 1
+    fi
+    if IFS=: read -r _ port < "$LISTENER" && [[ "$port" =~ ^[0-9]+$ ]]; then
+        BASE="http://127.0.0.1:$port"
+        if curl -sf --max-time 1 "$BASE/__mock__/health" >/dev/null; then READY=1; break; fi
+    fi
     sleep 0.1
 done
 if [ "$READY" != "1" ]; then
-    echo "FAIL: mock upstream did not come up on $BASE"
+    echo "FAIL: mock upstream did not become ready within 30 seconds" >&2
+    cat "$LISTENER" >&2
     exit 1
 fi
 
