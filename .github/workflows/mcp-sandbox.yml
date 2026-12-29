@@ -166,7 +166,7 @@ jobs:
           echo "guest reported: $kernel; runner kernel: $(uname -sr)"
           test "$kernel" != "kernel: $(uname -sr)"
           # The guest container is removed after the run, not only its client.
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       # #5446 and #5448 end to end: the shipped binary, with the real runner
       # under gVisor, refuses an npm/PyPI source outside this AK instance and
@@ -192,7 +192,7 @@ jobs:
           fi
           cat "$RUNNER_TEMP/plain.json"
           jq -e '.outcome == "unsupported"' "$RUNNER_TEMP/plain.json"
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       - name: A plain runtime (runc) is not a sandbox runtime
         env:
@@ -205,7 +205,7 @@ jobs:
           fi
           cat "$RUNNER_TEMP/runc.json"
           jq -e '.outcome == "unsupported"' "$RUNNER_TEMP/runc.json"
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       - name: An internal sandbox network has no way out
         run: |
@@ -255,8 +255,7 @@ jobs:
           cat "$RUNNER_TEMP/npm.json"
           jq -e '.outcome == "needs_config"' "$RUNNER_TEMP/npm.json"
           docker logs ak-gateway 2>&1 | grep -q '^connection$'
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
-          test -z "$(docker network ls -q --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
           test "$(docker inspect ak-gateway --format '{{len .NetworkSettings.Networks}}')" = 1
           docker rm -f ak-gateway
           docker network rm ak-mcp-sandbox-egress-ci
