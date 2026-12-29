@@ -53,6 +53,10 @@ esac
 EOF
 chmod +x "$tmp/fake-build"
 
+attempt_count() {
+  awk 'END { print NR }' "$tmp/attempts"
+}
+
 run_case() { # <label> <mode> ; sets status/attempts/summary for the assertions
   local label="$1" mode="$2"
   : >"$tmp/attempts"
@@ -61,7 +65,7 @@ run_case() { # <label> <mode> ; sets status/attempts/summary for the assertions
   MODE="$mode" ATTEMPTS="$tmp/attempts" GITHUB_STEP_SUMMARY="$tmp/summary.md" \
     "$RUNNER" "$label" "$tmp/fake-build" --workspace --lib --no-run \
     >"$tmp/stdout.log" 2>&1 || status=$?
-  attempts="$(wc -l <"$tmp/attempts")"
+  attempts="$(attempt_count)"
   summary="$(cat "$tmp/summary.md")"
 }
 
@@ -143,7 +147,7 @@ status=0
 MODE=sigkill ATTEMPTS="$tmp/attempts" GITHUB_STEP_SUMMARY="$tmp/summary.md" \
   MEASURED_BUILD_RETRIES=0 \
   "$RUNNER" lib "$tmp/fake-build" >/dev/null 2>&1 || status=$?
-check "MEASURED_BUILD_RETRIES=0 disables the retry" 1 "$(wc -l <"$tmp/attempts")"
+check "MEASURED_BUILD_RETRIES=0 disables the retry" 1 "$(attempt_count)"
 check "MEASURED_BUILD_RETRIES=0 still fails" 137 "$status"
 check_contains "MEASURED_BUILD_RETRIES=0 still records the SIGKILL" "SIGKILL (out of memory)" "$(cat "$tmp/summary.md")"
 
@@ -156,7 +160,7 @@ MODE=flaky-cargo-oom ATTEMPTS="$tmp/attempts" GITHUB_STEP_SUMMARY="$tmp/summary.
   MEASURED_BUILD_TIME_BIN="$tmp/no-such-time" \
   "$RUNNER" lib "$tmp/fake-build" >/dev/null 2>&1 || status=$?
 check "no GNU time still succeeds after the retry" 0 "$status"
-check "no GNU time still retries" 2 "$(wc -l <"$tmp/attempts")"
+check "no GNU time still retries" 2 "$(attempt_count)"
 check_contains "no GNU time reports n/a rather than failing" "n/a" "$(cat "$tmp/summary.md")"
 
 # Missing arguments are a usage error, not a build verdict.
