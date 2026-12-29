@@ -15533,7 +15533,6 @@ mod tests {
         }
         assert_eq!(body_bytes, wheel_body);
 
-        tdh::wait_for_cache_commit(&tmp, wheel_body.len() as u64).await;
         let cache_path = "simple/numpy/numpy-2.0.0-py3-none-any.whl";
         let metadata_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
             &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
@@ -15541,6 +15540,9 @@ mod tests {
             cache_path,
         )
         .expect("metadata key");
+        // The simple index can commit before the wheel in the same cache.
+        let wheel_dir = tmp.join(&metadata_key);
+        tdh::wait_for_cache_commit(wheel_dir.parent().unwrap(), wheel_body.len() as u64).await;
         let metadata = proxy
             .load_cache_metadata_pub(&metadata_key)
             .await
