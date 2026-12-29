@@ -437,7 +437,7 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     args = ap.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"mock-upstream listening on {args.host}:{args.port}", flush=True)
+    print(f"mock-upstream listening on {args.host}:{server.server_port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
