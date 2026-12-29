@@ -54174,19 +54174,17 @@ mod oci_push_replication_4790_tests {
         let hidden = head(restricted).await;
         assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
         assert!(!hidden.headers().contains_key(BLOB_CACHE_HEADER));
+        let reuse = replication_headers(&[
+            ("x-oci-image", "myimage"),
+            (BLOB_CACHE_HEADER, &layer.len().to_string()),
+        ]);
+        assert_eq!(
+            replicate_blob_as(&dst, writer(), reuse.clone(), &good, b"x").await,
+            StatusCode::BAD_REQUEST
+        );
         let mut write_only = writer();
         write_only.scopes = Some(vec!["write:artifacts".into()]);
-        let denied = replicate_blob_as(
-            &dst,
-            write_only,
-            replication_headers(&[
-                ("x-oci-image", "myimage"),
-                (BLOB_CACHE_HEADER, &layer.len().to_string()),
-            ]),
-            &good,
-            b"",
-        )
-        .await;
+        let denied = replicate_blob_as(&dst, write_only, reuse, &good, b"").await;
         assert_eq!(denied, StatusCode::NOT_FOUND);
         assert_eq!(head(writer()).await.status(), StatusCode::NOT_FOUND);
         let path = |d: &str| upstream_blob_path(&format!("{}/myimage", src.repo_key), d);
