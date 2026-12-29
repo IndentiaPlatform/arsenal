@@ -1952,7 +1952,7 @@ jobs:
 
   shell-tests:
     name: 🐚 Shell Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     needs: changes
     # Skip on docs-only PRs — see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
@@ -1962,7 +1962,7 @@ jobs:
     # critical path so it does not gate cargo jobs.
     # Cap wall-clock so a hung mock HTTP server (Python BaseHTTPRequestHandler
     # blocking in serve_forever) cannot pin a Tier 1 required check for the
-    # 6h GitHub default. Allow time for the full suite on shared runners.
+    # 6h GitHub default. Allow time for the full suite.
     timeout-minutes: 30
     steps:
       # `fetch-depth: 0` for the CHANGELOG-placement gate below (#3797): it
