@@ -10766,6 +10766,28 @@ const DOCKER_TAG_ROWS_FROM_SQL: &str = r#"FROM (
 /// with `AND`. `$1` is bound exactly once, inside the subquery.
 const DOCKER_TAG_ROWS_WHERE_SQL: &str = "WHERE true";
 
+// A single repository already has unique (name, tag) pairs. Joining directly
+// lets the page predicate reach oci_tags without building and sorting a
+// de-duplicated set of every tag for each page.
+const DOCKER_TAG_ROWS_SINGLE_FROM_SQL: &str = r#"FROM oci_tags t
+        JOIN artifacts a
+          ON a.repository_id = t.repository_id
+         AND a.path = 'v2/' || t.name || '/manifests/' || t.tag
+         AND a.is_deleted = false"#;
+const DOCKER_TAG_ROWS_SINGLE_WHERE_SQL: &str =
+    "WHERE t.repository_id = ANY($1) AND POSITION(':' IN t.tag) = 0";
+
+fn docker_tag_rows_sql(repository_count: usize) -> (&'static str, &'static str) {
+    if repository_count == 1 {
+        (
+            DOCKER_TAG_ROWS_SINGLE_FROM_SQL,
+            DOCKER_TAG_ROWS_SINGLE_WHERE_SQL,
+        )
+    } else {
+        (DOCKER_TAG_ROWS_FROM_SQL, DOCKER_TAG_ROWS_WHERE_SQL)
+    }
+}
+
 /// The `?search=` substring filter for the docker-tag listing, as a format
 /// template over the parameter index.
 ///
@@ -10792,7 +10814,7 @@ fn docker_tag_search_sql(param: usize) -> String {
 /// Paging is a `(name, tag)` keyset served by the
 /// `UNIQUE(repository_id, name, tag)` index (#2520); `keyset` takes
 /// precedence over `offset`, which remains for shallow `page=`-style
-/// requests. The LATERAL scan rollup therefore runs for at most `limit`
+/// requests. The scan rollup therefore runs for at most `limit`
 /// rows instead of the whole repository.
 ///
 /// Scan-status rollup (#1497): an artifact can have multiple scan_results
@@ -10800,7 +10822,7 @@ fn docker_tag_search_sql(param: usize) -> String {
 /// ...). Returning only the most-recent row's status silently masked a
 /// failed format-native scanner whenever a generic scanner (e.g. grype)
 /// finished after it. We project per-scan-type latest rows and aggregate
-/// their statuses with `array_agg(DISTINCT ...)`; the Rust-side
+/// their statuses with `json_group_array(DISTINCT ...)`; the Rust-side
 /// `rollup_scan_status` helper collapses the set into a single label
 /// (`completed`, `partial`, `failed`, `running`, `pending`) honoring the
 /// precedence in its doc comment.
@@ -10814,24 +10836,28 @@ async fn fetch_docker_tag_rows(
 ) -> Result<Vec<DockerTagRow>> {
     use arsenal_store::Row;
 
+    let (from_sql, where_sql) = docker_tag_rows_sql(repository_ids.len());
+    // The native store evaluates projections before LIMIT. Page the live
+    // manifests first so only this page needs the per-scanner rollup.
     let mut sql = format!(
-        r#"SELECT
-                a.id            AS artifact_id,
-                t.name          AS image,
-                t.tag           AS tag,
-                t.manifest_digest AS manifest_digest,
-                t.manifest_content_type AS manifest_content_type,
-                a.size_bytes    AS manifest_size_bytes,
-                t.updated_at    AS last_pushed_at,
+        r#"SELECT p.*,
                 (SELECT json_group_array(DISTINCT latest.status)
                    FROM (SELECT sr.status,
                                 ROW_NUMBER() OVER (PARTITION BY sr.scan_type
                                     ORDER BY sr.created_at DESC, sr.id) AS ordinal
                            FROM scan_results sr
-                          WHERE sr.artifact_id = a.id) latest
+                          WHERE sr.artifact_id = p.artifact_id) latest
                   WHERE latest.ordinal = 1) AS scan_statuses
-            {DOCKER_TAG_ROWS_FROM_SQL}
-            {DOCKER_TAG_ROWS_WHERE_SQL}"#
+            FROM (
+                SELECT a.id AS artifact_id,
+                       t.name AS image,
+                       t.tag AS tag,
+                       t.manifest_digest AS manifest_digest,
+                       t.manifest_content_type AS manifest_content_type,
+                       a.size_bytes AS manifest_size_bytes,
+                       t.updated_at AS last_pushed_at
+                {from_sql}
+                {where_sql}"#
     );
     let mut next_param = 2;
     if search_query.is_some() {
@@ -10847,7 +10873,7 @@ async fn fetch_docker_tag_rows(
         next_param += 2;
     }
     sql.push_str(&format!(
-        " ORDER BY t.name, t.tag LIMIT ${} OFFSET ${}",
+        " ORDER BY t.name, t.tag LIMIT ${} OFFSET ${}) p ORDER BY p.image, p.tag",
         next_param,
         next_param + 1
     ));
@@ -10912,7 +10938,8 @@ async fn count_docker_tag_rows(
     repository_ids: &[Uuid],
     search_query: Option<&str>,
 ) -> Result<i64> {
-    let mut sql = format!("SELECT COUNT(*) {DOCKER_TAG_ROWS_FROM_SQL} {DOCKER_TAG_ROWS_WHERE_SQL}");
+    let (from_sql, where_sql) = docker_tag_rows_sql(repository_ids.len());
+    let mut sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
     if search_query.is_some() {
         sql.push_str(&docker_tag_search_sql(2));
     }
