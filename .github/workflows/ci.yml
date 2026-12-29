@@ -1089,6 +1089,7 @@ jobs:
         run: |
           cargo test --locked -p arsenal-store --lib --features test-support
           node scripts/indentiadb/check-plans.cjs
+          bash scripts/indentiadb/test-engine-cleanup.sh
 
       - name: Check durable transactions, competing workers and offline import
         if: matrix.shard == 'handlers-1'
