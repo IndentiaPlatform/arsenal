@@ -44,10 +44,6 @@ trap 'rm -rf "$WORK_DIR"; [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || 
 SHARED_DIR="$WORK_DIR/shared"
 mkdir -p "$SHARED_DIR"
 
-# Pick an ephemeral port for the mock server.
-MOCK_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-MOCK_URL="http://127.0.0.1:$MOCK_PORT"
-
 # The unmasked key the mock will return from PUT /api/v1/team/<uuid>/key.
 # A passing test must end up with this exact value at the API key file path.
 EXPECTED_KEY="odt_TEST_FAKE_DO_NOT_USE_AUTOMATION"
@@ -186,8 +182,10 @@ class H(BaseHTTPRequestHandler):
             return self._send(204)
         return self._send(404)
 
-port = int(sys.argv[1])
-HTTPServer(("127.0.0.1", port), H).serve_forever()
+with HTTPServer(("127.0.0.1", 0), H) as server:
+    with open(sys.argv[1], "w") as ready:
+        print(server.server_port, file=ready)
+    server.serve_forever()
 PYEOF
 
 KEY_LOG="$WORK_DIR/keys.log"
@@ -208,19 +206,31 @@ start_mock() {
     wait "$MOCK_PID" 2>/dev/null || true
     MOCK_PID=""
   fi
+  # Each new server publishes its own port after binding the socket.
+  local port_file="$WORK_DIR/mock.port" port deadline
+  rm -f "$port_file"
   # Use `env` rather than inline VAR=val so positional args of the form
   # KEY=val passed by callers are honored as env assignments. The shell
   # only treats inline VAR=val as an env override when it appears literally
   # at the start of a command — not when it arrives via "$@" expansion.
   env EXPECTED_KEY="$EXPECTED_KEY" MASKED_KEY="$MASKED_KEY" KEY_LOG="$KEY_LOG" PERM_LOG="$PERM_LOG" CONFIG_LOG="$CONFIG_LOG" \
     "$@" \
-    python3 "$WORK_DIR/mock_dtrack.py" "$MOCK_PORT" >>"$WORK_DIR/mock.log" 2>&1 &
+    python3 "$WORK_DIR/mock_dtrack.py" "$port_file" >>"$WORK_DIR/mock.log" 2>&1 &
   MOCK_PID=$!
-  for i in $(seq 1 50); do
-    if curl -sf "$MOCK_URL/api/version" >/dev/null 2>&1; then return 0; fi
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+      echo "FAIL: mock DT exited during startup" >&2
+      cat "$WORK_DIR/mock.log" >&2
+      exit 1
+    fi
+    if [[ -s "$port_file" ]] && read -r port < "$port_file"; then
+      MOCK_URL="http://127.0.0.1:$port"
+      if curl -sf --max-time 1 "$MOCK_URL/api/version" >/dev/null; then return 0; fi
+    fi
     sleep 0.1
   done
-  echo "FAIL: mock DT did not become ready" >&2
+  echo "FAIL: mock DT did not become ready within 30 seconds" >&2
   cat "$WORK_DIR/mock.log" >&2
   exit 1
 }
