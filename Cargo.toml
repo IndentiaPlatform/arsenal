@@ -80,6 +80,11 @@ opt-level = 2
 [profile.test.package.arsenal-backend]
 codegen-units = 256
 
+# The registry executes the integration suite's queries in process. Optimize
+# that crate alone, keeping debug assertions and overflow checks in tests.
+[profile.test.package.arsenal-store]
+opt-level = 1
+
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1.50", features = ["full"] }

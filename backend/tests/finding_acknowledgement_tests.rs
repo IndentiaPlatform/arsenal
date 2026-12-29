@@ -214,6 +214,19 @@ impl Fx {
         }
     }
 
+    // Let both readers finish before expiring this decision, even on a busy runner.
+    async fn expire(&self, decision: Option<Uuid>) {
+        let updated = arsenal_store::query(
+            "UPDATE finding_acknowledgements SET expires_at = NOW() - INTERVAL '1 hour' \
+             WHERE id = $1 AND expires_at > NOW()",
+        )
+        .bind(decision.expect("acknowledgement id"))
+        .execute(&self.pool)
+        .await
+        .expect("expire decision");
+        assert_eq!(updated.rows_affected(), 1);
+    }
+
     async fn allowed(&self, repo: Uuid, artifact: Uuid) -> bool {
         PolicyService::new(self.pool.clone())
             .evaluate_artifact(artifact, repo)
@@ -881,7 +894,7 @@ async fn an_expired_acknowledgement_stops_covering_without_any_sweep() {
     let scan = fx.scan(repo, artifact, "dependency", &findings).await;
     let id = fx.finding_ids(scan).await[0];
 
-    let expires_at = Utc::now() + Duration::milliseconds(1500);
+    let expires_at = Utc::now() + Duration::hours(1);
     let acked = fx
         .svc
         .acknowledge_finding(
@@ -899,7 +912,7 @@ async fn an_expired_acknowledgement_stops_covering_without_any_sweep() {
     assert!(fx.allowed(repo, artifact).await, "covered until it expires");
     assert_eq!(fx.open_count(artifact).await, 0);
 
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    fx.expire(acked.acknowledgement_id).await;
 
     assert!(
         !fx.allowed(repo, artifact).await,
@@ -1174,19 +1187,20 @@ async fn acknowledge_revoke_and_lapse_are_audited() {
             .await,
         1
     );
-    fx.svc
+    let acked = fx
+        .svc
         .acknowledge_finding(
             id,
             &fx.actor(),
             "short",
             AcknowledgeOptions {
-                expires_at: Some(Utc::now() + Duration::milliseconds(300)),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
                 ..Default::default()
             },
         )
         .await
         .expect("ack again");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    fx.expire(acked.acknowledgement_id).await;
     FindingAcknowledgementService::new(fx.pool.clone())
         .record_expired()
         .await
@@ -1999,19 +2013,20 @@ async fn revoke_and_expiry_clear_the_frozen_flag() {
     assert!(!flag(fx.pool.clone()).await, "after a revoke");
 
     legacy_ack(&fx, id, "legacy").await;
-    fx.svc
+    let acked = fx
+        .svc
         .acknowledge_finding(
             id,
             &fx.actor(),
             "short",
             AcknowledgeOptions {
-                expires_at: Some(Utc::now() + Duration::milliseconds(200)),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
                 ..Default::default()
             },
         )
         .await
         .expect("ack");
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    fx.expire(acked.acknowledgement_id).await;
     FindingAcknowledgementService::new(fx.pool.clone())
         .record_expired()
         .await
@@ -2544,21 +2559,22 @@ async fn a_decision_that_already_reaches_the_target_opens_its_gate_for_anyone() 
 async fn a_lapsed_or_revoked_decision_opens_no_promotion_gate() {
     let mut fx = Fx::new().await;
     let rig = gate_rig(&mut fx).await;
-    fx.svc
+    let acked = fx
+        .svc
         .acknowledge_finding(
             rig.finding,
             &fx.actor(),
             "short",
             AcknowledgeOptions {
                 scope: AcknowledgementScope::AllRepositories,
-                expires_at: Some(Utc::now() + Duration::milliseconds(300)),
+                expires_at: Some(Utc::now() + Duration::hours(1)),
                 ..Default::default()
             },
         )
         .await
         .expect("acknowledge");
     assert_eq!(gates(&fx, &rig, false).await, (true, true));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    fx.expire(acked.acknowledgement_id).await;
     assert_eq!(gates(&fx, &rig, true).await, (false, false), "expired");
 
     fx.svc
