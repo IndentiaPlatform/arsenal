@@ -88,7 +88,9 @@ open(f'{work}/integ_if.txt', 'w').write(integ_if + '\n')
 on = wf.get('on', wf.get(True, {}))
 facts = []
 facts.append('trigger_merge_group=' + str('merge_group' in (on or {})).lower())
-for j in ('check-rust', 'windows-cross-check', 'test-backend-integration', 'test-backend-unit', 'ci-complete', 'changes', 'shell-tests'):
+for j in ('check-rust', 'windows-cross-check', 'test-backend-integration',
+          'test-backend-unit', 'ci-complete', 'changes', 'shell-tests',
+          'version-pin-bump', 'go-floor-agreement'):
     facts.append(f'runs_on_{j}=' + str(wf['jobs'][j].get('runs-on')))
 cc_needs = wf['jobs']['ci-complete'].get('needs', [])
 for j in ('smoke-e2e', 'build-backend-image', 'build-openscap-image', 'windows-cross-check'):
@@ -659,10 +661,10 @@ want_fact() {
   if [ "$(fact "$1")" = "$2" ]; then pass "$3"; else fail "$3: $1=$(fact "$1"), want $2"; fi
 }
 want_fact trigger_merge_group true "ci.yml triggers on merge_group (required checks must report in the queue)"
-for j in changes shell-tests; do
+for j in changes shell-tests test-backend-unit ci-complete version-pin-bump go-floor-agreement; do
   want_fact "runs_on_$j" ubuntu-24.04 "$j runs independently of the self-hosted build pool"
 done
-for j in check-rust windows-cross-check test-backend-integration test-backend-unit ci-complete; do
+for j in check-rust windows-cross-check test-backend-integration; do
   want_fact "runs_on_$j" "\${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}" \
     "$j runs on the LINUX_RUNNER self-hosted label, else pinned GitHub-hosted ubuntu-24.04"
 done

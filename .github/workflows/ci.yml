@@ -1920,7 +1920,7 @@ jobs:
   # to run; any other skip, and every failure or cancellation, fails.
   test-backend-unit:
     name: 🧪 Backend Unit Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [changes, release-bump, test-backend-unit-shard, test-backend-integration]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -2679,7 +2679,7 @@ jobs:
   # no branch-protection change is needed for it to block.
   version-pin-bump:
     name: 🔖 Version Pin Bump
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # PR-only: the question is whether THIS BRANCH moved a component's sources
     # without bumping its VERSION, which needs a base ref to diff against.
     if: ${{ github.event_name == 'pull_request' }}
@@ -2688,7 +2688,7 @@ jobs:
       packages: read
     # Reads at most one registry manifest and only when a version-pinned
     # component actually changed; on every other PR it is a git diff.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 15 || 5 }}
+    timeout-minutes: 5
     steps:
       - name: Checkout PR head with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2740,7 +2740,7 @@ jobs:
     name: 🐹 Go Floor Agreement
     needs: detect-changes
     if: ${{ !cancelled() && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker == 'true' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -3808,7 +3808,7 @@ jobs:
 
   ci-complete:
     name: ✅ CI Complete
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a
