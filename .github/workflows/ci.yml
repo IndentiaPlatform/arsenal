@@ -971,12 +971,9 @@ jobs:
   test-backend-unit-shard:
     name: 🧪 Unit Tests (${{ matrix.shard }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
-    # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
-    # tests, plus the instrumented dependency graph when the cache misses.
-    # Keep time for provisioning, tests and coverage after the longer
-    # instrumented router build on a shared self-hosted runner.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 120 || 100) || 60 }}
+    # On a shared runner the router builds lib and bins sequentially.
+    # Reserve 30 minutes beyond both build deadlines for setup, tests and coverage.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 180 || 100) || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1155,29 +1152,34 @@ jobs:
       # cgroup with memory.high = MemTotal minus 2.75 GiB, so the kernel
       # swaps the compiler's pages, not the agent's or IndentiaDB's.
       #
-      # 30 minutes (5-19 normally, the router leg's lib + bins the longest):
-      # a compile that the cap throttles into a crawl fails here with its
-      # log, instead of running into the 60-minute job ceiling.
-      - name: Build instrumented test binaries
+      # Run 52308715061 spent 60m56s on the router library and hit the
+      # combined 90-minute deadline building bins. Give each pass its own
+      # deadline and keep the first pass's instrumented dependencies.
+      - name: Build instrumented library tests
         id: build
-        # The self-hosted router leg compiles both targets sequentially.
-        # Run 52048989638 took 40m29s for the library alone before the
-        # combined 50-minute budget expired while the bins were building.
         timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 90 || 60) || 30 }}
         run: |
-          source <(cargo llvm-cov show-env --sh)
+          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/unit-coverage.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/unit-coverage.sh"
           cargo llvm-cov clean --workspace
-          ok=true
           ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
-            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          if [ "$ok" = true ] && [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
-              cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          fi
-          if [ "$ok" != true ]; then
-            echo "::error title=Test BUILD failed — no test ran (shard ${{ matrix.shard }})::cargo could not build this shard's instrumented test binaries, so none of its tests or coverage ran. A genuine compile error also fails Check Rust on this commit. If the log shows 'signal: 9 (SIGKILL)', the build ran out of memory and was ALREADY retried once (#3856): read the peak RSS in the job summary."
-            exit 1
-          fi
+            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}"
+
+      - name: Build instrumented binary tests
+        id: build-bins
+        if: matrix.shard == env.BIN_SHARD
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 60 || 15 }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/unit-coverage.sh"
+          ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
+            cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}"
+
+      - name: Report failed unit test build
+        if: failure() && (steps.build.outcome == 'failure' || steps.build-bins.outcome == 'failure')
+        run: |
+          echo "::error title=Test build failed (${{ matrix.shard }})::Tests and coverage did not run. Check the failed build step and peak RSS in the job summary. Only SIGKILL is retried once (#3856)."
 
       # See the pool job's history (#3494, #3699, #3479) for the flags:
       # `--bins` on the leg that owns the bin-target tests, `--no-fail-fast`

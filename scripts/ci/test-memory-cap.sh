@@ -144,11 +144,12 @@ def check(ok, msg):
         bad += 1
 
 unit = job("test-backend-unit-shard")
-build = step(unit, "Build instrumented test binaries")
-# The self-hosted router can have its own ceiling because it builds both targets.
+build = step(unit, "Build instrumented library tests")
+bins = step(unit, "Build instrumented binary tests")
+# Read the job or step deadline in hosted, self-hosted and router order.
 def step_timeouts(body):
     m = re.search(
-        r"^        timeout-minutes: \$\{\{ vars\.LINUX_RUNNER && "
+        r"^ +timeout-minutes: \$\{\{ vars\.LINUX_RUNNER && "
         r"\(matrix\.shard == 'router' && (\d+) \|\| (\d+)\) \|\| (\d+) \}\}$",
         body, re.M,
     )
@@ -167,8 +168,17 @@ def step_timeouts(body):
 hosted, self_hosted, router = step_timeouts(build)
 check(hosted is not None and hosted <= 30 and self_hosted <= 60 and router <= 90,
       "unit shards: build deadlines capped at 30 minutes hosted, 60 self-hosted, and 90 for the self-hosted router")
-check(build.count("scripts/ci/memory-cap.sh") >= 2,
-      "unit shards: the lib and bins instrumented builds run under memory-cap.sh")
+check(step_timeouts(bins) == (15, 60, 60) and "if: matrix.shard == env.BIN_SHARD" in bins,
+      "unit shards: only the bin shard gets a separate 15/60 minute binary build")
+check(step_timeouts(unit.split("    steps:", 1)[0]) == (60, 100, 180),
+      "unit shards: shared router job allows both builds plus 30 minutes")
+for target, body in (("lib", build), ("bins", bins)):
+    check("memory-cap.sh -- ./scripts/ci/run-measured-build.sh" in body
+          and 'source "$RUNNER_TEMP/unit-coverage.sh"' in body and f"--{target} --no-run" in body,
+          f"unit shards: {target} build is instrumented, measured and memory-capped")
+check('cargo llvm-cov show-env --sh > "$RUNNER_TEMP/unit-coverage.sh"' in build
+      and "cargo llvm-cov clean" in build and "cargo llvm-cov clean" not in bins,
+      "unit shards: the binary build reuses the library build's dependencies")
 check("Add swap" in unit and "memory-watch.sh start" in unit and "memory-watch.sh report" in unit,
       "unit shards: swap, and the memory sampler started and reported")
 
