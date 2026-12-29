@@ -50,7 +50,7 @@ jobs:
     # profile and the registry cache in 17-27 min (2026-10-13..17), and
     # mesh-e2e / oci-storage-e2e already run against it.
     needs: backend-image
-    # Runs even when backend-image failed (its first step then fails), so a
+    # Runs even when backend-image failed, so a
     # broken image build still reaches the failure notification below; a
     # skipped job would report nothing.
     if: ${{ !cancelled() && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "registry-e2e", "nightly-e2e"]'), inputs.job))) }}
@@ -67,6 +67,9 @@ jobs:
     # a hung suite fails the step, and is reported, well before this ceiling.
     timeout-minutes: 20
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Require the backend image
         env:
           IMAGE_RESULT: ${{ needs.backend-image.result }}
@@ -75,9 +78,6 @@ jobs:
             echo "::error::backend-image finished '$IMAGE_RESULT'; there is no image to test (see that job's log)"
             exit 1
           fi
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Login to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -93,6 +93,7 @@ jobs:
       # green nightlies (2026-09-18, 09-22) cargo exited first, so pypi and
       # proxy-virtual were stopped mid-run and never reported.
       - name: Run native client smoke tests
+        id: smoke
         run: |
           docker compose -f docker-compose.test.yml --profile smoke up -d --no-build
 
@@ -119,14 +120,14 @@ jobs:
 
       # Capture backend logs for the failure report.
       - name: Dump failure diagnostics
-        if: failure()
+        if: failure() && steps.smoke.outcome == 'failure'
         run: |
           echo "::group::backend container logs"
           docker compose -f docker-compose.test.yml logs backend || true
           echo "::endgroup::"
 
       - name: Cleanup
-        if: always()
+        if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.smoke.outcome)
         run: docker compose -f docker-compose.test.yml --profile smoke down -v --remove-orphans || true
 
       - name: Notify on failure
@@ -210,9 +211,8 @@ jobs:
     permissions:
       contents: read
       issues: write
-    # 7-8 min on the pool before #3941; the release profile change was
-    # measured at ~75% slower (#3637), and a hosted runner has 4 vCPUs.
-    timeout-minutes: 90
+    # Run 52488048769 reached 90 minutes while compiling on the shared runner.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 90 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -256,7 +256,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-        run: cargo build --release --target x86_64-pc-windows-gnu --features vendored-openssl
+        run: cargo build --release --bin arsenal --target x86_64-pc-windows-gnu --features vendored-openssl
 
       - name: Package binary
         run: |
