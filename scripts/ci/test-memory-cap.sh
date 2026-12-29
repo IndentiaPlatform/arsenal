@@ -165,13 +165,12 @@ def step_timeouts(body):
         return hosted, self_hosted, self_hosted
     return None, None, None
 
-hosted, self_hosted, router = step_timeouts(build)
-check(hosted is not None and hosted <= 30 and self_hosted <= 60 and router <= 90,
-      "unit shards: build deadlines capped at 30 minutes hosted, 60 self-hosted, and 90 for the self-hosted router")
+check(step_timeouts(build) == (30, 90, 90),
+      "unit shards: library builds get 30 minutes hosted and 90 self-hosted")
 check(step_timeouts(bins) == (15, 60, 60) and "if: matrix.shard == env.BIN_SHARD" in bins,
       "unit shards: only the bin shard gets a separate 15/60 minute binary build")
-check(step_timeouts(unit.split("    steps:", 1)[0]) == (60, 100, 180),
-      "unit shards: shared router job allows both builds plus 30 minutes")
+check(step_timeouts(unit.split("    steps:", 1)[0]) == (60, 130, 180),
+      "unit shards: total job deadlines leave time for tests and coverage")
 for target, body in (("lib", build), ("bins", bins)):
     check("memory-cap.sh -- ./scripts/ci/run-measured-build.sh" in body
           and 'source "$RUNNER_TEMP/unit-coverage.sh"' in body and f"--{target} --no-run" in body,

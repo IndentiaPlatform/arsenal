@@ -966,8 +966,8 @@ jobs:
     name: 🧪 Unit Tests (${{ matrix.shard }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # On a shared runner the router builds lib and bins sequentially.
-    # Reserve 30 minutes beyond both build deadlines for setup, tests and coverage.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 180 || 100) || 60 }}
+    # Leave time after the builds for setup, tests and coverage.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 180 || 130) || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1152,7 +1152,8 @@ jobs:
       # deadline and keep the first pass's instrumented dependencies.
       - name: Build instrumented library tests
         id: build
-        timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 90 || 60) || 30 }}
+        # A cold handlers-2 build reached 60 minutes with RAM still available.
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 90 || 30 }}
         run: |
           cargo llvm-cov show-env --sh > "$RUNNER_TEMP/unit-coverage.sh"
           # shellcheck source=/dev/null
