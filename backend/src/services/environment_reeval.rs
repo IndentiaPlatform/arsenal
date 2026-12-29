@@ -1246,18 +1246,23 @@ package:
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
-        // shortcut: the registry API does not expose query plans, restore a plan assertion when it does.
-        let schema = include_str!("../../store/src/schema.sql");
-        assert!(schema.contains("idx_environment_packages_identity ON environment_packages (ecosystem, name) WHERE (version IS NOT NULL)"));
         let env_id = ingest_requests(&fx.pool, fx.repo_id, "req4055-lookup").await;
         ingest_requests(&fx.pool, fx.repo_id, "req4055-lookup-other").await;
+        // Keep the index on the observable projection even with snapshot readers.
+        let mut tx = fx.pool.begin().await.unwrap();
         let rows: Vec<(Uuid, String)> = arsenal_store::query_as(DELTA_ENVIRONMENTS_SQL)
             .bind("pypi")
             .bind("req4055-lookup")
-            .fetch_all(&fx.pool)
+            .fetch_all(&mut *tx)
             .await
             .expect("lookup stored package versions");
+        tx.commit().await.unwrap();
         assert_eq!(rows, vec![(env_id, "2.18.4".into())]);
+        assert!(fx
+            .pool
+            .fixture_has_equality_index("environment_packages", &["ecosystem", "name"])
+            .await
+            .unwrap());
         fx.teardown().await;
     }
 

@@ -1265,9 +1265,6 @@ package:
     /// Run the indexed membership lookup against hundreds of stored environments.
     #[tokio::test]
     async fn lookup_finds_matches_at_realistic_environment_counts() {
-        // shortcut: the registry API does not expose query plans, restore a plan assertion when it does.
-        let schema = include_str!("../../store/src/schema.sql");
-        assert!(schema.contains("idx_environment_packages_purl_base ON environment_packages (purl_base) WHERE (purl_base IS NOT NULL)"));
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
@@ -1302,6 +1299,23 @@ package:
         }
         let svc = EnvironmentService::new(fx.pool.clone());
         ingest(&svc, fx.repo_id, "needle-env", ENV_A).await;
+
+        // Exercise the same membership predicate as the visibility-filtered lookup.
+        let mut tx = fx.pool.begin().await.unwrap();
+        let matches: Vec<Uuid> = arsenal_store::query_scalar(
+            "SELECT p.environment_id FROM environment_packages p WHERE p.purl_base = $1",
+        )
+        .bind("pkg:pypi/perfpkg3@1.0.0")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("lookup seeded environments");
+        tx.commit().await.unwrap();
+        assert_eq!(matches.len(), 300);
+        assert!(fx
+            .pool
+            .fixture_has_equality_index("environment_packages", &["purl_base"])
+            .await
+            .unwrap());
 
         let started = std::time::Instant::now();
         let out = svc
