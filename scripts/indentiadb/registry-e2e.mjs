@@ -52,6 +52,8 @@ const token = 'igsvc_' + randomBytes(32).toString('hex');
 const password = 'Local7!' + key();
 const readerSecret = 'Reader9!' + key();
 const env = { HOME: work, TMPDIR: work, LANG: 'en_US.UTF-8', PATH: process.env.PATH };
+// Let Actions reap the isolated processes even if the harness is killed.
+env.RUNNER_TRACKING_ID = process.env.RUNNER_TRACKING_ID;
 const children = new Set();
 const filename = name => join(work, name);
 
@@ -59,6 +61,9 @@ async function start(bin, args, extra, name) {
   const fd = await open(filename(name + '.log'), 'a', 0o600);
   const c = spawn(bin, args, { cwd: work, env: { ...env, ...extra }, stdio: ['ignore',fd.fd,fd.fd] });
   try { await once(c,"spawn"); } finally { await fd.close(); }
+  return track(c);
+}
+function track(c) {
   children.add(c);
   c.once('exit', () => children.delete(c));
   return c;
@@ -244,14 +249,24 @@ try {
   ].join('\n'));
   let db=await startEngine();
   if (command) {
-    const child=spawn(command[0],command.slice(1),{
+    const child=track(spawn(command[0],command.slice(1),{
       stdio:'inherit',
       env:{...process.env, INDENTIADB_URL:ig, ARSENAL_TENANT:tenant,
         INDENTIADB_TOKEN:token, JWT_SECRET:key(), AK_TESTS_REQUIRE_DB:'1'}
-    });
-    const [exit]=await once(child,'exit');
-    process.exitCode=exit ?? 1;
-    success=exit === 0;
+    }));
+    // Forward cancellation and let finally shut down the engine and remove its state.
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+      void stop(child);
+    };
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
+    const [exit] = await once(child, 'exit');
+    process.off('SIGINT', cancel);
+    process.off('SIGTERM', cancel);
+    process.exitCode = cancelled ? 1 : (exit ?? 1);
+    success = process.exitCode === 0;
   } else {
     const verifyImported=withImport ? await importFixture() : null;
     const graph=new IndentiaDB(appEnv);

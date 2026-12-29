@@ -76,6 +76,7 @@ async function startArsenal(role) {
   const child = spawn(arsenal, [], {
     cwd: dir, stdio: ['ignore', log.fd, log.fd],
     env: {
+      RUNNER_TRACKING_ID: process.env.RUNNER_TRACKING_ID,
       HOME: dir, TMPDIR: dir, LANG: 'en_US.UTF-8', PATH: process.env.PATH,
       ...Object.fromEntries(engineKeys.map(key => [key, process.env[role + '_' + key]])),
       ADMIN_PASSWORD: password, JWT_SECRET: secret() + secret(), AK_ENV_FILE: '/dev/null',
