@@ -139,7 +139,7 @@ jobs:
   # and failed listing. Independent of the arms below, like `tests`.
   changes:
     name: 🔍 Docs-Only Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -442,7 +442,7 @@ jobs:
   # base) — not from attacker-influenced checkout content.
   release-bump:
     name: 🔍 Release-Bump Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -3457,7 +3457,7 @@ jobs:
   # queue should spend its slots on the checks it waits for.
   detect-changes:
     name: 🔍 Detect Changes
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     if: ${{ github.event_name != 'merge_group' }}
     permissions:
