@@ -103,6 +103,17 @@ pub async fn depth(db: &StorePool, repo_id: Uuid) -> Result<u32> {
 
 pub async fn validate_upload(db: &StorePool, repo_id: Uuid, path: &str) -> Result<u32> {
     let depth = depth(db, repo_id).await?;
+    if depth > 0 || path.ends_with(".rpm") {
+        let changing: bool = arsenal_store::query_scalar(
+            "SELECT registry_lease_held(hashtextextended('rpm-depth:' || $1::text, 0))",
+        )
+        .bind(repo_id)
+        .fetch_one(db)
+        .await?;
+        if changing {
+            return Err(layout_busy());
+        }
+    }
     validate_path(path, depth)?;
     Ok(depth)
 }
@@ -156,10 +167,27 @@ pub async fn depth_change_requested(
     Ok(i64::from(current) != i64::from(depth))
 }
 
-/// Exclusive config lock uses the same namespace as the shared persistence
-/// guards. Take it before UPDATE repositories; never hold a usage-ledger lock.
+fn layout_busy() -> AppError {
+    AppError::Conflict("Repository layout is being changed; retry the operation".into())
+}
+
+pub(crate) async fn lock_depth(conn: &mut StoreConnection, repo_id: Uuid) -> Result<()> {
+    let acquired: bool = arsenal_store::query_scalar(
+        "SELECT registry_try_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))",
+    )
+    .bind(repo_id)
+    .fetch_one(conn)
+    .await?;
+    if !acquired {
+        return Err(layout_busy());
+    }
+    Ok(())
+}
+
+/// Take the layout lease before updating the repository in this transaction.
 pub async fn set_depth(conn: &mut StoreConnection, repo_id: Uuid, depth: u32) -> Result<()> {
     validate_depth(depth)?;
+    lock_depth(conn, repo_id).await?;
     arsenal_store::query(
         "INSERT INTO repository_config(repository_id, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
@@ -208,9 +236,7 @@ pub fn database_error(message: &str) -> Option<AppError> {
     } else if message.contains("AK_RPM_DEPTH_POPULATED") {
         Some(AppError::Conflict(POPULATED.into()))
     } else if message.contains("AK_RPM_DEPTH_BUSY") {
-        Some(AppError::Conflict(
-            "Repository layout is being changed; retry the operation".into(),
-        ))
+        Some(layout_busy())
     } else if message.contains("AK_RPM_DEPTH_UNSUPPORTED") {
         Some(AppError::UnprocessableEntity(UNSUPPORTED.into()))
     } else if message.contains("AK_RPM_DEPTH_STORAGE") {

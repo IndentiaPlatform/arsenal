@@ -1580,17 +1580,7 @@ async fn validate_restore_layouts(
 ) -> Result<()> {
     if lock {
         for id in layouts.keys() {
-            let acquired: bool = arsenal_store::query_scalar(
-                "SELECT registry_try_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))",
-            )
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if !acquired {
-                return Err(AppError::Conflict(
-                    "Repository layout is being changed; retry the operation".into(),
-                ));
-            }
+            crate::services::rpm_layout::lock_depth(conn, *id).await?;
         }
     }
     let ids: Vec<Uuid> = layouts.keys().copied().collect();
