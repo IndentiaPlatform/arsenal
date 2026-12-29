@@ -142,6 +142,12 @@ async fn projects_nested_images_tags_and_labels_share_native_rows() {
     .await;
     assert_eq!(status, Status::CREATED, "{def}");
     let number = def["id"].as_i64().unwrap();
+    let filtered = read(&app, &format!("/labels?q=project_id%3D{key}")).await;
+    assert_eq!(filtered[0]["id"], number);
+    assert_eq!(
+        read(&app, "/labels?q=project_id%3Dinvalid").await,
+        json!([])
+    );
     let link = format!("{path}/labels");
     assert_eq!(
         call(&app, "POST", &link, json!({"id":number})).await.0,

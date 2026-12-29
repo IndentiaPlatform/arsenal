@@ -247,17 +247,13 @@ pub(super) async fn search(
         let rows: Vec<(Uuid, String, i64)> = arsenal_store::query_as(
             "SELECT t.repository_id, t.name, COUNT(DISTINCT t.manifest_digest) \
              FROM oci_tags t JOIN repositories r ON r.id=t.repository_id \
-             WHERE t.repository_id=ANY($1) AND (r.key || '/' || t.name) LIKE $2 ESCAPE '!' \
+             WHERE t.repository_id=ANY($1) AND (r.key || '/' || t.name) LIKE $2 ESCAPE '\\' \
              GROUP BY r.key,t.repository_id,t.name ORDER BY r.key,t.name",
         )
         .bind(projects.keys().copied().collect::<Vec<_>>())
         .bind(format!(
             "%{}%",
-            query
-                .q
-                .replace('!', "!!")
-                .replace('%', "!%")
-                .replace('_', "!_")
+            crate::api::handlers::escape_like_literal(&query.q)
         ))
         .fetch_all(&state.db)
         .await?;
