@@ -1513,12 +1513,24 @@ mod tests {
         ])
     }
 
+    async fn package_json(response: axum::response::Response) -> Value {
+        use http_body_util::{BodyExt, Limited};
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = Limited::new(response.into_body(), 64 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn recent_file_opens_before_the_package_index_refreshes() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::compat::auth::CompatPrincipal;
         use axum::{
-            body::{to_bytes, Body, Bytes},
+            body::{Body, Bytes},
             http::{Request, StatusCode},
         };
         use tower::ServiceExt;
@@ -1565,11 +1577,8 @@ mod tests {
             let result = get(format!("{detail}&repos={}", fx.repo_key))
                 .await
                 .unwrap();
-            assert_eq!(result.status(), StatusCode::OK, "{kind}");
-            let json: Value =
-                serde_json::from_slice(&to_bytes(result.into_body(), 65536).await.unwrap())
-                    .unwrap();
-            assert_eq!(json["package"]["versions"][0]["version"], "1.0.0");
+            let json = package_json(result).await;
+            assert_eq!(json["package"]["versions"][0]["version"], "1.0.0", "{kind}");
             assert_eq!(
                 get(format!("{detail}&repos=unrelated"))
                     .await
@@ -1586,7 +1595,7 @@ mod tests {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::compat::auth::CompatPrincipal;
         use axum::{
-            body::{to_bytes, Body},
+            body::Body,
             http::{Request, StatusCode},
         };
         use tower::ServiceExt;
@@ -1601,11 +1610,6 @@ mod tests {
         let get = |path: String| {
             app.clone()
                 .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-        };
-        let body = |response: axum::response::Response| async move {
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-            serde_json::from_slice::<Value>(&bytes).unwrap()
         };
         let base = "/artifactory/api/v1/packages/index";
         let repo = &fx.repo_key;
@@ -1623,13 +1627,13 @@ mod tests {
         .unwrap();
 
         let recent = get(format!("{base}/recent?repos={repo}")).await.unwrap();
-        let recent = body(recent).await;
+        let recent = package_json(recent).await;
         assert_eq!(recent["images"][0]["name"], "library/golang");
         assert_eq!(recent["images"][0]["version"], "latest");
 
         let detail = format!("{base}/package?type=docker&name=library%2Fgolang");
         let detail_in_repo = get(format!("{detail}&repos={repo}")).await.unwrap();
-        let detail_in_repo = body(detail_in_repo).await;
+        let detail_in_repo = package_json(detail_in_repo).await;
         assert_eq!(
             detail_in_repo["package"]["versions"][0]["version"],
             "latest"
