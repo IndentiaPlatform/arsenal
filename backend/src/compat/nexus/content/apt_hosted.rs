@@ -589,6 +589,7 @@ pub fn nexus_path(native: &str) -> Option<String> {
         .then(|| format!("/{}", meta::pool_path(name, file)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

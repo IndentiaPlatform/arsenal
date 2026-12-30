@@ -93,6 +93,7 @@ pub(super) async fn intercept(req: &Request<'_>, node: &Node) -> ApiResult<Optio
     Ok(None)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

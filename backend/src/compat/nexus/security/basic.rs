@@ -214,6 +214,7 @@ pub fn record_success(username: &str) {
     with_global(|t| t.success(username))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

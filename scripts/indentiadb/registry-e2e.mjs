@@ -75,7 +75,7 @@ async function stop(c) {
   const timer = setTimeout(() => c.kill('SIGKILL'), 10000);
   try { await exited; } finally { clearTimeout(timer); }
 }
-async function wait(c, service, url, headers) {
+async function wait(c, service, probe) {
   // Cold startup on a shared runner can outlast the old 30-second window.
   const deadline = performance.now() + 90_000;
   let last = 'no response';
@@ -84,12 +84,8 @@ async function wait(c, service, url, headers) {
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) break;
     try {
-      const response = await fetch(url, {
-        headers, signal:AbortSignal.timeout(Math.min(2_000, remaining))
-      });
-      last = 'HTTP ' + response.status;
-      await response.body?.cancel();
-      if (response.status === 200) return;
+      last = await probe(AbortSignal.timeout(Math.min(2_000, remaining)));
+      if (last === null) return;
     } catch (error) {
       last = error.cause?.code ?? error.name;
     }
@@ -97,13 +93,20 @@ async function wait(c, service, url, headers) {
   }
   throw Error(service + ' health check did not pass within 90 seconds (' + last + ')');
 }
+function health(url, headers) {
+  return async signal => {
+    const response = await fetch(url, {headers, signal});
+    await response.body?.cancel();
+    return response.status === 200 ? null : 'HTTP ' + response.status;
+  };
+}
 async function startEngine() {
   const searchArgs = withIndex ? ['--es-port', String(ports[2]), '--es-bind-address', loopback] : [];
   const db = await start(engine,['serve','--config', filename('config.toml'),'--bind-address',loopback,'--port',String(ports[0]),...searchArgs],{
     ...(community ? {} : {SURREALDB_URL: 'surrealkv://'+filename('kv')}),
     IG_RDF_WAL_DIR:filename('wal'), RUST_LOG:'warn'
   }, 'engine');
-  await wait(db, 'IndentiaDB', ig+'/health', {authorization:'Bearer '+token});
+  await wait(db, 'IndentiaDB', health(ig+'/health', {authorization:'Bearer '+token}));
   return db;
 }
 const appEnv = {
@@ -120,7 +123,7 @@ if (withIndex) Object.assign(appEnv, {
 });
 async function startApp(base=origin) {
   const app = await start(arsenal,[],{...appEnv,BIND_ADDRESS:new URL(base).host},'registry');
-  await wait(app, 'Arsenal', base+'/health');
+  await wait(app, 'Arsenal', health(base+'/health'));
   return app;
 }
 let bearer;
@@ -151,11 +154,17 @@ const path='log4j-core/2.14.1/log4j-core-2.14.1.jar';
 const bytes=Buffer.from('isolated registry fixture '+randomUUID());
 async function waitForIndex(app, expected) {
   const index=searchOrigin+'/e2e-artifacts';
-  await wait(app,async()=>{
-    const refreshed=await fetch(index+'/_refresh',{method:'POST'});
-    if (!refreshed.ok) throw Error('Index refresh failed');
-    const count=await fetch(index+'/_count');
-    return count.ok && (await count.json()).count===expected;
+  await wait(app, 'Arsenal search index', async signal => {
+    const refreshed = await fetch(index+'/_refresh', {method:'POST', signal});
+    await refreshed.body?.cancel();
+    if (!refreshed.ok) return 'refresh HTTP ' + refreshed.status;
+    const response = await fetch(index+'/_count', {signal});
+    if (!response.ok) {
+      await response.body?.cancel();
+      return 'count HTTP ' + response.status;
+    }
+    const {count} = await response.json();
+    return count === expected ? null : 'expected ' + expected + ', got ' + count;
   });
 }
 async function verifyIndex(app) {

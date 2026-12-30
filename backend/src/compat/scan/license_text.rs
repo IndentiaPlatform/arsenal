@@ -101,6 +101,7 @@ pub fn merge(declared: Vec<String>, texts: &[String]) -> Vec<String> {
     out
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

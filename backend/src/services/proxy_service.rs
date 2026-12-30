@@ -32246,6 +32246,7 @@ mod origin_gate_memo_laws {
     }
 }
 
+#[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod negative_ttl_tests {
     use super::*;

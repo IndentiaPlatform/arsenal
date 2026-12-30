@@ -313,6 +313,7 @@ fn partition_live_tokens(live: Vec<(Uuid, String)>, prefix: &str) -> (bool, Vec<
     (current, stale)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

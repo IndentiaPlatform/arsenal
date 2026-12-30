@@ -283,6 +283,7 @@ pub(crate) struct Engine {
     args: Vec<Cell>,
     /// `= ANY($n)` member sets of the running statement, by placeholder.
     members: HashMap<String, Arc<eval::MemberSet>>,
+    conda_marks: BTreeSet<Vec<u8>>,
     ctes: HashMap<String, Relation>,
     keys: HashMap<String, KeyMaps>,
     eq_index: EqIndex,
@@ -332,6 +333,7 @@ impl Engine {
             named: vec![],
             args: vec![],
             members: HashMap::new(),
+            conda_marks: BTreeSet::new(),
             ctes: HashMap::new(),
             keys: HashMap::new(),
             eq_index: HashMap::new(),
@@ -509,6 +511,7 @@ impl Engine {
         self.args.clear();
         self.members.clear();
         self.now = None;
+        self.conda_marks.clear();
         self.ctes.clear();
         self.active.clear();
         match result {

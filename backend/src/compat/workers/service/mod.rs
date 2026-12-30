@@ -725,6 +725,7 @@ pub fn edge_routes() -> Router<SharedState> {
         .route(RUNTIME_EVENTS, any(runtime_events))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

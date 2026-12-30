@@ -330,6 +330,7 @@ async fn text(resp: Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

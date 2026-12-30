@@ -63,6 +63,7 @@ pub fn cutoff_iso(now: DateTime<Utc>, operand: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Failed to parse query: invalid relative date '{operand}'"))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

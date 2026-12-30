@@ -195,6 +195,7 @@ pub async fn all_versions(db: &StorePool, repo_key: &str) -> Result<Vec<VersionR
     .map_err(db_err)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

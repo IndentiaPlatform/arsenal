@@ -629,6 +629,7 @@ pub fn requested_gems(query: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

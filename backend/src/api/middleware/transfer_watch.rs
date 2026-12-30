@@ -127,7 +127,7 @@ impl HttpBody for WatchedBody {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

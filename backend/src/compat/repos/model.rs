@@ -756,6 +756,7 @@ pub fn parse_page(limit: Option<&str>, offset: Option<&str>) -> Result<Option<Pa
     Ok(Some(Page { limit, offset }))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

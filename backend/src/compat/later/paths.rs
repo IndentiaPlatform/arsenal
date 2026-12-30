@@ -33,6 +33,7 @@ pub fn refuse_deploy(repo: &str, path: &str) -> Option<Response> {
     invalid_reason(repo, path).map(|m| ArtifactoryError::bad_request(m).into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

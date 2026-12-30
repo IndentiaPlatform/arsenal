@@ -142,6 +142,7 @@ async fn license_details() -> Json<Value> {
     Json(license_details_doc())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

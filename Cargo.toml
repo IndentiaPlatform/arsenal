@@ -85,6 +85,10 @@ codegen-units = 256
 [profile.test.package.arsenal-store]
 opt-level = 1
 
+# OIDC and signing tests generate fresh RSA keys in each nextest process.
+[profile.test.package.num-bigint-dig]
+opt-level = 2
+
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1.50", features = ["full"] }

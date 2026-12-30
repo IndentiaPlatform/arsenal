@@ -1528,13 +1528,8 @@ jobs:
       #     middleware in, so that case runs by name in the step after this
       #     one, covering issue #1317 without the broken siblings).
       #
-      # SERIAL: the DB-backed suites share schema state through global
-      # DELETEs in their cleanup helpers and would race under parallel
-      # execution. That used to be `cargo test -- --test-threads=1`; under
-      # nextest it is the `kind(test)` override in .config/nextest.toml,
-      # which puts every integration target in the single-threaded
-      # `db-serial` test group. `--test-threads 8` here therefore does not
-      # parallelise them -- the group caps them at one.
+      # Only Tier 2 runs concurrently. Each nextest attempt has a separate
+      # registry scope, so a suite's global DELETEs stay inside its fixture.
       #
       # The test crates are compiled in a measured `--no-run` pass first so a
       # compile failure is distinct from a test failure, and so their peak
@@ -1643,9 +1638,10 @@ jobs:
           ARSENAL_STORE_SCOPE_PER_TEST: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
-          rm -f target/nextest/ci/junit.xml
-          trap 'mkdir -p junit && cp target/nextest/ci/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
-          cargo nextest run --workspace --no-tests=fail --no-fail-fast --test-threads 8 --profile ci \
+          test "$ARSENAL_STORE_SCOPE_PER_TEST" = 1
+          rm -f target/nextest/ci-isolated/junit.xml
+          trap 'mkdir -p junit && cp target/nextest/ci-isolated/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
+          cargo nextest run --workspace --no-tests=fail --no-fail-fast --profile ci-isolated \
             --run-ignored ignored-only \
             --test lifecycle_policy_tests \
             --test api_token_cache_flush_tests \
@@ -1736,7 +1732,7 @@ jobs:
             test_chunked_upload_cross_repo_session_rejected
 
       # Report only, as in the unit shards (#6172). Each nextest step above
-      # overwrites target/nextest/ci/junit.xml, so each copies its report to
+      # overwrites its profile's junit.xml, so each copies its report to
       # junit/ on exit; a step that did not run leaves no file, and the
       # summary names it.
       - name: Summarise integration test results

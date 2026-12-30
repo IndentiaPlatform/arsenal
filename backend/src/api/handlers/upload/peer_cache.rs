@@ -167,7 +167,7 @@ pub(super) async fn fill(
     Some(())
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

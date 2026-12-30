@@ -853,5 +853,6 @@ pub async fn reevaluate_all(db: &StorePool) -> arsenal_store::Result<usize> {
     Ok(n)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

@@ -303,6 +303,7 @@ async fn role_list(
     Ok(Json(json!({ "roles": roles })))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

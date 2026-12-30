@@ -82,6 +82,7 @@ pub(crate) async fn serve(
     Some(headers::apply(resp, &stored, disposition.as_deref()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

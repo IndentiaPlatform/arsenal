@@ -467,6 +467,7 @@ pub async fn after_forward(
     Response::from_parts(parts, axum::body::Body::from(body))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -355,6 +355,7 @@ async fn assemble(state: &SharedState, found: &[Found]) -> ApiResult<Vec<u8>> {
     Ok(zip.finish().map_err(internal)?.into_inner())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

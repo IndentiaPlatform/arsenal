@@ -710,6 +710,7 @@ async fn put_repos_config(
     )
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -422,6 +422,7 @@ pub async fn validate(
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod attribute_tests {
     //! The attribute-mode rules (formerly `repos::af_federated`'s tests).
@@ -556,6 +557,7 @@ mod attribute_tests {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

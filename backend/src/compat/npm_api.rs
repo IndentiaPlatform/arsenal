@@ -532,6 +532,7 @@ async fn search_rows(
     .map_err(db_err)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

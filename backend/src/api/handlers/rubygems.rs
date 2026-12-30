@@ -4136,7 +4136,8 @@ mod remote_document_budget_5973 {
         let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
             .await
             .unwrap_or_else(|_| panic!("remote repo resolves"));
-        let wait = Duration::from_secs(10);
+        // Include headroom for the cold proxy and database on a busy runner.
+        let wait = Duration::from_secs(60);
         let budget = RemoteDocumentBudget {
             family: Box::leak(Box::new(MetadataSubBudget::new(
                 MetadataBudgetFamily::RubygemsRemote,

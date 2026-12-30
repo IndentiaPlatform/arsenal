@@ -412,6 +412,7 @@ pub(crate) async fn delete_stored_metadata(
     deleted.then(|| axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

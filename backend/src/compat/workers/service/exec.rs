@@ -258,6 +258,7 @@ pub fn publish(kind: &str, key: &str, action: &str) {
     }));
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

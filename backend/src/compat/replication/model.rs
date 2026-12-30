@@ -297,6 +297,7 @@ pub fn url_matches(url: &str, include: &[String]) -> bool {
     include.iter().any(|i| i.trim_end_matches('/') == u)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

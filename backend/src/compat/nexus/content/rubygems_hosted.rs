@@ -630,6 +630,7 @@ pub fn nexus_path(native: &str) -> Option<String> {
     (p.contains('/') && file.ends_with(".gem")).then(|| format!("gems/{file}"))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

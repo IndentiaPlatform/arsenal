@@ -311,6 +311,7 @@ fn multi_sources(list: Value) -> Result<(String, Value, Vec<SourcePart>), Artifa
     Ok((parts[0].source_type.clone(), list, parts))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

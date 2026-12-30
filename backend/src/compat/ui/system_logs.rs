@@ -212,6 +212,7 @@ async fn live_data(CompatAdmin(user): CompatAdmin, Query(q): Query<LogQuery>) ->
     Json(log_view(name, parse_offset(q.offset.as_deref())).await).into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -304,6 +304,7 @@ async fn property(_u: CompatUser, Path((key, file)): Path<(String, String)>) -> 
     ArtifactoryError::bad_request(property_refusal(&key, file.trim_start_matches('/')))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

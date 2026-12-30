@@ -1406,6 +1406,7 @@ async fn signatures(
     Ok(json_ok(String::from_utf8_lossy(&doc).into_owned()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -268,6 +268,7 @@ fn is_last_day(d: NaiveDate) -> bool {
     (d + Duration::days(1)).month() != d.month()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

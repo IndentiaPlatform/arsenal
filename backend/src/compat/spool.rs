@@ -270,6 +270,7 @@ pub(crate) fn body_of(pieces: impl IntoIterator<Item = Bytes>) -> Body {
     Body::new(Slices::new(pieces))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

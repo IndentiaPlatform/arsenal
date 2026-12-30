@@ -286,6 +286,7 @@ pub fn cached_data(remote: &str, path: &str, sha256: &str, size: u64) -> Value {
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

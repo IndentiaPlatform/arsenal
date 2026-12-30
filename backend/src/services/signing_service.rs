@@ -1872,6 +1872,17 @@ created_at:{created_at}\n",
             return Ok(key);
         }
 
+        // Queue local misses before they take a pool permit. Key generation
+        // can outlast the projection timeout. The database lease below still
+        // serializes independent servers, even when two UUIDs share a stripe.
+        static PROVISIONING: [tokio::sync::Mutex<()>; 256] =
+            [const { tokio::sync::Mutex::const_new(()) }; 256];
+        let _guard = PROVISIONING[usize::from(repo_id.as_bytes()[15])]
+            .lock()
+            .await;
+        if let Some(key) = self.find_hex_registry_key(repo_id).await? {
+            return Ok(key);
+        }
         let mut tx = self.db.begin().await?;
 
         // Serialize provisioning per repository. Two-key advisory lock —

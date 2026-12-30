@@ -54156,6 +54156,11 @@ mod oci_push_replication_4790_tests {
             }
         };
         pull().await;
+        tdh::wait_for_cache_commit(&tmp, layer.len() as u64).await;
+        for digest in [&good, &bad] {
+            let path = upstream_blob_path(&format!("{}/myimage", src.repo_key), digest);
+            tdh::await_proxy_sidecar(&tdh::proxy_sidecar_path(&tmp, &remote, &path)).await;
+        }
         server.abort();
         let writer = || tdh::make_auth(dst.user_id, &dst.username);
         let head = |auth| {

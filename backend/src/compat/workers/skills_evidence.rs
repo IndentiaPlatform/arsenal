@@ -40,6 +40,7 @@ async fn deploy(_: BearerOnly, Path(_path): Path<String>) -> Response {
     EvidenceError::new(StatusCode::FORBIDDEN, DEPLOY_REFUSED).into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

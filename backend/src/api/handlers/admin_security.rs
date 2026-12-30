@@ -2577,7 +2577,7 @@ mod tests {
 /// handler's unscoped-admin gate, for every credential shape (#4550). The scan
 /// queue lists rows of every repository (their ids and proxy-cache paths), so it
 /// takes the same gate as the other instance-wide admin listings.
-#[cfg(ak_test_shard = "router")]
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod router_tests {
     use crate::api::handlers::test_db_helpers as tdh;

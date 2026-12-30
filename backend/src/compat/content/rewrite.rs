@@ -259,6 +259,7 @@ fn join(prefix: &str, key: &str, rest: &str) -> String {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

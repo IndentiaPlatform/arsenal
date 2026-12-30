@@ -485,6 +485,7 @@ async fn gc(State(state): State<SharedState>, CompatUser(user): CompatUser) -> A
     Ok((StatusCode::OK, "Garbage collection started\n").into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

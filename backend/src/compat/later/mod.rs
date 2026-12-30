@@ -89,6 +89,7 @@ pub fn edge_routes() -> Router<SharedState> {
         .merge(misc::edge_routes())
 }
 
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod tests {
     use super::*;

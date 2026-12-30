@@ -276,6 +276,7 @@ pub async fn check_download(
     (!matrix_ok(&stored, params)).then(mismatch)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -796,6 +796,7 @@ pub async fn stats(state: &SharedState, repo_id: Uuid, path: &str, uri: &str) ->
     Value::Object(m)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
 

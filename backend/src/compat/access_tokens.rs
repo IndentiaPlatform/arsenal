@@ -1228,6 +1228,7 @@ pub fn is_access_token_endpoint(method: &axum::http::Method, path: &str) -> bool
     method == axum::http::Method::POST && path.trim_end_matches('/') == ACCESS_TOKENS_ENDPOINT
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     #[test]

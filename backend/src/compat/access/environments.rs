@@ -402,6 +402,7 @@ pub async fn limits(CompatUser(_): CompatUser) -> Json<Value> {
     Json(limits_document())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

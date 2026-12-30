@@ -120,6 +120,7 @@ fn refused() -> Response {
     ArtifactoryError::new(StatusCode::FORBIDDEN, WRITE_REFUSED).into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

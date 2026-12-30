@@ -148,6 +148,7 @@ pub fn missing_evidence(args: &Map<String, Value>) -> FieldError {
     .service(SERVICE)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

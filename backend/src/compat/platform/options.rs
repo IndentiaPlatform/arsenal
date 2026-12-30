@@ -109,6 +109,7 @@ async fn options_allow(req: Request, next: Next) -> Response {
     Response::new(Body::empty())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

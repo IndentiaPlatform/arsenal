@@ -102,6 +102,7 @@ pub fn add_derived_properties(path: &str, props: &mut BTreeMap<String, Vec<Strin
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

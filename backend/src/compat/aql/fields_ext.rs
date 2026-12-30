@@ -242,6 +242,7 @@ pub async fn expand_virtuals(db: &StorePool, c: Criteria) -> Criteria {
     rewrite_virtuals(c, &|k| resolved.get(k).cloned())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

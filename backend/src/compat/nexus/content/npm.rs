@@ -222,6 +222,7 @@ pub async fn rewrite_packument(response: Response, base: &str, repo: &str) -> Re
     Response::from_parts(parts, body)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

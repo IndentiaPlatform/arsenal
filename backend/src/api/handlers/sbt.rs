@@ -857,39 +857,11 @@ mod tests {
             }
         }
 
-        // The streaming arm commits the sidecar on a background writer.
-        // Presence is polled, never asserted: both the fixed and the pre-fix
-        // code write it, so a revert fails on the TTL under test.
-        let sidecar = |p: &str| {
-            cache_dir.path().join(format!(
-                "proxy-cache/{key}/{p}/__cache_meta__.json",
-                key = fx.repo_key
-            ))
-        };
-        let ttl = |p: &str| -> i64 {
-            let raw = std::fs::read(sidecar(p))
-                .unwrap_or_else(|e| panic!("sidecar for {p} must exist: {e}"));
-            let v: serde_json::Value = serde_json::from_slice(&raw).expect("sidecar JSON");
-            let cached_at =
-                chrono::DateTime::parse_from_rfc3339(v["cached_at"].as_str().expect("cached_at"))
-                    .expect("rfc3339");
-            let expires_at =
-                chrono::DateTime::parse_from_rfc3339(v["expires_at"].as_str().expect("expires_at"))
-                    .expect("rfc3339");
-            (expires_at - cached_at).num_seconds()
-        };
-        for p in [RELEASE, SNAPSHOT, IVY_SNAPSHOT, IVY_RESOLVED] {
-            for _ in 0..100 {
-                if sidecar(p).exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-        let release_ttl = ttl(RELEASE);
-        let snapshot_ttl = ttl(SNAPSHOT);
-        let ivy_snapshot_ttl = ttl(IVY_SNAPSHOT);
-        let ivy_resolved_ttl = ttl(IVY_RESOLVED);
+        let ttl = |path| tdh::written_proxy_ttl_secs(cache_dir.path(), &fx.repo_key, path);
+        let release_ttl = ttl(RELEASE).await;
+        let snapshot_ttl = ttl(SNAPSHOT).await;
+        let ivy_snapshot_ttl = ttl(IVY_SNAPSHOT).await;
+        let ivy_resolved_ttl = ttl(IVY_RESOLVED).await;
         fx.teardown().await;
 
         let mutable = crate::services::cache_classifier::MUTABLE_DEFAULT_TTL_SECS;
@@ -1739,6 +1711,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

@@ -488,6 +488,7 @@ async fn status(
     Ok(Json(model::render_status(&targets)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

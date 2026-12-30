@@ -439,6 +439,7 @@ fn password_bearer(headers: &axum::http::HeaderMap) -> bool {
         .is_some()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

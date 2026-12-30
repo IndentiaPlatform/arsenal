@@ -201,6 +201,7 @@ fn clean_tail(tail: &str) -> bool {
             .all(|s| !s.is_empty() && s != "." && s != ".." && !s.contains('%'))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

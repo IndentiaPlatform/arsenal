@@ -66,6 +66,7 @@ pub fn routes() -> Router<SharedState> {
     super::replication::routes().merge(super::storage_ext::summary::storageinfo_routes())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

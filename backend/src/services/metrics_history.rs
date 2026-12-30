@@ -431,7 +431,7 @@ pub fn spawn_sampler(handle: Arc<PrometheusHandle>) -> tokio::task::JoinHandle<(
     })
 }
 
-#[cfg(ak_test_shard = "services-2")]
+#[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod tests {
     use super::*;

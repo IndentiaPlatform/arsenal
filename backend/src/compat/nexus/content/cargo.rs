@@ -26,6 +26,7 @@ pub fn native_path(method: &Method, raw_path: &str) -> String {
     raw_path.to_string()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

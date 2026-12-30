@@ -505,5 +505,6 @@ pub fn violation_v2(rows: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

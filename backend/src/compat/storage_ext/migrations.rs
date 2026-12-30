@@ -745,6 +745,7 @@ async fn thread_pool(CompatUser(user): CompatUser) -> MigResult<Response> {
     metric(&user, Load::thread_pool, false).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

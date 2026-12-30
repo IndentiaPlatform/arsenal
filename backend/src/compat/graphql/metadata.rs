@@ -194,6 +194,7 @@ pub fn status_of(body: &Value) -> axum::http::StatusCode {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

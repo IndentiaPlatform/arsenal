@@ -141,6 +141,7 @@ async fn risk_on_disk(State(state): State<SharedState>, _user: NexusUser) -> Nex
     Ok(json::pretty(&risk_document(counts)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

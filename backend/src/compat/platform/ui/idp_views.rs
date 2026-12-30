@@ -238,6 +238,7 @@ async fn oauth_general(
     Ok(Json(oauth_general_doc(rows.iter().any(|r| r.3))))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

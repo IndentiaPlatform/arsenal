@@ -79,7 +79,7 @@ pub fn on_connect_result<T>(result: Result<T, arsenal_store::Error>) -> Option<T
 pub async fn try_pool_with(max_connections: u32) -> Option<StorePool> {
     let url = require_db_url()?;
     let pool = on_connect_result(
-        arsenal_store::PoolOptions::new()
+        crate::db::server_pool_options()
             .max_connections(max_connections)
             .connect(&url)
             .await,

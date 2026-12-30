@@ -427,6 +427,7 @@ async fn access_check(
     Ok(json::pretty(&answer))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

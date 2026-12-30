@@ -323,6 +323,7 @@ pub fn xray_item_error(identifier: &str, message: &str) -> Value {
     json!({ "identifier": identifier, "error": message })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

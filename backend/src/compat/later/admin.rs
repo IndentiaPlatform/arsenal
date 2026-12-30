@@ -427,6 +427,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/artifactory/api/gpg/key/public", get(gpg_public_key))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

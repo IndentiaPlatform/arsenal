@@ -293,6 +293,7 @@ pub fn list_body(rows: &[EvidenceRow]) -> Value {
     json!({ "evidence": rows.iter().map(EvidenceRow::entry).collect::<Vec<_>>() })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

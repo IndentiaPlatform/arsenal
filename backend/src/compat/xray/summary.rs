@@ -553,6 +553,7 @@ async fn summary(
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

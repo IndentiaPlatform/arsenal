@@ -122,6 +122,7 @@ pub fn mcp_not_enabled() -> Response {
     with_type(StatusCode::FORBIDDEN, TEXT_PLAIN, MCP_NOT_ENABLED)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

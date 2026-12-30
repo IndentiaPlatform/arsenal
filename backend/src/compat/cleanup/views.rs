@@ -303,6 +303,7 @@ pub async fn policies_view(
     Ok(Json(json!({ "policies": list })).into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

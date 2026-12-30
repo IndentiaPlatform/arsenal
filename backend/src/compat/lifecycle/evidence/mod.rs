@@ -233,6 +233,7 @@ pub async fn record_promotion(
     .await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::model::{SubjectFilter, PROMOTION_PREDICATE_TYPE};

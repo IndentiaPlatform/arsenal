@@ -176,6 +176,7 @@ pub fn parent_path<'a>(path: &'a str, short: &str) -> Option<&'a str> {
     (!up.ends_with(":")).then_some(up)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 #[path = "sbom/tests.rs"]
 mod tests;

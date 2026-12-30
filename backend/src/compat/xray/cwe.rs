@@ -39,6 +39,7 @@ pub fn find(id: &str) -> Option<&'static Weakness> {
     catalogue().get(&id.trim().to_ascii_uppercase())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -248,6 +248,7 @@ async fn proxy(CompatAdmin(_): CompatAdmin, Path(key): Path<String>) -> AccessEr
     )
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

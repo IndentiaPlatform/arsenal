@@ -844,6 +844,7 @@ fn extract_zip(zip: &FsPath, dir: &FsPath, budget: u64) -> Result<Vec<(String, P
     Ok(out)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

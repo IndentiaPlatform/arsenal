@@ -566,6 +566,7 @@ pub mod metadata_epoch;
 #[cfg(test)]
 pub(crate) mod test_db_helpers;
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 pub(crate) mod mcp_shadow_fixtures;
 

@@ -9444,7 +9444,12 @@ mod tests {
         .execute(&pool)
         .await;
 
-        let mut holder = pool.begin().await.expect("lock holder tx");
+        // An independent writer holds just the remote lease. Sharing the
+        // upload's projection would block its pre-transaction claim as well.
+        let other = crate::testing::try_pool_with(1)
+            .await
+            .expect("second writer");
+        let mut holder = other.begin().await.expect("lock holder tx");
         super::lock_maven_publish_key(&mut holder, repo_id, "s3", &scoped_key)
             .await
             .expect("take publish lock");
@@ -9476,10 +9481,6 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        // Give a pre-#4892 put, which follows the claim directly, time to
-        // land, so the check below does not depend on poll timing. On the
-        // fixed ordering the upload is parked on the lock and stores nothing.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let stored_while_locked = mem.objects.lock().unwrap().contains_key(&scoped_key);
         holder.commit().await.expect("release publish lock");
 
@@ -9514,15 +9515,9 @@ mod tests {
         assert_eq!(get_body, jar);
     }
 
-    /// #4892 review: the storage write runs inside the publish transaction, so
-    /// it must come before the repository-wide row locks that transaction
-    /// takes (the usage-ledger row the `artifacts` insert trigger updates, and
-    /// the quota admission's ledger and project rows). Otherwise every hosted
-    /// Maven upload into one repository waits for any other one's object
-    /// write, holding a pool connection while it waits. The test holds the
-    /// repository's ledger row lock and requires the upload to store its
-    /// object anyway, then lets the commit through.
-    #[tokio::test]
+    /// Observe the write at the artifact insert that charges the ledger.
+    /// A separate FOR UPDATE would pin the entire IndentiaDB projection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_publish_stores_before_repository_ledger_lock_4892() {
         use crate::api::handlers::test_db_helpers as tdh;
         use axum::http::StatusCode;
@@ -9548,22 +9543,13 @@ mod tests {
         let scoped_key = format!("maven/{repo_id}/{path}");
         let jar = bytes::Bytes::from_static(b"stored-before-ledger-lock-4892");
 
-        arsenal_store::query(
-            "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
-             ON CONFLICT (repository_id) DO NOTHING",
+        let (drop_sql, inserts) = tdh::install_artifact_row_fault(
+            &pool,
+            &uuid::Uuid::new_v4().simple().to_string(),
+            &proxy_helpers::sha256_hex(&jar),
+            "BEFORE",
         )
-        .bind(repo_id)
-        .execute(&pool)
-        .await
-        .expect("seed ledger row");
-        let mut holder = pool.begin().await.expect("ledger holder tx");
-        arsenal_store::query(
-            "SELECT 1 FROM repository_usage_ledger WHERE repository_id = $1 FOR UPDATE",
-        )
-        .bind(repo_id)
-        .execute(&mut *holder)
-        .await
-        .expect("lock ledger row");
+        .await;
 
         let put = tokio::spawn(
             router
@@ -9571,18 +9557,17 @@ mod tests {
                 .oneshot(tdh::put(format!("/{repo_key}/{path}"), jar.clone())),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut stored_while_locked = false;
-        while std::time::Instant::now() < deadline {
-            if mem.objects.lock().unwrap().contains_key(&scoped_key) {
-                stored_while_locked = true;
-                break;
-            }
+        while inserts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "upload did not reach artifact insert"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let finished_while_locked = put.is_finished();
-        holder.commit().await.expect("release ledger lock");
-
+        let stored_before_insert = mem.objects.lock().unwrap().contains_key(&scoped_key);
+        let finished_before_insert = put.is_finished();
         let status = put.await.expect("join put").expect("put").status();
+        pool.fixture_sql(&drop_sql).await.unwrap();
         let (get_status, get_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
@@ -9594,13 +9579,12 @@ mod tests {
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert!(
-            stored_while_locked,
-            "the object write must not wait for the repository's usage-ledger row lock"
+            stored_before_insert,
+            "object missing at the ledger-charging insert"
         );
         assert!(
-            !finished_while_locked,
-            "the artifacts insert does take the ledger row lock, so the upload \
-             cannot have committed while the test held it"
+            !finished_before_insert,
+            "upload completed before the insert resumed"
         );
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(get_status, StatusCode::OK);
@@ -19104,6 +19088,7 @@ mod age_gate_4702_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

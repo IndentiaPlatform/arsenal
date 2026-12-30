@@ -210,6 +210,7 @@ fn tasks_body(entries: &[TaskEntry]) -> Value {
     json!({ "tasks": entries.iter().map(TaskEntry::to_json).collect::<Vec<_>>() })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

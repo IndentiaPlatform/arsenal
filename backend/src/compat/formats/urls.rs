@@ -295,6 +295,7 @@ pub async fn rewrite_response(response: Response, bases: &Bases, head: bool) -> 
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -267,6 +267,7 @@ pub async fn latest_version(
     Ok(([(header::CONTENT_TYPE, "text/plain")], versions[0].clone()).into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

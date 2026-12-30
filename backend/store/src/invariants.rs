@@ -392,6 +392,27 @@ fn origin_is_normalized_and_immutable_and_usage_tracks_deletion() {
 }
 
 #[test]
+fn bulk_conda_marks_once_per_key_per_statement() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "conda");
+    for path in ["noarch/a.conda", "noarch/b.conda", "linux-64/a.conda"] {
+        package(&mut v, &repo, path).unwrap();
+    }
+    v.run("DELETE FROM conda_shard_dirty", vec![]).unwrap();
+    for (status, expected) in [("rejected", 2), ("quarantined", 4)] {
+        v.run(
+            "UPDATE artifacts SET quarantine_status=$1",
+            vec![status.encode()],
+        )
+        .unwrap();
+        let marks = v
+            .run("SELECT count(*) FROM conda_shard_dirty", vec![])
+            .unwrap();
+        assert_eq!(marks.rows[0].get::<i64, _>(0), expected);
+    }
+}
+
+#[test]
 fn conda_shard_marks_follow_metadata_and_removal() {
     let mut v = View::new().unwrap();
     let repo = repository(&mut v, "conda");

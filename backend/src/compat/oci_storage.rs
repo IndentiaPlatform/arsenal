@@ -539,6 +539,7 @@ pub async fn index_children(state: &SharedState, repo_id: Uuid, digest: &str) ->
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

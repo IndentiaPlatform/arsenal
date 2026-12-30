@@ -473,6 +473,7 @@ pub fn content_options(request: &Request) -> Option<Response> {
     content_allow(request.uri().path()).map(allow)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

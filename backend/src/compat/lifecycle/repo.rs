@@ -164,6 +164,7 @@ async fn project_id(db: &StorePool, key: &str) -> Result<Option<Uuid>> {
         .map_err(|e| AppError::Database(e.to_string()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

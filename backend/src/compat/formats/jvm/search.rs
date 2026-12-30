@@ -151,6 +151,7 @@ pub async fn latest_by_layout(
     Ok(best)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

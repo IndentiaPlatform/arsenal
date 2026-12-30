@@ -221,6 +221,7 @@ fn filestores(data_dir: &FsPath) -> Value {
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

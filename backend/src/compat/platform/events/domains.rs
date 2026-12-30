@@ -92,6 +92,7 @@ pub fn domain(name: &str) -> Option<&'static Domain> {
     DOMAINS.iter().find(|d| d.name == name)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

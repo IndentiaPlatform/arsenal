@@ -398,6 +398,7 @@ fn failure_text(err: &lettre::transport::smtp::Error, host: &str, port: u16) -> 
     format!("Couldn't connect to host, port: {host}, {port}; {detail}")
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,6 +94,7 @@ pub(crate) fn fallback_routes<S: Clone + Send + Sync + 'static>(prefixes: &[&str
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

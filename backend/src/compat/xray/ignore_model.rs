@@ -522,5 +522,6 @@ pub fn page<'a>(rules: &'a [StoredRule], q: &ListQuery) -> &'a [StoredRule] {
     &rules[start..end]
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

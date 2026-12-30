@@ -256,6 +256,7 @@ pub async fn change_groups(
     Ok(Json(json!({ "username": row.username, "groups": groups })))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

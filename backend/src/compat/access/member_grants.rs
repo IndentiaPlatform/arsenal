@@ -499,6 +499,7 @@ pub fn invalidate(state: &SharedState) {
     state.permission_service.invalidate_cache();
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

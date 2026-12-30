@@ -181,6 +181,7 @@ pub async fn restore(
     respond(do_restore(&state, &user, &name, &decode_segment(&version), &uri).await)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

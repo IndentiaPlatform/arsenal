@@ -284,6 +284,7 @@ pub async fn draft_manifest(
     respond(do_draft_manifest(&state, &user, &name, &version, &uri).await)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

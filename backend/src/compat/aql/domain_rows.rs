@@ -433,6 +433,7 @@ fn first_cmp(c: &Criteria) -> Option<(&Subject, super::parser::Op, &str)> {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::super::parser::{parse, Field, Op};

@@ -198,6 +198,7 @@ async fn coffee() -> Response {
     text(StatusCode::IM_A_TEAPOT, TEAPOT)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -54,13 +54,17 @@ pub(crate) fn read_cors() -> CorsLayer {
 }
 
 pub fn router() -> Router<SharedState> {
+    router_with_bounds::<MAX_LISTING_ROWS, MAX_LATEST_BUDGET>()
+}
+
+fn router_with_bounds<const ROWS: usize, const GATES: usize>() -> Router<SharedState> {
     let mut read = Router::new();
     let mut write = Router::new();
     let mut bundles = Router::new();
     for v in API_VERSIONS {
         let p = |tail: &str| format!("/{{repo_key}}/{v}{tail}");
         read = read
-            .route(&p("/servers"), get(list_servers))
+            .route(&p("/servers"), get(list_servers::<ROWS, GATES>))
             .route(&p("/servers/{ns}/versions"), get(list_versions_encoded))
             .route(
                 &p("/servers/{ns}/{name}/versions"),
@@ -1424,7 +1428,7 @@ async fn served_entries(
         .collect())
 }
 
-async fn list_servers(
+async fn list_servers<const ROWS: usize, const GATES: usize>(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
@@ -1450,9 +1454,9 @@ async fn list_servers(
     .map_err(mcp_error)?;
     let ctx = GateCtx::of(&state, false);
     let (entries, next) = if q.version.as_deref() == Some("latest") {
-        list_latest(ctx, &repo, &q, base.as_str()).await?
+        list_latest(ctx, &repo, &q, base.as_str(), GATES).await?
     } else {
-        list_versions_page(ctx, &repo, &q, base.as_str()).await?
+        list_versions_page(ctx, &repo, &q, base.as_str(), ROWS).await?
     };
     let next = next.map(|at| seal.encode_resume(repo.id, fmt::cursor_kind::SERVERS, &at));
     Ok(json_listing(&fmt::list_envelope(entries, next)))
@@ -1477,6 +1481,7 @@ async fn list_versions_page(
     repo: &RepoInfo,
     q: &ListQuery,
     base: &str,
+    row_limit: usize,
 ) -> Result<PageOut, Response> {
     let want = q.limit as usize;
     let mut out: Vec<VersionRow> = Vec::new();
@@ -1496,7 +1501,7 @@ async fn list_versions_page(
         let served = servable(ctx, repo.id, batch.rows).await;
         advance_resume(&mut resume, &batch.read, &served);
         out.extend(served);
-        if out.len() > want || exhausted || read >= MAX_LISTING_ROWS {
+        if out.len() > want || exhausted || read >= row_limit {
             break exhausted;
         }
     };
@@ -1562,6 +1567,7 @@ async fn list_latest(
     repo: &RepoInfo,
     q: &ListQuery,
     base: &str,
+    mut budget: usize,
 ) -> Result<PageOut, Response> {
     let want = q.limit as usize;
     let mut out: Vec<VersionRow> = Vec::new();
@@ -1569,7 +1575,6 @@ async fn list_latest(
         .await?
         .map(|(name, _)| name);
     let mut resume = q.cursor.clone();
-    let mut budget = MAX_LATEST_BUDGET;
     let mut more = false;
     let none = std::collections::HashSet::new();
     'scan: loop {
@@ -9009,6 +9014,13 @@ mod tests {
         panic!("{first}: the walk did not end");
     }
 
+    // Cross both bounds with enough rows to delete 100 before resuming.
+    // The full-size fixture issued thousands of queries per limit=1 walk.
+    const CURSOR_BOUND: usize = 128;
+    fn cursor_router() -> Router<SharedState> {
+        router_with_bounds::<CURSOR_BOUND, CURSOR_BOUND>()
+    }
+
     const CURSOR_WALKS: [&str; 2] = ["/servers?limit=1", "/servers?version=latest&limit=1"];
 
     /// #5453: a cursor never names a row the reader is not served, not even
@@ -9019,14 +9031,14 @@ mod tests {
     /// ends, and no cursor of either walk carries a held name or version.
     #[tokio::test]
     async fn listing_cursors_name_no_unserved_row() {
-        let n = (MAX_LISTING_ROWS.max(MAX_LATEST_BUDGET) + 1) as i32;
+        let n = (CURSOR_BOUND + 1) as i32;
         let Some(env) = cursor_fixture(&["com.acme/zz-clean"], n).await else {
             return;
         };
         let reader = outsider(&env).await;
         for (who, app) in [
-            ("anonymous", env.anon()),
-            ("outsider", as_caller(&env, &reader, super::router())),
+            ("anonymous", env.fx.router_anon(cursor_router())),
+            ("outsider", as_caller(&env, &reader, cursor_router())),
         ] {
             for first in CURSOR_WALKS {
                 let (seen, cursors) = walk_cursors(&env, &app, first, |_| async {}).await;
@@ -9042,12 +9054,18 @@ mod tests {
     /// names no held row, and the walk ends on an empty last page.
     #[tokio::test]
     async fn listing_cursor_past_trailing_held_rows() {
-        let n = (MAX_LISTING_ROWS.max(MAX_LATEST_BUDGET) + 1) as i32;
+        let n = (CURSOR_BOUND + 1) as i32;
         let Some(env) = cursor_fixture(&["com.acme/aa-clean"], n).await else {
             return;
         };
         for first in CURSOR_WALKS {
-            let (seen, cursors) = walk_cursors(&env, &env.anon(), first, |_| async {}).await;
+            let (seen, cursors) = walk_cursors(
+                &env,
+                &env.fx.router_anon(cursor_router()),
+                first,
+                |_| async {},
+            )
+            .await;
             assert!(cursors >= 1, "{first}: the bound was not reached");
             assert_eq!(seen, vec!["com.acme/aa-clean@1.0.0"], "{first}");
         }
@@ -9059,7 +9077,7 @@ mod tests {
     /// still returns every visible row after the stretch, once.
     #[tokio::test]
     async fn listing_cursor_survives_deletes_inside_the_stretch() {
-        let n = (MAX_LISTING_ROWS.max(MAX_LATEST_BUDGET) + 1) as i32;
+        let n = (CURSOR_BOUND + 1) as i32;
         let clean = ["com.acme/aa-first", "com.acme/zz-1", "com.acme/zz-2"];
         let Some(env) = cursor_fixture(&clean, n).await else {
             return;
@@ -9067,13 +9085,14 @@ mod tests {
         let pool = env.fx.pool.clone();
         let repo = env.fx.repo_id;
         for first in CURSOR_WALKS {
-            let (seen, cursors) = walk_cursors(&env, &env.anon(), first, |read| {
-                let pool = pool.clone();
-                async move {
-                    // Soft-delete 100 held rows before the resume row, and
-                    // remove the resume row itself.
-                    arsenal_store::query(
-                        "UPDATE artifact_metadata SET metadata = \
+            let (seen, cursors) =
+                walk_cursors(&env, &env.fx.router_anon(cursor_router()), first, |read| {
+                    let pool = pool.clone();
+                    async move {
+                        // Soft-delete 100 held rows before the resume row, and
+                        // remove the resume row itself.
+                        arsenal_store::query(
+                            "UPDATE artifact_metadata SET metadata = \
                          jsonb_set(metadata, '{registry,status}', '\"deleted\"') \
                          WHERE artifact_id IN ( \
                            SELECT a.id FROM artifacts a \
@@ -9082,23 +9101,23 @@ mod tests {
                              AND a.is_deleted = false \
                              AND m.metadata->'registry'->>'status' IS DISTINCT FROM 'deleted' \
                            ORDER BY a.name LIMIT 100)",
-                    )
-                    .bind(repo)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-                    if let Some(id) = read {
-                        arsenal_store::query(
-                            "UPDATE artifacts SET is_deleted = true WHERE id = $1",
                         )
-                        .bind(id)
+                        .bind(repo)
                         .execute(&pool)
                         .await
                         .unwrap();
+                        if let Some(id) = read {
+                            arsenal_store::query(
+                                "UPDATE artifacts SET is_deleted = true WHERE id = $1",
+                            )
+                            .bind(id)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
             assert!(cursors >= 1, "{first}: the bound was not reached");
             assert_eq!(
                 seen,

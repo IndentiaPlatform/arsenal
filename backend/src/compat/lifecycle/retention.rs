@@ -52,6 +52,7 @@ async fn enable(CompatUser(_user): CompatUser) -> Json<Value> {
     Json(enable_body())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

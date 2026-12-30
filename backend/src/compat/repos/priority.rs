@@ -31,6 +31,7 @@ pub fn effective_order<T>(members: Vec<T>, prioritized: impl Fn(&T) -> bool) -> 
     (front, true)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

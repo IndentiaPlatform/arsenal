@@ -301,6 +301,7 @@ pub async fn gate_login_with(
     Ok(response)
 }
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod tests {
     use super::*;

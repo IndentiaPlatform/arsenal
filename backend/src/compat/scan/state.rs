@@ -426,6 +426,7 @@ pub async fn rescan(state: &SharedState, artifact_id: Uuid) -> Result<()> {
     Ok(())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

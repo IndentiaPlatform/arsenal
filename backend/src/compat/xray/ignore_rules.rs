@@ -543,5 +543,6 @@ async fn ignored_search(
     run(do_ignored_search(&state, &auth, &q, &body, &origin).await)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;
