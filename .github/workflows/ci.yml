@@ -591,8 +591,10 @@ jobs:
     # cost nothing on a green run. 45, not 30 (2026-11-18): with the crate's
     # growth the hosted 16 GB VM now runs clippy past 30 under memory pressure
     # (cancelled at the ceiling on main and five PRs that day, 6-12 min
-    # otherwise). Give self-hosted runners extra time for the test targets.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 65 || 45 }}
+    # otherwise). On PR #65 a cold self-hosted run spent 31 minutes on the
+    # first pass alone, with no swapping. Allow 85 minutes for both passes
+    # there and leave 15 minutes for setup and diagnostics.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 45 }}
     needs: [changes, release-bump]
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
@@ -766,7 +768,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
-          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 50 || 30 }}
+          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 85 || 30 }}
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
