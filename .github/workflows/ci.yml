@@ -584,9 +584,9 @@ jobs:
     # estimate is 10-15 min cold, and the rust-cache below is saved from
     # `main` so PR runs are warm.
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # A cold first pass on the shared runner took 23m10s and left too little time
-    # for the unit targets. Reserve 15 minutes beyond Clippy for setup and logs.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 95 || 45 }}
+    # A cold first pass took 31 minutes on PR #65 without swapping.
+    # Reserve 15 minutes beyond Clippy for setup and logs.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 45 }}
     needs: [changes, release-bump]
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
@@ -760,7 +760,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
-          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 80 || 30 }}
+          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 85 || 30 }}
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
@@ -2766,7 +2766,7 @@ jobs:
     name: 🐹 Scanner Adapter (Go)
     needs: changes
     if: ${{ needs.changes.outputs.scanner_adapter != 'false' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

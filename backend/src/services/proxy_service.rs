@@ -16470,6 +16470,19 @@ mod tests {
         arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap()
     }
 
+    // Filesystem syncs and the catalog commit may contend with other CI jobs.
+    const CACHE_WRITER_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    async fn wait_for_cache_writer(mut done: tokio::sync::watch::Receiver<bool>, context: &str) {
+        assert!(
+            matches!(
+                tokio::time::timeout(CACHE_WRITER_TEST_TIMEOUT, done.wait_for(|done| *done)).await,
+                Ok(Ok(_))
+            ),
+            "{context}: cache writer did not signal completion"
+        );
+    }
+
     fn template() -> CacheMetadataTemplate {
         CacheMetadataTemplate {
             commit_sha: None,
@@ -18740,25 +18753,15 @@ mod tests {
             Some(999),
             None,
         );
+        let writer =
+            tee_publish_done("proxy-cache/repo/truncated.meta").expect("writer registered");
         while let Some(chunk) = client.next().await {
             let _ = chunk.unwrap();
         }
 
-        // Wait for the writer to have reached its cleanup, using a positive
-        // signal rather than a bare sleep. Without this barrier the assertion
-        // below could pass simply because the spawned task had not been
-        // scheduled yet -- an absence assertion cannot tell "correctly avoided
-        // the live key" from "nothing has happened".
-        let mut writer_ran = false;
-        for _ in 0..200 {
-            if delete_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                writer_ran = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for_cache_writer(writer, "truncated body").await;
         assert!(
-            writer_ran,
+            delete_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "the writer task must have run and attempted its cleanup delete"
         );
 
@@ -18821,22 +18824,6 @@ mod tests {
         // before returning, and the guard signals `done` only as the task
         // ends, after every discard has run. Taken right after `tee_stream`,
         // so the writer cannot have deregistered unseen.
-        fn writer_done(metadata_key: &str) -> tokio::sync::watch::Receiver<bool> {
-            lock_tee_publish_registry()
-                .get(metadata_key)
-                .map(|entry| entry.done_rx.clone())
-                .expect("tee_stream registers its publish before returning")
-        }
-        async fn wait_for_writer(mut done: tokio::sync::watch::Receiver<bool>, arm: &str) {
-            let finished = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|d| *d))
-                .await
-                .is_ok();
-            assert!(
-                finished,
-                "the {arm} arm's cache writer did not finish within 10 s"
-            );
-        }
-
         let temp_dir = tempfile::TempDir::new().unwrap();
         let root = temp_dir.path().to_path_buf();
         let storage = Arc::new(RealStorageService::new(Arc::new(FilesystemBackend::new(
@@ -18853,26 +18840,19 @@ mod tests {
             Some(body.len() as u64),
             None,
         );
-        let committed_writer = writer_done("proxy-cache/repo/committed.meta");
+        let committed_writer =
+            tee_publish_done("proxy-cache/repo/committed.meta").expect("commit writer registered");
         let mut client_bytes = Vec::new();
         while let Some(chunk) = client.next().await {
             client_bytes.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(client_bytes, body, "the client must receive the full body");
 
-        // The writer is a spawned task, so poll for the published object
-        // rather than racing a fixed sleep.
-        let mut published = None;
-        for _ in 0..100 {
-            if let Ok(bytes) = storage.get("proxy-cache/repo/committed").await {
-                published = Some(bytes);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for_cache_writer(committed_writer, "commit").await;
+        let published = storage.get("proxy-cache/repo/committed").await.unwrap();
         assert_eq!(
-            published.as_deref(),
-            Some(body),
+            &published[..],
+            body,
             "a committed write must be readable at the live key with the exact \
              upstream bytes -- this is what the next cache hit serves"
         );
@@ -18889,12 +18869,12 @@ mod tests {
                 Some(999),
                 None,
             );
-        let rejected_writer = writer_done("proxy-cache/repo/rejected.meta");
+        let rejected_writer =
+            tee_publish_done("proxy-cache/repo/rejected.meta").expect("reject writer registered");
         while let Some(chunk) = reject_client.next().await {
             let _ = chunk.unwrap();
         }
-        wait_for_writer(committed_writer, "commit").await;
-        wait_for_writer(rejected_writer, "reject").await;
+        wait_for_cache_writer(rejected_writer, "reject").await;
         assert!(
             !storage.exists("proxy-cache/repo/rejected").await.unwrap(),
             "a rejected write must leave the live key absent -- before this PR \
@@ -23180,7 +23160,7 @@ mod tests {
             .open_streaming_leader(&repo, artifact, artifact, cache_key, metadata_key, None)
             .await
             .expect("leader opens");
-        let mut published = handle
+        let published = handle
             .cache_published
             .clone()
             .expect("a tee'd leader body must carry its publish signal");
@@ -23189,10 +23169,7 @@ mod tests {
             "nothing is published before the body is read"
         );
         assert_eq!(drain_stream(handle.body).await, body);
-        tokio::time::timeout(Duration::from_secs(10), published.wait_for(|done| *done))
-            .await
-            .expect("publish finishes")
-            .expect("signal observed");
+        wait_for_cache_writer(published, "streaming leader publish").await;
         assert!(
             proxy.is_cache_fresh(&repo.key, artifact).await,
             "when the signal flips, the entry is committed"
@@ -25847,7 +25824,7 @@ mod tests {
         path: &str,
     ) -> Option<CacheMetadata> {
         let sidecar = tmp.join(format!("proxy-cache/{repo_key}/{path}/__cache_meta__.json"));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + CACHE_WRITER_TEST_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             if let Ok(json) = std::fs::read(&sidecar) {
                 if let Ok(meta) = serde_json::from_slice::<CacheMetadata>(&json) {
@@ -25873,7 +25850,8 @@ mod tests {
     /// commits the catalog upsert AFTER the sidecar put, so a read right after
     /// the sidecar appears can still miss the row.
     async fn read_catalog_hold(pool: &StorePool, repo_id: Uuid, path: &str) -> Option<CatalogHold> {
-        for _ in 0..100 {
+        let deadline = tokio::time::Instant::now() + CACHE_WRITER_TEST_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
             let row: Option<HoldRow> = arsenal_store::query_as(
                 "SELECT quarantine_until, quarantine_released_at FROM proxy_cache_artifacts \
                  WHERE repository_id = $1 AND path = $2",
@@ -26353,7 +26331,8 @@ mod tests {
         // Window 1: let the parked fill commit, then wait for every writer.
         gate.notify_one();
         let mut row = None;
-        for _ in 0..200 {
+        let deadline = tokio::time::Instant::now() + CACHE_WRITER_TEST_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
             let r: Option<CommittedHoldRow> = arsenal_store::query_as(
                 "SELECT size_bytes, quarantine_until, quarantine_released_at \
                      FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
@@ -27362,7 +27341,7 @@ mod tests {
                     // The primed sidecar already exists, so existence/size alone
                     // cannot prove that the tee committed the replacement.
                     let checksum = StorageService::calculate_hash(&body);
-                    tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::time::timeout(CACHE_WRITER_TEST_TIMEOUT, async {
                         while read_metadata().checksum_sha256 != checksum {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }

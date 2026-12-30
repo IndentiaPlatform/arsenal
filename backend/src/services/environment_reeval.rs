@@ -80,13 +80,13 @@ pub const TRANSITION_NO_LONGER_AFFECTED: &str = "no-longer-affected";
 pub const EVENT_ADVISORY_AFFECTED: &str = "environment.advisory_affected";
 pub const EVENT_ADVISORY_CLEARED: &str = "environment.advisory_cleared";
 
-/// A delta whose feed answer stays degraded is retried on later ticks this
-/// many times, then given up on (logged, marked processed). Bounds the queue
-/// when a feed is down for longer than the cache TTL.
 const DELTA_ENVIRONMENTS_SQL: &str =
     "SELECT DISTINCT environment_id, version FROM environment_packages \
              WHERE ecosystem = $1 AND name = $2 AND version IS NOT NULL";
 
+/// A delta whose feed answer stays degraded is retried on later ticks this
+/// many times, then given up on (logged, marked processed). Bounds the queue
+/// when a feed is down for longer than the cache TTL.
 const MAX_DELTA_ATTEMPTS: i32 = 5;
 
 /// Default and hard cap for the transitions listing.
