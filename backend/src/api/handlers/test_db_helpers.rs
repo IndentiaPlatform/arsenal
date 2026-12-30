@@ -2212,7 +2212,8 @@ pub fn proxy_sidecar_ttl_secs(sidecar: &std::path::Path) -> i64 {
 /// write this sidecar (they differ only in its TTL), so a revert must fail on
 /// the claim under test rather than on the barrier.
 pub(crate) async fn await_proxy_sidecar(sidecar: &std::path::Path) {
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
         if sidecar.exists() {
             return;
         }
