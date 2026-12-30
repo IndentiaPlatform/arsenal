@@ -1608,14 +1608,21 @@ jobs:
 
       # Cargo builds the server binary for the backend integration tests.
       # Each run starts its own engine, then cold-restarts both processes.
-      - name: Verify the registry import and authenticated search with and without the index
+      - name: Verify authenticated registry search with and without the index
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
         run: |
           test -x target/debug/arsenal
           cargo build --locked -p arsenal-store --bin arsenal-import
           node scripts/indentiadb/registry-e2e.mjs
           node scripts/indentiadb/registry-e2e.mjs --with-index
-          node scripts/indentiadb/peer-replication-e2e.mjs
+
+      - name: Verify IndentiaDB peer replication
+        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        run: node scripts/indentiadb/peer-replication-e2e.mjs
+
+      - name: Verify registry import
+        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        run: |
           cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 
       # The Tier 2 suites assert instance-wide aggregates (e.g. the scan
