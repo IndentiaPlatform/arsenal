@@ -29,11 +29,8 @@
 #      Rust, Backend Unit Tests and Backend Integration Tests all concluded
 #      `success`. A `skipped` Rust job (a CI-only PR) proves nothing about
 #      Rust, so it does not count.
-# The integration check is named on its own because Backend Unit Tests is
-# green on a PR whose integration job was skipped by design (no
-# backend/tests, backend/store or ci.yml change, no `ci:full` label).
-# Such a PR proved the unit suites only, so its push runs everything and the
-# merged tree gets its integration run there.
+# Focused Backend Tests can satisfy the PR aggregate but cannot replace
+# Backend Integration Tests when verifying an identical tree on push.
 #
 # MERGE QUEUE: after a queue merge the pushed commit is the merge group's
 # head, which is not H and whose parent H usually does not contain, so
