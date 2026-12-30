@@ -2771,7 +2771,7 @@ jobs:
     name: 🐹 Scanner Adapter (Go)
     needs: changes
     if: ${{ needs.changes.outputs.scanner_adapter != 'false' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
