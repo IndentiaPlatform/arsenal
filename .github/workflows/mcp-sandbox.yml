@@ -49,8 +49,8 @@ jobs:
   sandboxed-probe:
     name: 🧪 MCP sandboxed probe (gVisor)
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # A cold build of the backend crate's dependency graph plus the bin.
-    timeout-minutes: 45
+    # Leave time for the isolation checks after the cold build on a shared runner.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 75 || 45 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_NET_RETRY: "10"
