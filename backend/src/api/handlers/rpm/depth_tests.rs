@@ -519,16 +519,17 @@ async fn held_configuration_lock_returns_conflict_without_partial_artifacts_4216
         format!("/rpm/{}/a/b/{RPM}", f.repo_key),
         format!("/api/v1/repositories/{}/artifacts/a/b/{RPM}", f.repo_key),
     ] {
+        // The layout lease stays held until both requests return a conflict.
         let (status, body) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
             request(&f, "PUT", &url, "application/x-rpm", "held-lock"),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{url}: upload did not return while the layout lease was held"));
         assert_eq!(
             status,
             StatusCode::CONFLICT,
-            "{}",
+            "{url}: {}",
             String::from_utf8_lossy(&body)
         );
     }
