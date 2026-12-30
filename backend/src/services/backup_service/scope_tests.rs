@@ -336,11 +336,13 @@ async fn an_exclude_only_filter_is_read_in_the_backup_snapshot_5884() {
     };
     let pool = a.pool.clone();
     let metadata = serde_json::json!({ "exclude_repository_ids": [a.repo_id] });
+    // A separate pool models a writer on another registry instance.
+    let writer = tdh::try_pool().await.expect("independent writer pool");
     let (mut snapshot, filter) = BackupService::open_export_snapshot(&pool, Some(&metadata))
         .await
         .expect("open the snapshot");
     let filter = filter.expect("an exclude-only filter");
-    let (late_id, _late_key, late_dir) = tdh::create_repo(&pool, "local", "generic").await;
+    let (late_id, _late_key, late_dir) = tdh::create_repo(&writer, "local", "generic").await;
 
     let mut in_snapshot: Vec<Uuid> = arsenal_store::query_scalar("SELECT id FROM repositories")
         .fetch_all(&mut *snapshot)
@@ -351,6 +353,12 @@ async fn an_exclude_only_filter_is_read_in_the_backup_snapshot_5884() {
     let mut filter_sorted = filter.clone();
     filter_sorted.sort();
     snapshot.rollback().await.expect("close the snapshot");
+    let committed: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE id = $1")
+        .bind(late_id)
+        .fetch_one(&pool)
+        .await
+        .expect("writer committed to the same registry");
+    assert_eq!(committed, late_id);
     assert!(!filter.contains(&a.repo_id), "the excluded repository");
     assert!(!filter.contains(&late_id), "created after the snapshot");
     assert_eq!(

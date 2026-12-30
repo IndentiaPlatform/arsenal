@@ -4338,7 +4338,11 @@ mod tests {
     #[test]
     fn ci_accounts_have_mappings() {
         let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
-        for required in ["ci_oidc", "service_account_id"] {
+        for required in [
+            "ci_oidc_identity_mappings_provider_id_fkey",
+            "idx_users_external_id ON users (auth_provider, external_id)",
+            "is_service_account",
+        ] {
             assert!(ddl.contains(required), "missing {required}");
         }
     }

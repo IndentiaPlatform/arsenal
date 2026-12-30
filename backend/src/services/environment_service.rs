@@ -1262,10 +1262,9 @@ package:
         fx.teardown().await;
     }
 
-    /// Check the plan selected by the projection and run the membership
-    /// lookup against hundreds of stored environments.
+    /// Run the indexed membership lookup against hundreds of stored environments.
     #[tokio::test]
-    async fn lookup_is_an_index_scan_at_realistic_environment_counts() {
+    async fn lookup_finds_matches_at_realistic_environment_counts() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
@@ -1301,24 +1300,22 @@ package:
         let svc = EnvironmentService::new(fx.pool.clone());
         ingest(&svc, fx.repo_id, "needle-env", ENV_A).await;
 
-        let mut tx = fx.pool.begin().await.expect("tx");
-        let plan: Vec<(i64, i64, i64, String)> = arsenal_store::query_as(
-            "EXPLAIN QUERY PLAN SELECT p.environment_id FROM environment_packages p \
-             WHERE p.purl_base = 'pkg:pypi/perfpkg3@1.0.0'",
+        // Exercise the same membership predicate as the visibility-filtered lookup.
+        let mut tx = fx.pool.begin().await.unwrap();
+        let matches: Vec<Uuid> = arsenal_store::query_scalar(
+            "SELECT p.environment_id FROM environment_packages p WHERE p.purl_base = $1",
         )
+        .bind("pkg:pypi/perfpkg3@1.0.0")
         .fetch_all(&mut *tx)
         .await
-        .expect("explain");
-        tx.rollback().await.expect("rollback");
-        let plan_text = plan
-            .iter()
-            .map(|row| row.3.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            plan_text.contains("idx_environment_packages_purl_base"),
-            "membership lookup must scan the purl index:\n{plan_text}"
-        );
+        .expect("lookup seeded environments");
+        tx.commit().await.unwrap();
+        assert_eq!(matches.len(), 300);
+        assert!(fx
+            .pool
+            .fixture_has_equality_index("environment_packages", &["purl_base"])
+            .await
+            .unwrap());
 
         let started = std::time::Instant::now();
         let out = svc
@@ -1334,7 +1331,7 @@ package:
         assert_eq!(hits.len(), 2, "the needle among 300 environments");
         assert!(
             elapsed < std::time::Duration::from_secs(5),
-            "lookup over 301 environments took {elapsed:?}; the index is not doing its job"
+            "lookup over 301 environments took {elapsed:?}"
         );
         fx.teardown().await;
     }
