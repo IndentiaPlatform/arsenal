@@ -241,10 +241,9 @@ jobs:
         run: |
           set -eu
           # A stand-in forwarder that records connections: the guest's npx
-          # reaches it under the AK hostname, fails TLS and exits, so the
-          # outcome is needs_config. What is checked is the engine commands
-          # the worker ran (create, connect --alias, run, then cleanup),
-          # against the real Docker CLI.
+          # reaches it under the AK hostname and fails TLS. npm may exit or
+          # keep retrying until the worker stops it. Check the connection and
+          # cleanup against the real Docker daemon in either case.
           docker network create ak-mcp-sandbox-egress-ci
           docker run -d --name ak-gateway --network=ak-mcp-sandbox-egress-ci \
             --sysctl net.ipv4.ip_forward=0 \
@@ -253,8 +252,8 @@ jobs:
             > "$RUNNER_TEMP/npm-job.json"
           ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/npm-job.json" > "$RUNNER_TEMP/npm.json" || true
           cat "$RUNNER_TEMP/npm.json"
-          jq -e '.outcome == "needs_config"' "$RUNNER_TEMP/npm.json"
           docker logs ak-gateway 2>&1 | grep -q '^connection$'
+          jq -e '.outcome == "needs_config" or .outcome == "timeout"' "$RUNNER_TEMP/npm.json"
           sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
           test "$(docker inspect ak-gateway --format '{{len .NetworkSettings.Networks}}')" = 1
           docker rm -f ak-gateway
