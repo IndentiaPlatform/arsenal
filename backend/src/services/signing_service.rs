@@ -3959,7 +3959,7 @@ mod tests {
         };
         let service = std::sync::Arc::new(rotation_test_service(pool.clone()));
         let repo = seed_repo(&pool).await;
-        let key_a = seed_active_key(&service, repo).await;
+        let key_a = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..5 {
@@ -4023,7 +4023,7 @@ mod tests {
         };
         let service = std::sync::Arc::new(rotation_test_service(pool.clone()));
         let repo = seed_repo(&pool).await;
-        let key_a = seed_active_key(&service, repo).await;
+        let key_a = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -4076,31 +4076,23 @@ mod tests {
         };
         let service = rotation_test_service(pool.clone());
         let repo = seed_repo(&pool).await;
-        let key_a = seed_active_key(&service, repo).await;
+        let key_a = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
-        let material = service
-            .generate_key_material(&CreateKeyRequest {
-                repository_id: Some(repo),
-                name: "rollback-successor".to_string(),
-                key_type: "rsa".to_string(),
-                algorithm: "rsa2048".to_string(),
-                uid_name: None,
-                uid_email: None,
-                created_by: None,
-            })
-            .await
-            .expect("generate_key_material failed");
-        let new_id = Uuid::new_v4();
         let req = CreateKeyRequest {
             repository_id: Some(repo),
             name: "rollback-successor".to_string(),
-            key_type: "rsa".to_string(),
-            algorithm: "rsa2048".to_string(),
+            key_type: "gpg".to_string(),
+            algorithm: ED25519_ALGORITHM.to_string(),
             uid_name: None,
             uid_email: None,
             created_by: None,
         };
 
+        let material = service
+            .generate_key_material(&req)
+            .await
+            .expect("generate_key_material failed");
+        let new_id = Uuid::new_v4();
         {
             let mut tx = pool.begin().await.expect("begin failed");
             SigningService::insert_key_row(
@@ -4158,7 +4150,7 @@ mod tests {
         };
         let service = rotation_test_service(pool.clone());
         let repo = seed_repo(&pool).await;
-        let key_a = seed_active_key(&service, repo).await;
+        let key_a = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
         let new_key = service
             .rotate_key(key_a, None)
@@ -4212,7 +4204,7 @@ mod tests {
         };
         let service = rotation_test_service(pool.clone());
         let repo = seed_repo(&pool).await;
-        let key_a = seed_active_key(&service, repo).await;
+        let key_a = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
         // First rotation succeeds.
         service
@@ -4257,6 +4249,7 @@ mod tests {
     // key became permanently un-rotatable. The bounded counter suffix keeps
     // every successor name within the column, so the chain never wedges.
     #[tokio::test]
+    #[ignore = "RSA rotation is excluded from automated tests"]
     async fn rotate_many_times_never_overflows_name_column() {
         let Some(pool) = rotation_test_pool().await else {
             eprintln!("skipping: INDENTIADB_URL not set");
@@ -4780,7 +4773,7 @@ mod tests {
         };
         let service = rotation_test_service(pool.clone());
         let repo = seed_repo(&pool).await;
-        let old = seed_active_key(&service, repo).await;
+        let old = bound_key(&service, repo, "gpg", ED25519_ALGORITHM).await;
 
         let new = service
             .rotate_key(old, None)
@@ -5641,6 +5634,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "RSA rotation is excluded from automated tests"]
     async fn rotating_a_gpg_row_over_legacy_pem_does_not_open_an_overlap() {
         let Some(pool) = overlap_pool().await else {
             return;

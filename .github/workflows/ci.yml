@@ -709,6 +709,17 @@ jobs:
       - name: Enforce the IndentiaDB dependency boundary
         run: bash scripts/indentiadb/check-dependencies.sh
 
+      # These source scans use only std. Optimize them without rebuilding the backend.
+      - name: Check artifact streaming invariants
+        working-directory: backend/tests
+        run: |
+          CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/backend" rustc --edition 2021 --test streaming_invariant.rs \
+            -C opt-level=2 -o "$RUNNER_TEMP/streaming-invariant"
+          tests=$("$RUNNER_TEMP/streaming-invariant" --list)
+          grep -q '^streaming_invariant_exempt_sites_match_allowlist: test$' <<< "$tests"
+          grep -q '^streaming_invariant_no_new_buffered_blob_upload_routes: test$' <<< "$tests"
+          "$RUNNER_TEMP/streaming-invariant"
+
       # Unit-test shard gates. Errors: a test outside any test module (it
       # would run in every leg), a gate naming a shard that does not exist
       # (it would never run), and the shard list disagreeing across
@@ -1419,7 +1430,6 @@ jobs:
               --test finding_acknowledgement_tests \
               --test security_tests \
               --test security_regression_tests \
-              --test streaming_invariant \
               --test pypi_filename_parse \
               --test pypi_name_normalization \
               --test pypi_path_parse \
@@ -1452,8 +1462,6 @@ jobs:
       #   * security_regression_tests (8 of 12) — GHSA regression pins; its 4
       #     #[ignore]d DB cases run in the Tier 2 step, which also names this
       #     target.
-      #   * streaming_invariant (2) — the #1608 full-body-buffering ratchet
-      #     (#3607: it had drifted stale because it never ran; reconciled).
       #   * pypi_filename_parse / pypi_name_normalization / pypi_path_parse /
       #     pypi_version_conformance (24) — PyPI conformance-corpus checks.
       #   * scan_dedup_short_circuit_tests (1 of 8) — the pure helper check;
@@ -1481,7 +1489,6 @@ jobs:
             --test finding_acknowledgement_tests \
             --test security_tests \
             --test security_regression_tests \
-            --test streaming_invariant \
             --test pypi_filename_parse \
             --test pypi_name_normalization \
             --test pypi_path_parse \
@@ -1512,8 +1519,7 @@ jobs:
           extra=()
           if [[ "$TEST_INPUTS" != false ]]; then
             extra=(--test finding_acknowledgement_tests --test mcp_registry_proxy_tests
-              --test generic_put_format_parity_tests --test rpm_generic_upload_metadata_tests
-              --test grouped_listing_keyset_tests)
+              --test rpm_generic_upload_metadata_tests)
           fi
           rm -f target/nextest/ci-isolated/junit.xml
           trap 'mkdir -p junit && cp target/nextest/ci-isolated/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
@@ -1521,6 +1527,7 @@ jobs:
             --run-ignored ignored-only --test security_regression_tests --test users_password_routing_tests \
             --test compat_security_tests --test compat_formats_security_tests \
             --test ci_oidc_exchange_e2e_tests --test api_token_cache_flush_tests \
+            --test generic_put_format_parity_tests \
             --test oci_chunked_upload_cross_repo_tests --test virtual_docker_grouped_listing_test \
             --test sso_oidc_login_callback_e2e_tests --test admin_middleware_fresh_user_tests "${extra[@]}"
 

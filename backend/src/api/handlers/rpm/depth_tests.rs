@@ -39,14 +39,14 @@ async fn request(
 /// Mint a GPG signing key and attach it to the fixture repo for metadata
 /// signing. Local to this module so it does not depend on `rpm::tests`,
 /// which is compiled in a different test shard.
-async fn attach_signing_key(f: &tdh::Fixture) {
+async fn attach_signing_key(f: &tdh::Fixture, algorithm: &str) {
     let svc = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret);
     let key = svc
         .create_key(crate::services::signing_service::CreateKeyRequest {
             repository_id: Some(f.repo_id),
             name: format!("rpm-sign-{}", f.repo_key),
             key_type: "gpg".to_string(),
-            algorithm: "rsa2048".to_string(),
+            algorithm: algorithm.to_string(),
             uid_name: Some("AK RPM".to_string()),
             uid_email: Some("rpm@example.com".to_string()),
             created_by: None,
@@ -407,7 +407,7 @@ async fn each_root_signature_verifies_only_its_own_cached_manifest_4216() {
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    attach_signing_key(&f).await;
+    attach_signing_key(&f, "rsa2048").await;
     upload(&f, &format!("a/{RPM}"), "a").await;
     upload(&f, &format!("b/{RPM}"), "b").await;
     let base = format!("/rpm/{}", f.repo_key);
@@ -1045,7 +1045,7 @@ async fn rotation_dual_signs_repomd_and_serves_both_keys_1329() {
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    attach_signing_key(&f).await;
+    attach_signing_key(&f, crate::services::signing_service::ED25519_ALGORITHM).await;
     upload(&f, &format!("a/{RPM}"), "rotate").await;
     let svc = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret);
     let old = svc

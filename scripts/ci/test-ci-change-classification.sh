@@ -94,6 +94,14 @@ rust_if = wf['jobs']['check-rust']['if']
 assert wf['jobs']['test-backend-integration']['if'] == rust_if
 for job in ('windows-cross-check', 'test-backend-unit-shard'):
     assert wf['jobs'][job]['if'] == rust_if.replace(' }}', " && needs.changes.outputs.focused != 'true' }}")
+steps = wf['jobs']['test-backend-integration']['steps']
+focused = next(step['run'] for step in steps if 'Run authentication,' in step.get('name', ''))
+assert '--test grouped_listing_keyset_tests' not in focused
+assert all('--test ' + target in focused for target in (
+    'compat_security_tests', 'compat_formats_security_tests', 'generic_put_format_parity_tests',
+    'oci_chunked_upload_cross_repo_tests', 'ci_oidc_exchange_e2e_tests'))
+assert any('--test grouped_listing_keyset_tests' in step.get('run', '') and
+           '--run-ignored ignored-only' in step['run'] for step in steps)
 assert 'schedule' in on and 'workflow_call' in on
 release = yaml.safe_load(open(Path(sys.argv[1]).with_name('release.yml')))['jobs']
 assert release['full-ci']['uses'] == './.github/workflows/ci.yml'

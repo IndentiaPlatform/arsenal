@@ -1772,8 +1772,8 @@ mod tests {
         let payload = CreateKeyPayload {
             repository_id: Some(repo_id),
             name: format!("k4710-{}", &Uuid::new_v4().to_string()[..8]),
-            key_type: Some("rsa".to_string()),
-            algorithm: Some("rsa2048".to_string()),
+            key_type: Some("gpg".to_string()),
+            algorithm: Some(crate::services::signing_service::ED25519_ALGORITHM.to_string()),
             uid_name: None,
             uid_email: None,
         };

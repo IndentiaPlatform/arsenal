@@ -8755,6 +8755,7 @@ mod tests {
             return;
         };
 
+        let app = fx.router_with_auth(super::router());
         let mut failures: Vec<String> = Vec::new();
 
         for (canonical, spellings) in valid_name_groups() {
@@ -8772,9 +8773,8 @@ mod tests {
                 "pep508 positive control",
                 ">=3.8",
             );
-            let app = fx.router_with_auth(super::router());
             let (upload_status, upload_body) = tdh::send(
-                app,
+                app.clone(),
                 tdh::post(format!("/{}/", fx.repo_key), &content_type, body),
             )
             .await;
@@ -8788,8 +8788,7 @@ mod tests {
 
             for spelling in &spellings {
                 let uri = format!("/{}/simple/{spelling}/", fx.repo_key);
-                let app = fx.router_with_auth(super::router());
-                let (status, body) = tdh::send(app, tdh::get(uri.clone())).await;
+                let (status, body) = tdh::send(app.clone(), tdh::get(uri.clone())).await;
                 let body = String::from_utf8_lossy(&body).into_owned();
                 if status != StatusCode::OK {
                     failures.push(format!(
