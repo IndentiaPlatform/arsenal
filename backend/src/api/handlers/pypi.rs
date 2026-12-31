@@ -15539,9 +15539,18 @@ mod tests {
             cache_path,
         )
         .expect("metadata key");
-        // The simple index can commit before the wheel in the same cache.
-        let wheel_dir = tmp.join(&metadata_key);
-        tdh::wait_for_cache_commit(wheel_dir.parent().unwrap(), wheel_body.len() as u64).await;
+        // The sidecar can be visible on disk before the writer invalidates the
+        // cached miss. Wait for this wheel's writer, not the simple index.
+        crate::services::proxy_service::await_catalog_fill(
+            repo_id,
+            |path| path == cache_path,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        assert!(tdh::committed_cache_entry_exists(
+            tmp.join(&metadata_key).parent().unwrap(),
+            wheel_body.len() as u64,
+        ));
         let metadata = proxy
             .load_cache_metadata_pub(&metadata_key)
             .await
