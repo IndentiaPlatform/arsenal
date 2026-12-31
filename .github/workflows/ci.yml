@@ -49,14 +49,9 @@ on:
 permissions:
   contents: read
 
-# Concurrency: keyed by `event_name` + `ref` so push, pull_request,
-# merge_group and workflow_dispatch are isolated from each other.
-# `cancel-in-progress` is only true for push / pull_request; a manual run
-# (`workflow_dispatch`) is never cancelled by a subsequent push, and a
-# merge-group run has a ref of its own that the queue itself retires.
+# Keep one active run per event and ref so backend builds can finish.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
