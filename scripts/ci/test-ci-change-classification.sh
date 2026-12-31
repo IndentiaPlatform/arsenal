@@ -106,6 +106,12 @@ assert 'schedule' in on and 'workflow_call' in on
 release = yaml.safe_load(open(Path(sys.argv[1]).with_name('release.yml')))['jobs']
 assert release['full-ci']['uses'] == './.github/workflows/ci.yml'
 assert 'full-ci' in release['resolve-candidate-digest']['needs']
+# Compose down --remove-orphans must never tear down a parallel suite.
+scheduled = yaml.safe_load(open(Path(sys.argv[1]).with_name('scheduled-tests.yml')))['jobs']
+suites = [scheduled[name] for name in ('nightly-e2e', 'mesh-e2e', 'oci-storage-e2e')]
+assert len({job['env']['COMPOSE_PROJECT_NAME'] for job in suites}) == 3
+assert wf['jobs']['smoke-e2e']['concurrency'] == scheduled['nightly-e2e']['concurrency']
+assert scheduled['oci-storage-e2e']['strategy']['max-parallel'] == 1
 facts.append('ubuntu_latest=' + str('ubuntu-latest' in open(sys.argv[1]).read()).lower())
 # rust-cache entries saved under a PR or merge-group ref are never restored
 # by anyone else and push `main`'s own entries out of the 10 GiB quota.

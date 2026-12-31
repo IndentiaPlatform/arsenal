@@ -3353,6 +3353,10 @@ jobs:
 
   smoke-e2e:
     name: 🔥 Smoke E2E Tests
+    # The scheduled smoke job uses the same fixed container names.
+    concurrency: arsenal-e2e-smoke
+    env:
+      COMPOSE_PROJECT_NAME: arsenal-e2e-smoke
     # GitHub-hosted, like build-backend-image (see there). The stack is small
     # (IndentiaDB, the backend, three client containers and a proxy check),
     # and the image arrives as the backend-image artifact, so nothing here

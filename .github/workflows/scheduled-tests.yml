@@ -33,6 +33,10 @@ permissions:
 jobs:
   nightly-e2e:
     name: 🌙 Nightly E2E Tests
+    # Match CI's smoke lock. Other suites must not see these containers as orphans.
+    concurrency: arsenal-e2e-smoke
+    env:
+      COMPOSE_PROJECT_NAME: arsenal-e2e-smoke
     # Consumes the backend-image job's image instead of building its own
     # (#4723). Until then this job ran `docker compose up --build` in the
     # ak-e2e-runners pod's DinD daemon, which builds docker/Dockerfile.backend
@@ -403,6 +407,9 @@ jobs:
   # from peer-b. Nightly, not a release gate; promoting it is a separate call.
   mesh-e2e:
     name: Mesh replication E2E (two peers)
+    concurrency: arsenal-e2e-mesh
+    env:
+      COMPOSE_PROJECT_NAME: arsenal-e2e-mesh
     needs: backend-image
     if: ${{ !cancelled() && needs.backend-image.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "registry-e2e", "mesh-e2e"]'), inputs.job))) }}
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
@@ -467,6 +474,7 @@ jobs:
   # published on 127.0.0.1 (see docker-compose.oci-storage-e2e.yml).
   oci-storage-e2e:
     name: OCI push/pull E2E (${{ matrix.storage }})
+    concurrency: arsenal-e2e-oci
     needs: backend-image
     if: ${{ !cancelled() && needs.backend-image.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "registry-e2e", "oci-storage-e2e"]'), inputs.job))) }}
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
@@ -477,9 +485,12 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # Both variants bind the same loopback port on shared Docker hosts.
+      max-parallel: 1
       matrix:
         storage: [s3, filesystem]
     env:
+      COMPOSE_PROJECT_NAME: arsenal-e2e-oci
       COMPOSE_FILE: docker-compose.oci-storage-e2e.yml
       STORAGE_BACKEND: ${{ matrix.storage }}
     steps:
