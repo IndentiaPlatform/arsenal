@@ -128,7 +128,8 @@ services:
       test: ["CMD", "test", "-f", "/tmp/.setup-done"]
       interval: 2s
       timeout: 5s
-      retries: 30
+      # On shared runners repository setup can still be writing members after 60s.
+      retries: 75
     networks:
       - e2e-test-network
     profiles: ["pypi", "npm", "cargo", "maven", "go", "rpm", "deb", "helm", "conda", "docker", "smoke", "all", "proxy", "docker-proxy", "terraform-mirror", "terraform-modules", "redteam", "tag-replication", "curation", "cache-correctness"]
