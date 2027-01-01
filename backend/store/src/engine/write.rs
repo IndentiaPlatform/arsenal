@@ -721,6 +721,14 @@ impl Engine {
                     cols.len()
                 )));
             }
+            // The row trigger emits (repository, subdir, package, mark).
+            // Coalesce only within this statement, never across writers.
+            if t == "conda_shard_dirty"
+                && self.active.last().is_some_and(|rule| rule == "mark_conda")
+                && !self.conda_marks.insert(read::tuple_key(&data[..3])?)
+            {
+                continue;
+            }
             let mut b = if view.is_some() {
                 Binding::null(t, names.clone())
             } else {

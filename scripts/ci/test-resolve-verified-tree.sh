@@ -196,6 +196,10 @@ checks "$HEAD_A" '[
   {"name":"🧪 Backend Unit Tests","conclusion":"success","app_id":15368}]'
 expect "no integration check run on the head at all" false "'🧪 Backend Integration Tests' is none"
 
+baseline focused
+checks "$HEAD_A" "${GREEN_ALL/Backend Integration Tests/Focused Backend Tests}"
+expect "a focused PR does not certify the full suite" false "'🧪 Backend Integration Tests' is none"
+
 baseline redcomplete
 checks "$HEAD_A" '[
   {"name":"✅ CI Complete","conclusion":"failure","app_id":15368},

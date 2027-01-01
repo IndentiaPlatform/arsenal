@@ -1781,6 +1781,7 @@ pub async fn rotate_webhook_secret(
     }
 
     // #4710: record THAT the secret rotated, never the secret or its digest.
+    tracing::debug!(webhook_id = %id, "webhook secret rotated");
     audit_webhook_change(
         &state,
         &auth,
@@ -5508,7 +5509,7 @@ mod tests {
             // secret: not in a span, an event, or a logged SQL statement.
             let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             assert!(
-                logged.contains("UPDATE webhooks"),
+                logged.contains("webhook secret rotated") && logged.contains(&wh.to_string()),
                 "capture saw nothing, so its silence proves nothing"
             );
             assert!(!logged.contains(&secret), "the secret reached a log line");

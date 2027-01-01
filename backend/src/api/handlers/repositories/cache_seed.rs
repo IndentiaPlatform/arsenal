@@ -27,7 +27,7 @@ use arsenal_store::StorePool;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
@@ -826,21 +826,21 @@ async fn run(
 
     let ctx_ref = &ctx;
     let refusal = run_refusal.as_deref();
-    let mut settled = futures::stream::iter(pending)
-        .map(move |(position, path)| async move {
+    // Keep polling sibling fetches while recording an outcome. A paused
+    // fetch can hold the registry projection that record_item needs.
+    let concurrency = job.concurrency.clamp(1, MAX_CONCURRENCY) as usize;
+    futures::stream::iter(pending.into_iter().map(Ok))
+        .try_for_each_concurrent(concurrency, |(position, path)| async move {
             let outcome = match refusal {
                 Some(reason) => ItemOutcome::Refused(reason.to_string()),
                 None => seed_one(ctx_ref, &path).await,
             };
-            (position, outcome)
+            if lost.is_cancelled() || !record_item(&state.db, job, position, &outcome).await? {
+                return Err(Stop::LeaseLost);
+            }
+            Ok(())
         })
-        .buffer_unordered(job.concurrency.clamp(1, MAX_CONCURRENCY) as usize);
-    while let Some((position, outcome)) = settled.next().await {
-        if lost.is_cancelled() || !record_item(&state.db, job, position, &outcome).await? {
-            return Err(Stop::LeaseLost);
-        }
-    }
-    drop(settled);
+        .await?;
 
     let finished = arsenal_store::query(
         "UPDATE proxy_cache_seed_jobs SET status = 'completed', finished_at = NOW(), \

@@ -53,6 +53,7 @@ pub fn client_routes(state: &SharedState, native: &Native) -> Router<SharedState
     api::routes(state, native)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

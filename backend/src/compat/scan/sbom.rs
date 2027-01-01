@@ -603,5 +603,6 @@ pub fn spdx_xlsx(sbom: &Sbom) -> std::io::Result<Vec<u8>> {
     Ok(zip.finish().map_err(std::io::Error::other)?.into_inner())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

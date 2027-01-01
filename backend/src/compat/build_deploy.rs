@@ -202,6 +202,7 @@ async fn may_deploy(state: &SharedState, user: &AuthExtension, repo: &str) -> Ap
     Ok(())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

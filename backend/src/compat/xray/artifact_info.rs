@@ -206,6 +206,7 @@ async fn cancel_repository_index(
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

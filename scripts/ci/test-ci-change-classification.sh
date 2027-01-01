@@ -23,8 +23,8 @@
 #   workflow covered by the Workflow Contract Tests job. Last, CI Complete's
 #   own step and the "Backend
 #   Unit Tests" aggregate's step are run against job results: a gate-skipped
-#   Rust job passes there only when the gate said so, an integration job
-#   skipped by its path filter passes only when that filter was off, and the
+#   Rust job passes there only when the gate said so, the selected integration
+#   suite must succeed on both paths, and the
 #   Security Audit is advisory in a merge group exactly as on a PR. A few
 #   structural assertions pin the merge-path layout (hosted Rust jobs, the
 #   merge_group trigger, the advisory image jobs outside CI Complete).
@@ -47,6 +47,7 @@ fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; fails=$((fails + 1)); }
 # --- extract the step and the Rust jobs' script references ------------------
 python3 - "$WORKFLOW" "$WORK" <<'PY' || { echo "INFRA: could not extract the changes step from $WORKFLOW" >&2; exit 2; }
 import re, sys, yaml
+from pathlib import Path
 wf = yaml.safe_load(open(sys.argv[1]))
 work = sys.argv[2]
 steps = [s for s in wf['jobs']['changes']['steps'] if s.get('id') == 'filter']
@@ -78,24 +79,39 @@ tu = [s for s in wf['jobs']['test-backend-unit']['steps'] if 'run' in s]
 if len(tu) != 1:
     sys.exit('expected exactly one run step in jobs.test-backend-unit')
 open(f'{work}/unit.sh', 'w').write(tu[0]['run'])
-wanted = str(tu[0].get('env', {}).get('INTEGRATION_WANTED', ''))
-integ_if = str(wf['jobs']['test-backend-integration'].get('if', ''))
-m = re.fullmatch(r'\$\{\{\s*(.*?)\s*\}\}', wanted.strip())
-wanted_expr = m.group(1) if m else ''
-open(f'{work}/wanted.txt', 'w').write(wanted_expr + '\n')
-open(f'{work}/integ_if.txt', 'w').write(integ_if + '\n')
 # Structure of the merge path, one fact per line for the shell to assert.
 on = wf.get('on', wf.get(True, {}))
 facts = []
 facts.append('trigger_merge_group=' + str('merge_group' in (on or {})).lower())
-for j in ('check-rust', 'windows-cross-check', 'test-backend-integration', 'test-backend-unit', 'ci-complete'):
+for j in ('check-rust', 'windows-cross-check', 'test-backend-integration',
+          'test-backend-unit', 'ci-complete', 'changes', 'shell-tests',
+          'version-pin-bump', 'go-floor-agreement', 'scanner-adapter-go'):
     facts.append(f'runs_on_{j}=' + str(wf['jobs'][j].get('runs-on')))
 cc_needs = wf['jobs']['ci-complete'].get('needs', [])
 for j in ('smoke-e2e', 'build-backend-image', 'build-openscap-image', 'windows-cross-check'):
     facts.append(f'cc_needs_{j}=' + str(j in cc_needs).lower())
-# The Windows cross-check (#6022) must run exactly when Check Rust does.
-facts.append('windows_if_matches_check_rust=' + str(
-    str(wf['jobs']['windows-cross-check'].get('if')) == str(wf['jobs']['check-rust'].get('if'))).lower())
+rust_if = wf['jobs']['check-rust']['if']
+assert wf['jobs']['test-backend-integration']['if'] == rust_if
+for job in ('windows-cross-check', 'test-backend-unit-shard'):
+    assert wf['jobs'][job]['if'] == rust_if.replace(' }}', " && needs.changes.outputs.focused != 'true' }}")
+steps = wf['jobs']['test-backend-integration']['steps']
+focused = next(step['run'] for step in steps if 'Run authentication,' in step.get('name', ''))
+assert '--test grouped_listing_keyset_tests' not in focused
+assert all('--test ' + target in focused for target in (
+    'compat_security_tests', 'compat_formats_security_tests', 'generic_put_format_parity_tests',
+    'oci_chunked_upload_cross_repo_tests', 'ci_oidc_exchange_e2e_tests'))
+assert any('--test grouped_listing_keyset_tests' in step.get('run', '') and
+           '--run-ignored ignored-only' in step['run'] for step in steps)
+assert 'schedule' in on and 'workflow_call' in on
+release = yaml.safe_load(open(Path(sys.argv[1]).with_name('release.yml')))['jobs']
+assert release['full-ci']['uses'] == './.github/workflows/ci.yml'
+assert 'full-ci' in release['resolve-candidate-digest']['needs']
+# Compose down --remove-orphans must never tear down a parallel suite.
+scheduled = yaml.safe_load(open(Path(sys.argv[1]).with_name('scheduled-tests.yml')))['jobs']
+suites = [scheduled[name] for name in ('nightly-e2e', 'mesh-e2e', 'oci-storage-e2e')]
+assert len({job['env']['COMPOSE_PROJECT_NAME'] for job in suites}) == 3
+assert wf['jobs']['smoke-e2e']['concurrency'] == scheduled['nightly-e2e']['concurrency']
+assert scheduled['oci-storage-e2e']['strategy']['max-parallel'] == 1
 facts.append('ubuntu_latest=' + str('ubuntu-latest' in open(sys.argv[1]).read()).lower())
 # rust-cache entries saved under a PR or merge-group ref are never restored
 # by anyone else and push `main`'s own entries out of the 10 GiB quota.
@@ -211,7 +227,7 @@ run_filter() {
   : > "$WORK/out"
   ( cd "${RUN_DIR:-$WORK}" && PATH="$STUB:$PATH" GITHUB_OUTPUT="$WORK/out" \
       GITHUB_REPOSITORY=artifact-keeper/artifact-keeper GH_TOKEN=x \
-      EVENT_NAME="$event" PR_NUMBER=1 PUSH_SHA=5555555555555555555555555555555555555555 \
+      EVENT_NAME="$event" BASE_REF="${BASE_REF-main}" PR_NUMBER=1 PUSH_SHA=5555555555555555555555555555555555555555 \
       PUSH_BRANCH=main FAKE_FILES="$files" FAKE_GH_FAIL="${FAKE_GH_FAIL-0}" \
       PR_LABELS="${PR_LABELS-}" FAKE_LABELS="${FAKE_LABELS-}" FAKE_LABELS_FAIL="${FAKE_LABELS_FAIL-0}" \
       FAKE_COMPARE_FAIL="${FAKE_COMPARE_FAIL-0}" \
@@ -303,7 +319,11 @@ expect_kv() {
 }
 
 echo "ci.yml changes gate: the integration job's inputs (tests) and labels"
-expect_kv "backend/src only: integration not needed"   "tests=false rust=true"  pull_request backend/src/main.rs
+expect_kv "nightly always runs all suites" "focused= rust=true" schedule
+BASE_REF=release/v1 expect_kv "release PR runs all suites" "focused= rust=true" pull_request backend/src/lib.rs
+FAKE_GH_FAIL=1 expect_kv "no diff forces full suites" "focused= rust=true" pull_request whatever
+FAKE_LABELS=ci:full expect_kv "full label runs all suites" "focused= rust=true" pull_request backend/src/lib.rs
+expect_kv "backend/src runs focused suites" "focused=true tests=false rust=true"  pull_request backend/src/main.rs
 expect_kv "a backend/tests change"                     "tests=true"              pull_request backend/tests/age_gate_tests.rs
 expect_kv "the registry schema"                       "tests=true backend=true" pull_request backend/store/src/schema.sql
 expect_kv "the registry derive crate"                 "tests=true backend=true" pull_request backend/store-derive/src/lib.rs
@@ -488,6 +508,9 @@ complete() {
   if [ "$rc" = "$want" ]; then pass "$label"; else fail "$label: CI Complete exited $rc, want $want"; sed 's/^/        /' "$WORK/summary" >&2; fi
   : > "$WORK/summary"
 }
+complete "focused PR accepts planned skips" 0 pull_request true true true FOCUSED=true RESULT_WINDOWS_CHECK=skipped RESULT_UNIT_SHARDS=skipped RESULT_COVERAGE=skipped
+complete "focused PR fails on red aggregate" 1 pull_request true true true FOCUSED=true RESULT_WINDOWS_CHECK=skipped RESULT_UNIT=failure
+complete "push cannot opt out of Windows" 1 push true true true FOCUSED=true RESULT_WINDOWS_CHECK=skipped
 SKIP_RUST=(RESULT_CHECK_RUST=skipped RESULT_WINDOWS_CHECK=skipped RESULT_UNIT=skipped RESULT_COVERAGE=skipped)
 complete "CI-only PR: skipped Rust jobs pass"                       0 pull_request true false false "${SKIP_RUST[@]}"
 complete "Rust inputs changed: a skipped Check Rust fails"          1 pull_request true false true  "${SKIP_RUST[@]}"
@@ -622,36 +645,23 @@ else
   pass "CI Complete reads no image-job result"
 fi
 
-echo "ci.yml Backend Unit Tests: the integration job may skip only by design"
-# unit <label> <want rc> <shards> <integration> <wanted>
+echo "ci.yml Backend Unit Tests: both paths require integration tests"
+# unit <label> <want rc> <shards> <integration> <focused>
 unit() {
   local label="$1" want="$2" rc=0
-  ( RESULT_SHARDS="$3" RESULT_INTEGRATION="$4" INTEGRATION_WANTED="$5" \
+  ( RESULT_SHARDS="$3" RESULT_INTEGRATION="$4" FOCUSED="$5" \
       bash --noprofile --norc -eo pipefail "$WORK/unit.sh" >"$WORK/log" 2>&1 ) || rc=$?
   if [ "$rc" = "$want" ]; then pass "$label"; else fail "$label: exited $rc, want $want"; sed 's/^/        /' "$WORK/log" >&2; fi
 }
-unit "PR without test changes: integration skipped by design -> passes" 0 success skipped false
-unit "integration wanted but skipped -> fails"                          1 success skipped true
-unit "wanted unknown (gate died) and skipped -> fails"                  1 success skipped ""
-unit "integration green"                                                0 success success true
-unit "integration red"                                                  1 success failure true
-unit "integration cancelled though not wanted -> fails"                 1 success cancelled false
-unit "a failing unit shard -> fails"                                    1 failure success true
-unit "a failing unit shard with integration skipped by design -> fails" 1 failure skipped false
-unit "a skipped shard -> fails"                                         1 skipped skipped false
-# INTEGRATION_WANTED must be the integration job's own condition, verbatim:
-# if the two drift, a skip could pass that the job did not intend.
-wanted="$(cat "$WORK/wanted.txt")"
-if [ -n "$wanted" ] && grep -qF "&& (${wanted}) }}" "$WORK/integ_if.txt"; then
-  pass "INTEGRATION_WANTED is the integration job's own condition"
-else
-  fail "INTEGRATION_WANTED [$wanted] is not the trailing clause of the integration job's if: $(cat "$WORK/integ_if.txt")"
-fi
-case "$wanted" in
-  *"github.event_name == 'merge_group'"*"needs.changes.outputs.tests != 'false'"*"needs.changes.outputs.ci_full == 'true'"*)
-    pass "the integration condition covers merge_group, the tests filter (fail-open) and ci:full" ;;
-  *) fail "the integration condition lost a clause: $wanted" ;;
-esac
+unit "focused tests passed" 0 skipped success true
+unit "focused tests missing" 1 skipped skipped true
+unit "focused tests cancelled" 1 skipped cancelled true
+unit "focused tests failed" 1 skipped failure true
+unit "unexpected failed shard" 1 failure success true
+unit "full suites passed" 0 success success false
+unit "full tests require integration" 1 success skipped false
+unit "failed unit shard" 1 failure success false
+unit "missing classification cannot skip shards" 1 skipped success ""
 
 echo "ci.yml merge path: layout"
 fact() { sed -n "s/^$1=//p" "$WORK/facts.txt"; }
@@ -659,7 +669,10 @@ want_fact() {
   if [ "$(fact "$1")" = "$2" ]; then pass "$3"; else fail "$3: $1=$(fact "$1"), want $2"; fi
 }
 want_fact trigger_merge_group true "ci.yml triggers on merge_group (required checks must report in the queue)"
-for j in check-rust windows-cross-check test-backend-integration test-backend-unit ci-complete; do
+for j in changes shell-tests test-backend-unit ci-complete version-pin-bump go-floor-agreement scanner-adapter-go; do
+  want_fact "runs_on_$j" ubuntu-24.04 "$j runs independently of the self-hosted build pool"
+done
+for j in check-rust windows-cross-check test-backend-integration; do
   want_fact "runs_on_$j" "\${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}" \
     "$j runs on the LINUX_RUNNER self-hosted label, else pinned GitHub-hosted ubuntu-24.04"
 done
@@ -667,7 +680,6 @@ for j in smoke-e2e build-backend-image build-openscap-image; do
   want_fact "cc_needs_$j" false "CI Complete does not wait for advisory $j"
 done
 want_fact cc_needs_windows-cross-check true "CI Complete waits for the Windows cross-check (#6022)"
-want_fact windows_if_matches_check_rust true "the Windows cross-check's condition is Check Rust's, verbatim"
 want_fact ubuntu_latest false "no job floats on ubuntu-latest"
 want_fact cache_saves_off_main none "every rust-cache saves only outside pull requests and merge groups"
 # ci_test_surface reads every `--test <name>` in the workflow text, comments

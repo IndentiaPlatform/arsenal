@@ -1091,17 +1091,33 @@ pub async fn reap_leftovers(runner: &dyn SandboxRunner) -> Result<usize, String>
 /// run or exited non-zero. Whether it succeeded.
 async fn run_logged(cmd: &Cmd, what: &str) -> bool {
     let line = format!("{} {}", cmd.program, cmd.args.join(" "));
-    match run_cmd(cmd, CLEANUP_TIMEOUT).await {
-        Some(out) if out.status.success() => true,
-        Some(out) => {
-            let err = stderr_head(&out);
-            tracing::warn!(command = %line, status = %out.status, stderr = %err, "{what} failed");
-            false
-        }
-        None => {
+    let removes_container = cmd.args.first().is_some_and(|arg| arg == "rm");
+    let deadline = tokio::time::Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(out) = run_cmd(cmd, remaining).await else {
             tracing::warn!(command = %line, "{what} did not run");
-            false
+            return false;
+        };
+        if out.status.success() {
+            return true;
         }
+        let err = stderr_head(&out);
+        if removes_container && err.contains("No such container:") {
+            return true;
+        }
+        // Docker's --rm may already be removing the guest when explicit cleanup starts.
+        let retry = Duration::from_secs(1);
+        if removes_container
+            && err.contains(" is already in progress")
+            && err.contains("removal of container ")
+            && tokio::time::Instant::now() + retry < deadline
+        {
+            tokio::time::sleep(retry).await;
+            continue;
+        }
+        tracing::warn!(command = %line, status = %out.status, stderr = %err, "{what} failed");
+        return false;
     }
 }
 
@@ -2364,6 +2380,44 @@ mod tests {
         )];
         run_and_probe(&plan, 10, 1024).await;
         assert!(marker.exists(), "cleanup ran after an early exit");
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_docker_to_remove_the_guest_before_pruning() {
+        let dir = scratch();
+        let engine = dir.join("engine");
+        std::fs::write(
+            &engine,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  rm)
+    if [ -f removing ]; then
+      : > removed
+      echo 'Error response from daemon: No such container: guest' >&2
+    else
+      : > removing
+      echo 'Error response from daemon: removal of container guest is already in progress' >&2
+    fi
+    exit 1 ;;
+  rmi) [ -f removed ] && : > pruned ;;
+esac
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut plan = sh("exit 0");
+        let engine = engine.to_str().unwrap();
+        plan.cleanup = vec![
+            Cmd::new(engine, &["rm", "-f", "guest"]),
+            Cmd::new(engine, &["rmi", "image"]),
+        ];
+        run_and_probe(&plan, 10, 1024).await;
+        assert!(
+            dir.join("pruned").exists(),
+            "the image is pruned after guest removal"
+        );
     }
 
     /// Startup reaping lists this worker's guests by its owner label and

@@ -783,6 +783,7 @@ impl FormatHooks for SkillsHooks {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

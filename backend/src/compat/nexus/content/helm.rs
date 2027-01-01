@@ -212,6 +212,7 @@ async fn rewrite_index_response(response: Response) -> Response {
     Response::from_parts(parts, body)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

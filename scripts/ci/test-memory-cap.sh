@@ -144,21 +144,40 @@ def check(ok, msg):
         bad += 1
 
 unit = job("test-backend-unit-shard")
-build = step(unit, "Build instrumented test binaries")
-# A literal ceiling, or `${{ vars.LINUX_RUNNER && <self-hosted> || <hosted> }}`
-# when a self-hosted runner shares its cores between two Rust jobs.
+build = step(unit, "Build instrumented library tests")
+bins = step(unit, "Build instrumented binary tests")
+# Read the job or step deadline in hosted, self-hosted and router order.
 def step_timeouts(body):
+    m = re.search(
+        r"^ +timeout-minutes: \$\{\{ vars\.LINUX_RUNNER && "
+        r"\(matrix\.shard == 'router' && (\d+) \|\| (\d+)\) \|\| (\d+) \}\}$",
+        body, re.M,
+    )
+    if m:
+        router, self_hosted, hosted = map(int, m.groups())
+        return hosted, self_hosted, router
     m = re.search(r"^        timeout-minutes: (\d+)$", body, re.M)
     if m:
-        return int(m.group(1)), int(m.group(1))
+        return (int(m.group(1)),) * 3
     m = re.search(r"^        timeout-minutes: \$\{\{ vars\.LINUX_RUNNER && (\d+) \|\| (\d+) \}\}$", body, re.M)
-    return (int(m.group(2)), int(m.group(1))) if m else (None, None)
+    if m:
+        self_hosted, hosted = map(int, m.groups())
+        return hosted, self_hosted, self_hosted
+    return None, None, None
 
-hosted, self_hosted = step_timeouts(build)
-check(hosted is not None and hosted <= 30 and self_hosted <= 60,
-      "unit shards: the instrumented build step has its own timeout of at most 30 minutes (60 self-hosted)")
-check(build.count("scripts/ci/memory-cap.sh") >= 2,
-      "unit shards: the lib and bins instrumented builds run under memory-cap.sh")
+check(step_timeouts(build) == (30, 90, 90),
+      "unit shards: library builds get 30 minutes hosted and 90 self-hosted")
+check(step_timeouts(bins) == (15, 60, 60) and "if: matrix.shard == env.BIN_SHARD" in bins,
+      "unit shards: only the bin shard gets a separate 15/60 minute binary build")
+check(step_timeouts(unit.split("    steps:", 1)[0]) == (60, 130, 180),
+      "unit shards: total job deadlines leave time for tests and coverage")
+for target, body in (("lib", build), ("bins", bins)):
+    check("memory-cap.sh -- ./scripts/ci/run-measured-build.sh" in body
+          and 'source "$RUNNER_TEMP/unit-coverage.sh"' in body and f"--{target} --no-run" in body,
+          f"unit shards: {target} build is instrumented, measured and memory-capped")
+check('cargo llvm-cov show-env --sh > "$RUNNER_TEMP/unit-coverage.sh"' in build
+      and "cargo llvm-cov clean" in build and "cargo llvm-cov clean" not in bins,
+      "unit shards: the binary build reuses the library build's dependencies")
 check("Add swap" in unit and "memory-watch.sh start" in unit and "memory-watch.sh report" in unit,
       "unit shards: swap, and the memory sampler started and reported")
 

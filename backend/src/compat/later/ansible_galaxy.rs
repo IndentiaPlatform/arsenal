@@ -270,6 +270,7 @@ async fn fetch_archive(url: &str) -> Response {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

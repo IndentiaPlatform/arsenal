@@ -162,6 +162,7 @@ async fn drop_asset(db: &StorePool, repository_id: uuid::Uuid, path: &str) {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

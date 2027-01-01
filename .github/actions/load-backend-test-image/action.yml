@@ -1,0 +1,25 @@
+name: Load an Arsenal test image artifact
+description: Download and load the backend archive in a job-local directory.
+inputs:
+  artifact:
+    description: Name of the GitHub Actions artifact containing backend-image.tar.gz.
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: archive
+      shell: bash
+      run: printf 'directory=%s\n' "$(mktemp -d "$RUNNER_TEMP/arsenal-image.XXXXXX")" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ steps.archive.outputs.directory }}
+
+    - name: Load the backend archive
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.archive.outputs.directory }}/backend-image.tar.gz
+      run: |
+        gzip -t "$ARCHIVE"
+        docker image load --input "$ARCHIVE"

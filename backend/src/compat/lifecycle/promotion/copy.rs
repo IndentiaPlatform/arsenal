@@ -229,6 +229,7 @@ pub async fn copy(
     super::respond(do_copy(&state, &user, &name, &version, q.project.as_deref(), &body).await)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

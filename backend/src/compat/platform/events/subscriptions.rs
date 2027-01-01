@@ -359,6 +359,7 @@ fn validate_handler(n: usize, h: &Handler) -> Result<(), ArtifactoryError> {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

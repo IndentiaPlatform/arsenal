@@ -6406,11 +6406,14 @@ mod tests {
         let (state, fx, content, digest, _) =
             scan_state_5231(&pool, MockCveRescan::Vulnerable, |_| {}).await;
 
-        let mut blocker = pool.begin().await.expect("begin");
-        arsenal_store::query("LOCK TABLE proxy_scan_findings IN SHARE ROW EXCLUSIVE MODE")
-            .execute(&mut *blocker)
-            .await
-            .expect("lock");
+        let writes = pool.fixture_counter("observe_finding").await.unwrap();
+        pool.fixture_sql(&format!(
+            "CREATE TRIGGER slow_finding BEFORE INSERT ON proxy_scan_findings
+             WHEN NEW.checksum_sha256 = '{digest}'
+             BEGIN SELECT observe_finding(); SELECT fixture_pause(3000); END"
+        ))
+        .await
+        .unwrap();
 
         let pull = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -6428,7 +6431,6 @@ mod tests {
         .await;
         let permits =
             tokio::time::timeout(std::time::Duration::from_secs(2), hold_all_scan_permits()).await;
-        blocker.rollback().await.expect("rollback");
         assert_eq!(
             pull.ok().as_deref(),
             Some("403"),
@@ -6436,6 +6438,17 @@ mod tests {
         );
         assert!(permits.is_ok(), "the permit is released before the writes");
         drop(permits);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while writes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detail write started");
+        assert!(
+            pool.projection_in_use(),
+            "the detail write is still pending"
+        );
 
         let pss = ProxyScanService::new(pool.clone());
         let mut findings = 0;

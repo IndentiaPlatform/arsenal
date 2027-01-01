@@ -128,6 +128,7 @@ async fn supported_packages(_: CompatUser) -> (StatusCode, Json<Vec<&'static str
     (StatusCode::OK, Json(SUPPORTED_PACKAGE_TYPES.to_vec()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

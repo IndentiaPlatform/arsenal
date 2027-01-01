@@ -207,6 +207,7 @@ async fn status(Path(id): Path<u64>) -> Result<Json<Job>> {
     Manager::configured()?.get(id).await.map(Json)
 }
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod tests {
     use super::*;

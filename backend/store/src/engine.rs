@@ -283,6 +283,7 @@ pub(crate) struct Engine {
     args: Vec<Cell>,
     /// `= ANY($n)` member sets of the running statement, by placeholder.
     members: HashMap<String, Arc<eval::MemberSet>>,
+    conda_marks: BTreeSet<Vec<u8>>,
     ctes: HashMap<String, Relation>,
     keys: HashMap<String, KeyMaps>,
     eq_index: EqIndex,
@@ -301,6 +302,19 @@ pub(crate) struct Engine {
     fixtures: Vec<Arc<Rule>>,
 }
 impl Engine {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn has_equality_index(&self, table: &str, columns: &[&str]) -> bool {
+        self.eq_index.iter().any(|((name, positions), (_, index))| {
+            name == table
+                && index.is_some()
+                && columns.iter().all(|column| {
+                    positions
+                        .iter()
+                        .any(|&i| CAT.tables[table].fields[i] == *column)
+                })
+        })
+    }
+
     pub fn new(events: Events) -> Result<Self> {
         let mut functions = plan::Functions::default();
         plan::register(&mut functions, events.clone())?;
@@ -319,6 +333,7 @@ impl Engine {
             named: vec![],
             args: vec![],
             members: HashMap::new(),
+            conda_marks: BTreeSet::new(),
             ctes: HashMap::new(),
             keys: HashMap::new(),
             eq_index: HashMap::new(),
@@ -496,6 +511,7 @@ impl Engine {
         self.args.clear();
         self.members.clear();
         self.now = None;
+        self.conda_marks.clear();
         self.ctes.clear();
         self.active.clear();
         match result {

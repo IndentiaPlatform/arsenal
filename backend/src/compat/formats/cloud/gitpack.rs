@@ -295,6 +295,7 @@ pub fn zip_files(bytes: &[u8], root: &str, max: u64) -> Result<Vec<File>, String
     Ok(out)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

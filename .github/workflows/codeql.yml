@@ -8,10 +8,15 @@ on:
   schedule:
     - cron: '0 6 * * 1' # Weekly on Monday
 
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: Analyze
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # This scan reads workflow files and does not compile the backend.
+    runs-on: ubuntu-24.04
     permissions:
       security-events: write
       contents: read

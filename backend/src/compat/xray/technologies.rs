@@ -170,6 +170,7 @@ async fn entitlement(Path(feature_id): Path<String>) -> Json<Value> {
     Json(entitlement_doc(&feature_id))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -169,6 +169,7 @@ pub fn has_spec_index(repo_type: &str, format: &str) -> bool {
     repo_type == "virtual" && format == "cocoapods"
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

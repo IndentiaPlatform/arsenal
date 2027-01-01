@@ -80,6 +80,7 @@ async fn compute(state: &SharedState, user: &AuthExtension, body: &[u8]) -> ApiR
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

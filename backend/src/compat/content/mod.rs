@@ -1412,6 +1412,7 @@ fn error_message(body: &[u8]) -> Option<String> {
     (!text.is_empty() && text.len() <= 1024 && !text.starts_with('<')).then(|| text.to_string())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -392,6 +392,7 @@ async fn read_pubspec(state: &SharedState, c: &Candidate) -> Option<Value> {
     parse_pubspec(&body)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

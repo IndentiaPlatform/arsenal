@@ -138,6 +138,7 @@ pub async fn providers(state: &SharedState, base_url: &str) -> Result<Value, Art
     Ok(Value::Array(out))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -85,6 +85,7 @@ pub async fn platform_id(db: &StorePool) -> Result<String, AccessError> {
         .ok_or_else(|| internal("platform deployment id is not a UUID"))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

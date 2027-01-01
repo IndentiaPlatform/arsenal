@@ -317,6 +317,7 @@ pub async fn import(
     with_protocol((StatusCode::CREATED, Json(doc)).into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

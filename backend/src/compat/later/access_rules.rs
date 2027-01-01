@@ -78,6 +78,7 @@ pub fn auditor_may(method: &axum::http::Method, path: &str) -> Option<bool> {
     Some(method == axum::http::Method::GET || method == axum::http::Method::HEAD)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

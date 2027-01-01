@@ -267,6 +267,7 @@ pub fn read_refusal(repo: &FmtRepo, path: &str) -> Option<Response> {
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

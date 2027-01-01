@@ -159,6 +159,7 @@ pub fn db_error(e: arsenal_store::Error) -> XrayError {
     XrayError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

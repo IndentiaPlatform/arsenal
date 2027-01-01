@@ -72,6 +72,7 @@ pub fn description_not_editable(role: &str) -> String {
     format!("Role description conflict. role description is not editable; role: {role}")
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -269,6 +269,7 @@ async fn write(State(state): State<SharedState>, setting: Setting, body: Bytes) 
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

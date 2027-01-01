@@ -409,6 +409,7 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     regex::Regex::new(&re).is_ok_and(|r| r.is_match(path.trim_start_matches('/')))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

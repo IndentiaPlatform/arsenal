@@ -379,6 +379,7 @@ pub fn post_actions(policies: &[Policy]) -> Value {
     out
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

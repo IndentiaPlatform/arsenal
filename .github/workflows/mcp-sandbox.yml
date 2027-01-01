@@ -49,8 +49,8 @@ jobs:
   sandboxed-probe:
     name: 🧪 MCP sandboxed probe (gVisor)
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # A cold build of the backend crate's dependency graph plus the bin.
-    timeout-minutes: 45
+    # Leave time for the isolation checks after the cold build on a shared runner.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 75 || 45 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_NET_RETRY: "10"
@@ -166,7 +166,7 @@ jobs:
           echo "guest reported: $kernel; runner kernel: $(uname -sr)"
           test "$kernel" != "kernel: $(uname -sr)"
           # The guest container is removed after the run, not only its client.
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       # #5446 and #5448 end to end: the shipped binary, with the real runner
       # under gVisor, refuses an npm/PyPI source outside this AK instance and
@@ -192,7 +192,7 @@ jobs:
           fi
           cat "$RUNNER_TEMP/plain.json"
           jq -e '.outcome == "unsupported"' "$RUNNER_TEMP/plain.json"
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       - name: A plain runtime (runc) is not a sandbox runtime
         env:
@@ -205,7 +205,7 @@ jobs:
           fi
           cat "$RUNNER_TEMP/runc.json"
           jq -e '.outcome == "unsupported"' "$RUNNER_TEMP/runc.json"
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
 
       - name: An internal sandbox network has no way out
         run: |
@@ -241,10 +241,9 @@ jobs:
         run: |
           set -eu
           # A stand-in forwarder that records connections: the guest's npx
-          # reaches it under the AK hostname, fails TLS and exits, so the
-          # outcome is needs_config. What is checked is the engine commands
-          # the worker ran (create, connect --alias, run, then cleanup),
-          # against the real Docker CLI.
+          # reaches it under the AK hostname and fails TLS. npm may exit or
+          # keep retrying until the worker stops it. Check the connection and
+          # cleanup against the real Docker daemon in either case.
           docker network create ak-mcp-sandbox-egress-ci
           docker run -d --name ak-gateway --network=ak-mcp-sandbox-egress-ci \
             --sysctl net.ipv4.ip_forward=0 \
@@ -253,10 +252,9 @@ jobs:
             > "$RUNNER_TEMP/npm-job.json"
           ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/npm-job.json" > "$RUNNER_TEMP/npm.json" || true
           cat "$RUNNER_TEMP/npm.json"
-          jq -e '.outcome == "needs_config"' "$RUNNER_TEMP/npm.json"
           docker logs ak-gateway 2>&1 | grep -q '^connection$'
-          test -z "$(docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox)"
-          test -z "$(docker network ls -q --filter label=com.artifactkeeper.mcp-sandbox)"
+          jq -e '.outcome == "needs_config" or .outcome == "timeout"' "$RUNNER_TEMP/npm.json"
+          sh deploy/mcp-introspector/sandbox-check/wait-for-cleanup.sh
           test "$(docker inspect ak-gateway --format '{{len .NetworkSettings.Networks}}')" = 1
           docker rm -f ak-gateway
           docker network rm ak-mcp-sandbox-egress-ci

@@ -822,6 +822,7 @@ async fn with_package_reference(rest: &str, response: Response) -> Response {
     Response::from_parts(parts, Body::from(Value::Object(doc).to_string()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
 

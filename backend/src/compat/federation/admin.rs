@@ -577,6 +577,7 @@ async fn member_disable(
     member_toggle(state, user, repo_param(&q), body, false).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

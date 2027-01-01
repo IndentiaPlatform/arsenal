@@ -303,6 +303,7 @@ async fn usage_history(
     Ok(json::pretty(&history_body(&facts, today, metric, period)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

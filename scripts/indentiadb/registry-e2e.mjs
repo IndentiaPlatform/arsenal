@@ -31,7 +31,7 @@ if (withIndex && community) {
   process.exit(0);
 }
 const arsenal = resolve(process.env.ARSENAL_TEST_BIN || 'target/debug/arsenal');
-const work = await mkdtemp(join(tmpdir(), 'arsenal-store-'));
+const work = await mkdtemp(join(process.env.ARSENAL_TEST_STATE_DIR || tmpdir(), 'arsenal-store-'));
 const loopback = '127.0.0.1';
 async function port() {
   const socket = createServer().listen(0, loopback);
@@ -52,6 +52,8 @@ const token = 'igsvc_' + randomBytes(32).toString('hex');
 const password = 'Local7!' + key();
 const readerSecret = 'Reader9!' + key();
 const env = { HOME: work, TMPDIR: work, LANG: 'en_US.UTF-8', PATH: process.env.PATH };
+// Let Actions reap the isolated processes even if the harness is killed.
+env.RUNNER_TRACKING_ID = process.env.RUNNER_TRACKING_ID;
 const children = new Set();
 const filename = name => join(work, name);
 
@@ -59,6 +61,9 @@ async function start(bin, args, extra, name) {
   const fd = await open(filename(name + '.log'), 'a', 0o600);
   const c = spawn(bin, args, { cwd: work, env: { ...env, ...extra }, stdio: ['ignore',fd.fd,fd.fd] });
   try { await once(c,"spawn"); } finally { await fd.close(); }
+  return track(c);
+}
+function track(c) {
   children.add(c);
   c.once('exit', () => children.delete(c));
   return c;
@@ -70,13 +75,30 @@ async function stop(c) {
   const timer = setTimeout(() => c.kill('SIGKILL'), 10000);
   try { await exited; } finally { clearTimeout(timer); }
 }
-async function wait(c, probe) {
-  for (let i=0;i<200;i++) {
-    if (!children.has(c)) throw Error('Process exited with ' + c.exitCode);
-    try { if (await probe()) return; } catch {}
-    await delay(150);
+async function wait(c, service, probe) {
+  // Cold startup on a shared runner can outlast the old 30-second window.
+  const deadline = performance.now() + 90_000;
+  let last = 'no response';
+  while (true) {
+    if (!children.has(c)) throw Error(service + ' exited with ' + (c.exitCode ?? c.signalCode));
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    try {
+      last = await probe(AbortSignal.timeout(Math.min(2_000, remaining)));
+      if (last === null) return;
+    } catch (error) {
+      last = error.cause?.code ?? error.name;
+    }
+    await delay(Math.min(150, remaining));
   }
-  throw Error('Service did not become available');
+  throw Error(service + ' health check did not pass within 90 seconds (' + last + ')');
+}
+function health(url, headers) {
+  return async signal => {
+    const response = await fetch(url, {headers, signal});
+    await response.body?.cancel();
+    return response.status === 200 ? null : 'HTTP ' + response.status;
+  };
 }
 async function startEngine() {
   const searchArgs = withIndex ? ['--es-port', String(ports[2]), '--es-bind-address', loopback] : [];
@@ -84,7 +106,7 @@ async function startEngine() {
     ...(community ? {} : {SURREALDB_URL: 'surrealkv://'+filename('kv')}),
     IG_RDF_WAL_DIR:filename('wal'), RUST_LOG:'warn'
   }, 'engine');
-  await wait(db, async()=> (await fetch(ig+'/health',{headers:{authorization:'Bearer '+token}})).ok);
+  await wait(db, 'IndentiaDB', health(ig+'/health', {authorization:'Bearer '+token}));
   return db;
 }
 const appEnv = {
@@ -101,7 +123,7 @@ if (withIndex) Object.assign(appEnv, {
 });
 async function startApp(base=origin) {
   const app = await start(arsenal,[],{...appEnv,BIND_ADDRESS:new URL(base).host},'registry');
-  await wait(app,async()=> (await fetch(base+'/health')).status===200);
+  await wait(app, 'Arsenal', health(base+'/health'));
   return app;
 }
 let bearer;
@@ -132,11 +154,17 @@ const path='log4j-core/2.14.1/log4j-core-2.14.1.jar';
 const bytes=Buffer.from('isolated registry fixture '+randomUUID());
 async function waitForIndex(app, expected) {
   const index=searchOrigin+'/e2e-artifacts';
-  await wait(app,async()=>{
-    const refreshed=await fetch(index+'/_refresh',{method:'POST'});
-    if (!refreshed.ok) throw Error('Index refresh failed');
-    const count=await fetch(index+'/_count');
-    return count.ok && (await count.json()).count===expected;
+  await wait(app, 'Arsenal search index', async signal => {
+    const refreshed = await fetch(index+'/_refresh', {method:'POST', signal});
+    await refreshed.body?.cancel();
+    if (!refreshed.ok) return 'refresh HTTP ' + refreshed.status;
+    const response = await fetch(index+'/_count', {signal});
+    if (!response.ok) {
+      await response.body?.cancel();
+      return 'count HTTP ' + response.status;
+    }
+    const {count} = await response.json();
+    return count === expected ? null : 'expected ' + expected + ', got ' + count;
   });
 }
 async function verifyIndex(app) {
@@ -244,14 +272,24 @@ try {
   ].join('\n'));
   let db=await startEngine();
   if (command) {
-    const child=spawn(command[0],command.slice(1),{
+    const child=track(spawn(command[0],command.slice(1),{
       stdio:'inherit',
       env:{...process.env, INDENTIADB_URL:ig, ARSENAL_TENANT:tenant,
         INDENTIADB_TOKEN:token, JWT_SECRET:key(), AK_TESTS_REQUIRE_DB:'1'}
-    });
-    const [exit]=await once(child,'exit');
-    process.exitCode=exit ?? 1;
-    success=exit === 0;
+    }));
+    // Forward cancellation and let finally shut down the engine and remove its state.
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+      void stop(child);
+    };
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
+    const [exit] = await once(child, 'exit');
+    process.off('SIGINT', cancel);
+    process.off('SIGTERM', cancel);
+    process.exitCode = cancelled ? 1 : (exit ?? 1);
+    success = process.exitCode === 0;
   } else {
     const verifyImported=withImport ? await importFixture() : null;
     const graph=new IndentiaDB(appEnv);

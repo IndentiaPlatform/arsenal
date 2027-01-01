@@ -422,6 +422,7 @@ pub async fn check(
     validate(key, rclass, pkg, body, stored, &known).map_err(ArtifactoryError::bad_request)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -338,6 +338,7 @@ pub fn router(state: &SharedState) -> Router {
         .with_state(state.clone())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

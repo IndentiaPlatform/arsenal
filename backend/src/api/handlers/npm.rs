@@ -22956,21 +22956,20 @@ mod virtual_packument_member_authz_tests {
     /// #4240: members are consulted concurrently, and the merge still honours
     /// PRIORITY order, not completion order. Both remote members carry
     /// `1.0.0` with different tarballs; the priority-1 member answers LAST, so
-    /// a completion-order fold would let priority 2 win. The elapsed bound is
-    /// deliberately loose (serial is >= 2.5 s, concurrent ~1.5 s) so it cannot
-    /// flake on a loaded runner while still failing a serial walk.
+    /// a completion-order fold would let priority 2 win. Both requests must
+    /// arrive before either response is allowed through.
     #[tokio::test]
     async fn members_are_walked_concurrently_and_merged_in_priority_order_db() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
             return;
         };
         let package = "concurrent-walk-pkg";
-        let upstream = MockServer::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut upstream = axum::Router::new();
         let mut members = Vec::new();
-        for (priority, tag, delay_ms) in [(1, "first", 1500), (2, "second", 1000)] {
+        for (priority, tag) in [(1, "first"), (2, "second")] {
             let body = serde_json::json!({
                 "name": package,
                 "dist-tags": {"latest": "1.0.0"},
@@ -22978,20 +22977,22 @@ mod virtual_packument_member_authz_tests {
                     "dist": {"tarball": format!("https://{tag}.example.test/{package}-1.0.0.tgz"),
                              "shasum": tag}}}
             });
-            Mock::given(method("GET"))
-                .and(path(format!("/{tag}/{package}")))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(&body)
-                        .set_delay(std::time::Duration::from_millis(delay_ms)),
-                )
-                .mount(&upstream)
-                .await;
+            let barrier = both.clone();
+            upstream = upstream.route(
+                &format!("/{tag}/{package}"),
+                axum::routing::get(move || async move {
+                    barrier.wait().await;
+                    if priority == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    axum::Json(body)
+                }),
+            );
             let (id, _key, dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
             arsenal_store::query(
                 "UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2",
             )
-            .bind(format!("{}/{tag}", upstream.uri()))
+            .bind(format!("http://{address}/{tag}"))
             .bind(id)
             .execute(&fx.pool)
             .await
@@ -23005,19 +23006,23 @@ mod virtual_packument_member_authz_tests {
         let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
         let repo = fx.repo_info("virtual", None);
 
-        let started = std::time::Instant::now();
-        let merged = super::collect_virtual_packument(
-            &state,
-            None,
-            &repo,
-            &fx.repo_key,
-            package,
-            "http://localhost",
-            false,
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let merged = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            super::collect_virtual_packument(
+                &state,
+                None,
+                &repo,
+                &fx.repo_key,
+                package,
+                "http://localhost",
+                false,
+            ),
         )
         .await
+        .expect("both members must be contacted before either responds")
         .map_err(|r| r.status());
-        let elapsed = started.elapsed();
+        server.abort();
 
         for (id, dir) in &members {
             tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
@@ -23029,10 +23034,6 @@ mod virtual_packument_member_authz_tests {
             merged["versions"]["1.0.0"]["dist"]["shasum"], "first",
             "the priority-1 member must win the shared version even though it \
              answered last, got {merged}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(2300),
-            "members must be consulted concurrently: {elapsed:?} is the serial sum"
         );
     }
 
@@ -23752,6 +23753,7 @@ mod unpublish_4025_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -24301,16 +24303,26 @@ mod age_gate_member_miss_5150_tests {
         else {
             return;
         };
-        // The ordinary cached read, so everything after it counts confirmations.
-        let (first, _) = rig.download().await;
-        let baseline = other.received_requests().await.unwrap_or_default().len();
-
-        let results = futures::future::join_all((0..4).map(|_| rig.download())).await;
-        let after = other.received_requests().await.unwrap_or_default().len();
+        // Measure the confirmation window at the member, excluding the
+        // unrelated member's tarball transfer and download accounting.
+        let (id, dir) = &rig.members[0];
+        let key: String = arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(*id)
+            .fetch_one(&rig.fx.pool)
+            .await
+            .unwrap();
+        let repo = tdh::make_repo_info(*id, &key, dir, "remote", Some(&other.uri()));
+        let confirm = || super::npm_version_evidence(&rig.state, &repo, PKG, VERSION, true);
+        assert_eq!(confirm().await, UpstreamVersionEvidence::NotHosted);
+        let baseline = other.received_requests().await.unwrap().len();
+        assert_eq!(baseline, 2, "ordinary read and one confirmation");
+        let results = futures::future::join_all((0..4).map(|_| confirm())).await;
+        let after = other.received_requests().await.unwrap().len();
+        assert!(results
+            .iter()
+            .all(|v| *v == UpstreamVersionEvidence::NotHosted));
+        assert_eq!(rig.download().await.0, StatusCode::OK);
         rig.teardown().await;
-
-        assert_eq!(first, StatusCode::OK);
-        assert!(results.iter().all(|(s, _)| *s == StatusCode::OK));
         assert_eq!(
             after, baseline,
             "served from the window: {baseline} -> {after}"

@@ -113,16 +113,20 @@ ARG CARGO_PROFILE=release
 ENV GIT_SHA=${GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # Same jemalloc page size as the deps stage above.
+# Lower the backend's CI optimization after cooking dependencies to preserve their cache.
 RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi && \
     if [ -n "${APP_VERSION}" ]; then \
       CLEAN_VERSION=$(echo "${APP_VERSION}" | sed 's/^v//'); \
       sed -i "s/^version = \".*\"/version = \"${CLEAN_VERSION}\"/" Cargo.toml; \
     fi && \
+    set -- build --profile "$CARGO_PROFILE" --bin arsenal && \
+    if [ "$CARGO_PROFILE" = ci ]; then \
+      set -- --config 'profile.ci.package.arsenal-backend.opt-level=1' "$@"; \
+    fi && \
     if [ -n "$CARGO_FEATURES" ]; then \
-      cargo build --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --bin arsenal; \
-    else \
-      cargo build --profile "$CARGO_PROFILE" --bin arsenal; \
-    fi
+      set -- "$@" --features "$CARGO_FEATURES"; \
+    fi && \
+    cargo "$@"
 
 # ---------- Stage 4: Build minimal rootfs ----------
 FROM registry.access.redhat.com/ubi9/ubi:9.9 AS rootfs-builder
@@ -436,7 +440,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG GRYPE_VERSION=0.121.3
 ARG GRYPE_COMMIT=cd1f23eb50dfb52647090158f453c7359172591f
-ARG GO_MIN_PATCH=1.27.3
+ARG GO_MIN_PATCH=1.27.5
 # No declared divergences from upstream grype at this tag: the x/net and
 # go-jose overrides were retired by the v0.121.3 bump (#5565); see their
 # tombstones below the clone.
@@ -664,7 +668,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG BUILDKIT_VERSION=0.33.1
 ARG BUILDKIT_COMMIT=8c91502cf280bd70a0c50912ce251c46a8881d9f
-ARG GO_MIN_PATCH=1.27.3
+ARG GO_MIN_PATCH=1.27.5
 # The one declared divergence from upstream buildkit at this tag.
 ARG XNET_FROM=v0.58.0
 ARG XNET_TO=v0.62.0

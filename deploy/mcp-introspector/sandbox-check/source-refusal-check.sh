@@ -164,8 +164,8 @@ if [ "$outcome" = "unsupported" ] || [ "$outcome" = "none" ] || ! started_guest 
 else
   echo "ok   control: outcome '$outcome', guest started"
 fi
-if [ -n "$ENGINE" ]; then
-  test -z "$("$ENGINE" ps -aq --filter "label=$LABEL")" || { echo "FAIL a sandbox guest was left behind"; fails=$((fails + 1)); }
+if [ -n "$ENGINE" ] && ! sh "$(dirname "$0")/wait-for-cleanup.sh" "$ENGINE"; then
+  fails=$((fails + 1))
 fi
 
 echo

@@ -149,6 +149,7 @@ async fn license_delete(_admin: XrayAdmin, State(state): State<SharedState>) -> 
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

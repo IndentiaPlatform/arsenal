@@ -249,6 +249,7 @@ pub async fn latest_released_versions(
     respond(answer)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

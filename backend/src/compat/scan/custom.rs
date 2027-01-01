@@ -614,5 +614,6 @@ pub async fn touch(db: &StorePool, issue: &CustomIssue) -> arsenal_store::Result
     Ok(())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

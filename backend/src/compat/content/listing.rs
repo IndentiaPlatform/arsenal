@@ -500,6 +500,7 @@ fn text(status: StatusCode, content_type: &'static str, body: String) -> Respons
     out
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

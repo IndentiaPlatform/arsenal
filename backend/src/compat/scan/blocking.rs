@@ -152,6 +152,7 @@ pub async fn refuse_api(
     decide(state, repo, &path, name).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

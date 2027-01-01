@@ -167,7 +167,7 @@ pub(super) async fn fill(
     Some(())
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +175,7 @@ mod tests {
     use crate::services::{proxy_cache_scope::ProxyCacheScope, proxy_service::ProxyService};
     use crate::storage::StorageBackend;
     use bytes::Bytes;
+    use http_body_util::{BodyExt, Limited};
     use sha2::{Digest, Sha256};
     use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
 
@@ -264,9 +265,11 @@ mod tests {
                 .mount(&server)
                 .await;
             let download = proxy.fetch_artifact_streaming(&origin, &key).await.unwrap();
-            let received = axum::body::to_bytes(Body::from_stream(download.body), body.len())
+            let received = Limited::new(Body::from_stream(download.body), body.len())
+                .collect()
                 .await
-                .unwrap();
+                .unwrap()
+                .to_bytes();
             assert_eq!(received, body);
             // The streaming cache writer can publish the sidecar after EOF.
             tokio::time::timeout(std::time::Duration::from_secs(10), async {

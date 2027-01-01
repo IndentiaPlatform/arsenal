@@ -210,6 +210,7 @@ pub async fn serve(state: &SharedState, repo: &FmtRepo, t: TreeReq, request: Req
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

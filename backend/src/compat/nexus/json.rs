@@ -407,6 +407,7 @@ pub fn pretty<T: serde::Serialize + ?Sized>(value: &T) -> axum::response::Respon
         .into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

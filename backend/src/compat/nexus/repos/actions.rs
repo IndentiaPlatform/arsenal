@@ -220,6 +220,7 @@ pub async fn health_check_disable(
     run(state, user, authz, name, uri, Action::HealthCheckDisable).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

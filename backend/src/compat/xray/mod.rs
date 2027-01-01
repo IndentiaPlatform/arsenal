@@ -105,6 +105,7 @@ fn surface<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new().route("/xray/{*rest}", any(|| async { router_404() }))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

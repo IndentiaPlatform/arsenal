@@ -580,6 +580,7 @@ pub fn by_package(versions: Vec<Ver>) -> HashMap<(String, &'static str), Vec<Ver
     out
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

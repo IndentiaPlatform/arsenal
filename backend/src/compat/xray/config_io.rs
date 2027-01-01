@@ -169,6 +169,7 @@ async fn import_v2(_: XrayAdmin, headers: HeaderMap, body: Bytes) -> Result<Resp
     import(&headers, &body, IMPORT_V2_FAILED)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

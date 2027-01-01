@@ -119,6 +119,7 @@ fn token_carries(user: &AuthExtension, scope: &str) -> bool {
         .is_some_and(|scopes| scopes.iter().any(|s| s == scope))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

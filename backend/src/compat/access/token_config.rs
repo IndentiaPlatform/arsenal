@@ -101,6 +101,7 @@ pub fn routes() -> Router<SharedState> {
     Router::new().route(DEFAULT_EXPIRY_PATH, get(read).put(write))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

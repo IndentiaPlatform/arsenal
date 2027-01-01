@@ -8755,6 +8755,7 @@ mod tests {
             return;
         };
 
+        let app = fx.router_with_auth(super::router());
         let mut failures: Vec<String> = Vec::new();
 
         for (canonical, spellings) in valid_name_groups() {
@@ -8772,9 +8773,8 @@ mod tests {
                 "pep508 positive control",
                 ">=3.8",
             );
-            let app = fx.router_with_auth(super::router());
             let (upload_status, upload_body) = tdh::send(
-                app,
+                app.clone(),
                 tdh::post(format!("/{}/", fx.repo_key), &content_type, body),
             )
             .await;
@@ -8788,8 +8788,7 @@ mod tests {
 
             for spelling in &spellings {
                 let uri = format!("/{}/simple/{spelling}/", fx.repo_key);
-                let app = fx.router_with_auth(super::router());
-                let (status, body) = tdh::send(app, tdh::get(uri.clone())).await;
+                let (status, body) = tdh::send(app.clone(), tdh::get(uri.clone())).await;
                 let body = String::from_utf8_lossy(&body).into_owned();
                 if status != StatusCode::OK {
                     failures.push(format!(
@@ -15533,7 +15532,6 @@ mod tests {
         }
         assert_eq!(body_bytes, wheel_body);
 
-        tdh::wait_for_cache_commit(&tmp, wheel_body.len() as u64).await;
         let cache_path = "simple/numpy/numpy-2.0.0-py3-none-any.whl";
         let metadata_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
             &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
@@ -15541,6 +15539,18 @@ mod tests {
             cache_path,
         )
         .expect("metadata key");
+        // The sidecar can be visible on disk before the writer invalidates the
+        // cached miss. Wait for this wheel's writer, not the simple index.
+        crate::services::proxy_service::await_catalog_fill(
+            repo_id,
+            |path| path == cache_path,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        assert!(tdh::committed_cache_entry_exists(
+            tmp.join(&metadata_key).parent().unwrap(),
+            wheel_body.len() as u64,
+        ));
         let metadata = proxy
             .load_cache_metadata_pub(&metadata_key)
             .await
@@ -24170,6 +24180,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;

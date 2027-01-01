@@ -39,18 +39,19 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+  schedule:
+    - cron: '17 22 * * *'
+  workflow_call:
+    secrets:
+      INDENTIADB_PULL_TOKEN:
+        required: false
 
 permissions:
   contents: read
 
-# Concurrency: keyed by `event_name` + `ref` so push, pull_request,
-# merge_group and workflow_dispatch are isolated from each other.
-# `cancel-in-progress` is only true for push / pull_request; a manual run
-# (`workflow_dispatch`) is never cancelled by a subsequent push, and a
-# merge-group run has a ref of its own that the queue itself retires.
+# Keep one active run per event and ref so backend builds can finish.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -77,8 +78,7 @@ jobs:
   # path filtering uses) — not from attacker-influenced checkout content.
   #
   # The same pass also classifies the PR as backend-touching or not (#3124).
-  # `backend` drives whether the Tier 2 integration steps of
-  # test-backend-unit run on the PR. It is a strict subset of `code`: the
+  # `backend` is a strict subset of `code`: the
   # docs arm is matched first, so `backend/README.md` is docs, not backend.
   #
   # `rust` gates the Rust jobs (check-rust, the unit-test shards, the
@@ -124,10 +124,8 @@ jobs:
   # same thing in the queue as on the PR, so the Security Audit rule in CI
   # Complete can treat both alike. A failed listing fails open, as on a PR.
   #
-  # `tests` gates the integration job on pull requests: it is "true" when
-  # the PR touches backend/tests/, backend/store/ or this workflow.
-  # The integration job also runs for the label `ci:full` (`ci_full`), and
-  # always on merge_group and push, so the merged tree is always proven.
+  # Only an ordinary PR with a complete diff can take the focused path.
+  # Store and test changes add registry regressions to its security suites.
   # `ci_image` is the label `ci:image`, which runs the advisory image build
   # and smoke jobs on a PR that changes nothing under docker/. Labels are
   # read live from the API, so "add the label, then re-run all jobs" works;
@@ -139,7 +137,7 @@ jobs:
   # and failed listing. Independent of the arms below, like `tests`.
   changes:
     name: 🔍 Docs-Only Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -154,6 +152,7 @@ jobs:
       rust_skip_reason: ${{ steps.filter.outputs.rust_skip_reason }}
       tests: ${{ steps.filter.outputs.tests }}
       ci_full: ${{ steps.filter.outputs.ci_full }}
+      focused: ${{ steps.filter.outputs.focused }}
       ci_image: ${{ steps.filter.outputs.ci_image }}
       scanner_adapter: ${{ steps.filter.outputs.scanner_adapter }}
       workflow_contracts: ${{ steps.filter.outputs.workflow_contracts }}
@@ -174,6 +173,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
@@ -208,7 +208,7 @@ jobs:
             echo "workflow_contracts=false" >> "$GITHUB_OUTPUT"
             echo "workflow_scan_gate=false" >> "$GITHUB_OUTPUT"
             rust=true
-            if [ "$EVENT_NAME" = "push" ] && [ -f scripts/ci/resolve-verified-tree.sh ]; then
+            if [ "$EVENT_NAME" = "push" ] && [[ "${GITHUB_REF:-}" != refs/tags/* ]] && [ -f scripts/ci/resolve-verified-tree.sh ]; then
               # Fails open: a non-zero exit or anything but an explicit
               # verified=true leaves the Rust jobs running.
               verdict=$(bash scripts/ci/resolve-verified-tree.sh "$PUSH_SHA" "$PUSH_BRANCH") || verdict=""
@@ -392,6 +392,9 @@ jobs:
                 ;;
             esac
           done <<< "$files"
+          if [[ "$EVENT_NAME" == pull_request && "$ci_full" == false && "${BASE_REF:-}" =~ ^(main|master|develop)$ ]]; then
+            echo "focused=true" >> "$GITHUB_OUTPUT"
+          fi
           # `ci:full` on a pull request runs every Rust job whatever the
           # files, e.g. for a ci.yml change to the Rust jobs' own steps.
           if [ "$ci_full" = true ] && [ "$code" = true ]; then
@@ -442,8 +445,8 @@ jobs:
   # base) — not from attacker-influenced checkout content.
   release-bump:
     name: 🔍 Release-Bump Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -584,16 +587,9 @@ jobs:
     # estimate is 10-15 min cold, and the rust-cache below is saved from
     # `main` so PR runs are warm.
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # 30, not 20: a cold rust-cache is a full `cargo clippy` of the
-    # dependency graph, and the job has been cancelled at 20 with every step
-    # green, once inside the cache-save step itself (#3944). A cancellation
-    # at the ceiling throws the whole run away; ten more minutes of headroom
-    # cost nothing on a green run. 45, not 30 (2026-11-18): with the crate's
-    # growth the hosted 16 GB VM now runs clippy past 30 under memory pressure
-    # (cancelled at the ceiling on main and five PRs that day, 6-12 min
-    # otherwise). A hang still dies well inside 45; root cause tracked
-    # separately.
-    timeout-minutes: 45
+    # A cold first pass took 31 minutes on PR #65 without swapping.
+    # Reserve 15 minutes beyond Clippy for setup and logs.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 45 }}
     needs: [changes, release-bump]
     # Skip (reported as success for required checks) on docs-only PRs and on
     # version-bump-only release PRs; `!cancelled()` + `!= 'false'` /
@@ -662,6 +658,22 @@ jobs:
           shared-key: clippy
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
 
+      # Keep uninstrumented PR builds separate from release and fork builds.
+      - &start-sccache
+        name: Enable the runner's Rust compiler cache
+        if: runner.environment == 'self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          command -v sccache >/dev/null || exit 0
+          export SCCACHE_DIR="$RUNNER_TOOL_CACHE/arsenal-pr-$GITHUB_REPOSITORY_ID-$RUNNER_NAME"
+          export SCCACHE_SERVER_UDS="$(mktemp -d)/socket"
+          export SCCACHE_CACHE_SIZE=4G
+          if sccache --start-server; then
+            printf '%s\n' "SCCACHE_DIR=$SCCACHE_DIR" "SCCACHE_SERVER_UDS=$SCCACHE_SERVER_UDS" \
+              "SCCACHE_CACHE_SIZE=$SCCACHE_CACHE_SIZE" "RUSTC_WRAPPER=$(command -v sccache)" >> "$GITHUB_ENV"
+          else
+            echo "::warning::sccache unavailable, compiling directly"
+          fi
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -692,6 +704,17 @@ jobs:
       - name: Enforce the IndentiaDB dependency boundary
         run: bash scripts/indentiadb/check-dependencies.sh
 
+      # These source scans use only std. Optimize them without rebuilding the backend.
+      - name: Check artifact streaming invariants
+        working-directory: backend/tests
+        run: |
+          CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/backend" rustc --edition 2021 --test streaming_invariant.rs \
+            -C opt-level=2 -o "$RUNNER_TEMP/streaming-invariant"
+          tests=$("$RUNNER_TEMP/streaming-invariant" --list)
+          grep -q '^streaming_invariant_exempt_sites_match_allowlist: test$' <<< "$tests"
+          grep -q '^streaming_invariant_no_new_buffered_blob_upload_routes: test$' <<< "$tests"
+          "$RUNNER_TEMP/streaming-invariant"
+
       # Unit-test shard gates. Errors: a test outside any test module (it
       # would run in every leg), a gate naming a shard that does not exist
       # (it would never run), and the shard list disagreeing across
@@ -716,6 +739,7 @@ jobs:
       # kernel somewhere to put cold pages instead. Best effort: a failure
       # here is a ::warning::, never a red job.
       - name: Add swap
+        if: runner.environment == 'github-hosted'
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
              && sudo chmod 600 /ak-ci-swapfile \
@@ -759,7 +783,7 @@ jobs:
         # command, so the lint coverage is exactly what it was -- finds all
         # of that fresh and runs only the lib-test and bin-test rustcs.
         #
-        # A STALL LEAVES EVIDENCE. Clippy gets 30 of the job's 45 minutes;
+        # A STALL LEAVES EVIDENCE. Leave 15 minutes outside Clippy's limit;
         # past that it is stopped here, and the sampler's summary, the top
         # processes and any kernel OOM lines are printed while the runner
         # can still upload its log. A job cancelled at its own ceiling keeps
@@ -767,6 +791,8 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
+          FOCUSED: ${{ needs.changes.outputs.focused }}
+          CLIPPY_TIMEOUT_MINUTES: ${{ vars.LINUX_RUNNER && 85 || 30 }}
         #
         # UNDER A MEMORY CAP (#6242). The lib-test rustc alone needs more
         # than this VM's RAM, so it swaps whatever the two passes do.
@@ -774,13 +800,16 @@ jobs:
         # MemTotal minus 2.75 GiB: past it the kernel swaps the compiler's
         # pages instead of the runner agent's, so a heavy swap slows clippy
         # down instead of freezing the VM. A Check Rust on PR #6313 sat in
-        # this step for 50+ minutes, past both the 30-minute `timeout` below
-        # and the 45-minute job ceiling: nothing on the VM could run, the
+        # this step for 50+ minutes, past both the Clippy and job deadlines:
+        # nothing on the VM could run, the
         # `timeout` included.
         run: |
           rc=0
-          ./scripts/ci/memory-cap.sh -- timeout --signal=TERM --kill-after=60s 30m bash -c '
+          ./scripts/ci/memory-cap.sh -- timeout --signal=TERM --kill-after=60s "${CLIPPY_TIMEOUT_MINUTES}m" bash -c '
             set -e
+            if [ "$FOCUSED" = true ]; then
+              exec cargo clippy --workspace --lib --bins -- -D warnings
+            fi
             echo "::group::clippy pass 1: lib, bins, example, integration tests"
             cargo clippy --workspace --lib --bins --examples --test "*" -- -D warnings
             echo "::endgroup::"
@@ -788,13 +817,19 @@ jobs:
             cargo clippy --workspace --all-targets -- -D warnings
           ' || rc=$?
           if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-            echo "::error title=Clippy stopped after 30 minutes::cargo clippy ran past 30 minutes (5-8 normally) and was stopped so this job keeps its log. The memory numbers below say whether the VM was swapping (#6242)."
+            echo "::error title=Clippy stopped after ${CLIPPY_TIMEOUT_MINUTES} minutes::cargo clippy reached its time limit and was stopped so this job keeps its log. The memory numbers below say whether the VM was swapping (#6242)."
             ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
             free -m
             ps -eo pid,rss,etime,stat,comm --sort=-rss | head -15
             sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom|killed process|hung_task' | tail -20 || true
           fi
           exit "$rc"
+
+      - &stop-sccache
+        name: Report compiler cache hits
+        if: always() && env.SCCACHE_SERVER_UDS != ''
+        continue-on-error: true
+        run: sccache --stop-server
 
       # Memory and disk headroom on the hosted VM, recorded on every run so
       # a drift toward the 16 GB / free-disk ceilings shows before it fails
@@ -849,7 +884,7 @@ jobs:
     # worst case now that the job is required again.
     timeout-minutes: 40
     needs: [changes, release-bump]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' && needs.changes.outputs.focused != 'true' }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_NET_RETRY: "10"
@@ -923,6 +958,7 @@ jobs:
       # check-rust, whose cgroup peaks at ~15 GiB on the same VM. Same
       # best-effort swapfile; it costs seconds.
       - name: Add swap
+        if: runner.environment == 'github-hosted'
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
              && sudo chmod 600 /ak-ci-swapfile \
@@ -971,14 +1007,12 @@ jobs:
   test-backend-unit-shard:
     name: 🧪 Unit Tests (${{ matrix.shard }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
-    # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
-    # tests, plus the instrumented dependency graph when the cache misses.
-    # 100 on a self-hosted runner (vars.LINUX_RUNNER), which two jobs share.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    # On a shared runner the router builds lib and bins sequentially.
+    # Leave time after the builds for setup, tests and coverage.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && (matrix.shard == 'router' && 180 || 130) || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' && needs.changes.outputs.focused != 'true' }}
     strategy:
       # Every leg reports: a red run should say everything that broke, and
       # `coverage-gates` needs all of them anyway.
@@ -1091,6 +1125,7 @@ jobs:
         run: |
           cargo test --locked -p arsenal-store --lib --features test-support
           node scripts/indentiadb/check-plans.cjs
+          bash scripts/indentiadb/test-engine-cleanup.sh
 
       - name: Check durable transactions, competing workers and offline import
         if: matrix.shard == 'handlers-1'
@@ -1113,6 +1148,7 @@ jobs:
       # kernel somewhere to put cold pages instead. Best effort: a failure
       # here is a ::warning::, never a red job.
       - name: Add swap
+        if: runner.environment == 'github-hosted'
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
              && sudo chmod 600 /ak-ci-swapfile \
@@ -1154,28 +1190,35 @@ jobs:
       # cgroup with memory.high = MemTotal minus 2.75 GiB, so the kernel
       # swaps the compiler's pages, not the agent's or IndentiaDB's.
       #
-      # 30 minutes (5-19 normally, the router leg's lib + bins the longest):
-      # a compile that the cap throttles into a crawl fails here with its
-      # log, instead of running into the 60-minute job ceiling.
-      - name: Build instrumented test binaries
+      # Run 52308715061 spent 60m56s on the router library and hit the
+      # combined 90-minute deadline building bins. Give each pass its own
+      # deadline and keep the first pass's instrumented dependencies.
+      - name: Build instrumented library tests
         id: build
-        # 50 on a self-hosted runner (vars.LINUX_RUNNER): two Rust jobs share
-        # its cores there, and the router leg ran past 30 under that load.
-        timeout-minutes: ${{ vars.LINUX_RUNNER && 50 || 30 }}
+        # A cold handlers-2 build reached 60 minutes with RAM still available.
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 90 || 30 }}
         run: |
-          source <(cargo llvm-cov show-env --sh)
+          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/unit-coverage.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/unit-coverage.sh"
           cargo llvm-cov clean --workspace
-          ok=true
           ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh "lib (${{ matrix.shard }})" \
-            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          if [ "$ok" = true ] && [ "${{ matrix.shard }}" = "$BIN_SHARD" ]; then
-            ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
-              cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}" || ok=false
-          fi
-          if [ "$ok" != true ]; then
-            echo "::error title=Test BUILD failed — no test ran (shard ${{ matrix.shard }})::cargo could not build this shard's instrumented test binaries, so none of its tests or coverage ran. A genuine compile error also fails Check Rust on this commit. If the log shows 'signal: 9 (SIGKILL)', the build ran out of memory and was ALREADY retried once (#3856): read the peak RSS in the job summary."
-            exit 1
-          fi
+            cargo nextest run --workspace --lib --no-run --features "test-shard-${{ matrix.shard }}"
+
+      - name: Build instrumented binary tests
+        id: build-bins
+        if: matrix.shard == env.BIN_SHARD
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 60 || 15 }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/unit-coverage.sh"
+          ./scripts/ci/memory-cap.sh -- ./scripts/ci/run-measured-build.sh bins \
+            cargo nextest run --workspace --bins --no-run --features "test-shard-${{ matrix.shard }}"
+
+      - name: Report failed unit test build
+        if: failure() && (steps.build.outcome == 'failure' || steps.build-bins.outcome == 'failure')
+        run: |
+          echo "::error title=Test build failed (${{ matrix.shard }})::Tests and coverage did not run. Check the failed build step and peak RSS in the job summary. Only SIGKILL is retried once (#3856)."
 
       # See the pool job's history (#3494, #3699, #3479) for the flags:
       # `--bins` on the leg that owns the bin-target tests, `--no-fail-fast`
@@ -1271,48 +1314,22 @@ jobs:
           ./scripts/ci/memory-watch.sh stop "$RUNNER_TEMP/memory-watch.tsv"
           ./scripts/ci/memory-watch.sh report "$RUNNER_TEMP/memory-watch.tsv"
 
-  # INTEGRATION SUITES (backend/tests/), GitHub-hosted.
-  #
-  # These link the library WITHOUT `cfg(test)`, so the unit-test sharding
-  # above does nothing for them, and they need IndentiaDB and ~6 min of
-  # serial execution. They were steps of the single pool job that also built
-  # and ran the unit suite (#4208); that job's unit half moved to the hosted
-  # matrix, and this is the rest of it. It does not instrument: its counters
-  # never reached the coverage report.
-  #
-  #   1. the pure integration targets (Tier 1 contract tests);
-  #   2. the `#[ignore]`d DB integration suite (Tier 2).
-  #
-  # WHERE: ubuntu-24.04, not ak-ci-runners. The required "🧪 Backend Unit
-  # Tests" context waits on this job, so while it ran on the pool a stalled
-  # or saturated rocky node blocked every merge (queue p90 181 min,
-  # 2026-09-17..24). Nothing here needs the pool: IndentiaDB is a service
-  # container from the GHCR mirror, and the pool's persistent target
-  # directory was an accelerator with an explicit fallback to `target/`.
-  #
-  # WHEN: always on merge_group and push, so the tree `main` gets is always
-  # proven; on a pull request only when it changes what this job reads that
-  # the unit shards do not (backend/tests/, backend/store/, this
-  # workflow: the `changes` job's `tests` output) or carries the label
-  # `ci:full`. That is about 60 of 300 backend PR runs a week, and it keeps
-  # one hosted slot and ~30 job-minutes off the other 240. A skip here is
-  # accepted by "🧪 Backend Unit Tests" only when this same condition is
-  # false (see that job), and `rust`/`bump_only` skip it as before.
+  # Both paths build the production library once for the contract tests.
+  # Only full runs may supply the integration proof for resolve-verified-tree.sh.
   test-backend-integration:
-    name: 🧪 Backend Integration Tests
+    name: ${{ needs.changes.outputs.focused == 'true' && '🧪 Focused Backend Tests' || '🧪 Backend Integration Tests' }}
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Hosted estimate 25-35 min cold (the pool run was ~2 min of test-crate
     # compile and ~6 min of serial tests on a warm persistent target dir).
     # The acceptance bar for staying on PRs is 35 min and 12 GiB peak RSS;
     # 60 is headroom for a cold rust-cache, since a cancellation at the
     # ceiling wastes the whole run.
-    # On a self-hosted runner (vars.LINUX_RUNNER) two such jobs share one
-    # machine and its cores, so the ceilings stretch; hosted runners keep 60.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    # On a cold shared-runner build, Tier 2 started about 90 minutes into
+    # the job. Allow another 90 minutes for the database suite and reports.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 180 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
-    # `tests != 'false'` fails open: an empty output (the gate died) runs it.
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' && (github.event_name == 'merge_group' || needs.changes.outputs.tests != 'false' || needs.changes.outputs.ci_full == 'true') }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
     # Debuginfo off to keep the library's compile memory down (#1515,
     # #1679, #3856). CARGO_BUILD_JOBS is the hosted runner's core count
     # (it was 6 on the 12-CPU pool pods).
@@ -1380,6 +1397,8 @@ jobs:
       # ONLY; no test step is ever retried. No `--locked`: the build steps do
       # not use it either, so adding it here would newly fail PRs with a
       # legitimately-updated Cargo.lock.
+      - *start-sccache
+
       - name: Fetch dependencies
         run: |
           set -euo pipefail
@@ -1406,7 +1425,6 @@ jobs:
               --test finding_acknowledgement_tests \
               --test security_tests \
               --test security_regression_tests \
-              --test streaming_invariant \
               --test pypi_filename_parse \
               --test pypi_name_normalization \
               --test pypi_path_parse \
@@ -1439,8 +1457,6 @@ jobs:
       #   * security_regression_tests (8 of 12) — GHSA regression pins; its 4
       #     #[ignore]d DB cases run in the Tier 2 step, which also names this
       #     target.
-      #   * streaming_invariant (2) — the #1608 full-body-buffering ratchet
-      #     (#3607: it had drifted stale because it never ran; reconciled).
       #   * pypi_filename_parse / pypi_name_normalization / pypi_path_parse /
       #     pypi_version_conformance (24) — PyPI conformance-corpus checks.
       #   * scan_dedup_short_circuit_tests (1 of 8) — the pure helper check;
@@ -1468,13 +1484,47 @@ jobs:
             --test finding_acknowledgement_tests \
             --test security_tests \
             --test security_regression_tests \
-            --test streaming_invariant \
             --test pypi_filename_parse \
             --test pypi_name_normalization \
             --test pypi_path_parse \
             --test pypi_version_conformance \
             --test mcp_server_json_conformance \
             --test scan_dedup_short_circuit_tests
+
+      - name: Check integration test coverage of the workflow
+        if: needs.changes.outputs.focused == 'true'
+        run: |
+          CARGO_MANIFEST_DIR="$PWD/backend" rustc --edition 2021 --test --cfg 'ak_test_shard="services-2"' \
+            backend/src/ci_test_surface.rs -o "$RUNNER_TEMP/ci-test-surface"
+          "$RUNNER_TEMP/ci-test-surface"
+
+      - name: Run store unit tests
+        if: needs.changes.outputs.focused == 'true'
+        run: cargo test --locked -p arsenal-store --lib --features test-support
+
+      - name: Run authentication, access control and registry regressions
+        if: needs.changes.outputs.focused == 'true'
+        shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
+        env:
+          AK_TESTS_REQUIRE_DB: "1"
+          ARSENAL_STORE_SCOPE_PER_TEST: "1"
+          JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
+          TEST_INPUTS: ${{ needs.changes.outputs.tests }}
+        run: |
+          extra=()
+          if [[ "$TEST_INPUTS" != false ]]; then
+            extra=(--test finding_acknowledgement_tests --test mcp_registry_proxy_tests
+              --test rpm_generic_upload_metadata_tests)
+          fi
+          rm -f target/nextest/ci-isolated/junit.xml
+          trap 'mkdir -p junit && cp target/nextest/ci-isolated/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
+          cargo nextest run --workspace --no-tests=fail --no-fail-fast --profile ci-isolated \
+            --run-ignored ignored-only --test security_regression_tests --test users_password_routing_tests \
+            --test compat_security_tests --test compat_formats_security_tests \
+            --test ci_oidc_exchange_e2e_tests --test api_token_cache_flush_tests \
+            --test generic_put_format_parity_tests \
+            --test oci_chunked_upload_cross_repo_tests --test virtual_docker_grouped_listing_test \
+            --test sso_oidc_login_callback_e2e_tests --test admin_middleware_fresh_user_tests "${extra[@]}"
 
       # ── TIER 2: DB INTEGRATION SUITES ────────────────────────────────────
       #
@@ -1528,20 +1578,15 @@ jobs:
       #     middleware in, so that case runs by name in the step after this
       #     one, covering issue #1317 without the broken siblings).
       #
-      # SERIAL: the DB-backed suites share schema state through global
-      # DELETEs in their cleanup helpers and would race under parallel
-      # execution. That used to be `cargo test -- --test-threads=1`; under
-      # nextest it is the `kind(test)` override in .config/nextest.toml,
-      # which puts every integration target in the single-threaded
-      # `db-serial` test group. `--test-threads 8` here therefore does not
-      # parallelise them -- the group caps them at one.
+      # Only Tier 2 runs concurrently. Each nextest attempt has a separate
+      # registry scope, so a suite's global DELETEs stay inside its fixture.
       #
       # The test crates are compiled in a measured `--no-run` pass first so a
       # compile failure is distinct from a test failure, and so their peak
       # RSS lands in the job summary next to the lib/bins passes.
       - name: Build integration test binaries
         id: integration-build
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.backend != 'false') }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.focused != 'true' }}
         run: |
           ./scripts/ci/run-measured-build.sh integration \
           cargo nextest run --workspace --no-run \
@@ -1613,14 +1658,21 @@ jobs:
 
       # Cargo builds the server binary for the backend integration tests.
       # Each run starts its own engine, then cold-restarts both processes.
-      - name: Verify the registry import and authenticated search with and without the index
+      - name: Verify authenticated registry search with and without the index
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
         run: |
           test -x target/debug/arsenal
           cargo build --locked -p arsenal-store --bin arsenal-import
           node scripts/indentiadb/registry-e2e.mjs
           node scripts/indentiadb/registry-e2e.mjs --with-index
-          node scripts/indentiadb/peer-replication-e2e.mjs
+
+      - name: Verify IndentiaDB peer replication
+        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        run: node scripts/indentiadb/peer-replication-e2e.mjs
+
+      - name: Verify registry import
+        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        run: |
           cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 
       # The Tier 2 suites assert instance-wide aggregates (e.g. the scan
@@ -1643,9 +1695,10 @@ jobs:
           ARSENAL_STORE_SCOPE_PER_TEST: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
-          rm -f target/nextest/ci/junit.xml
-          trap 'mkdir -p junit && cp target/nextest/ci/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
-          cargo nextest run --workspace --no-tests=fail --no-fail-fast --test-threads 8 --profile ci \
+          test "$ARSENAL_STORE_SCOPE_PER_TEST" = 1
+          rm -f target/nextest/ci-isolated/junit.xml
+          trap 'mkdir -p junit && cp target/nextest/ci-isolated/junit.xml junit/tier2.xml 2>/dev/null || true' EXIT
+          cargo nextest run --workspace --no-tests=fail --no-fail-fast --profile ci-isolated \
             --run-ignored ignored-only \
             --test lifecycle_policy_tests \
             --test api_token_cache_flush_tests \
@@ -1736,12 +1789,14 @@ jobs:
             test_chunked_upload_cross_repo_session_rejected
 
       # Report only, as in the unit shards (#6172). Each nextest step above
-      # overwrites target/nextest/ci/junit.xml, so each copies its report to
+      # overwrites its profile's junit.xml, so each copies its report to
       # junit/ on exit; a step that did not run leaves no file, and the
       # summary names it.
       - name: Summarise integration test results
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
-        run: python3 scripts/ci/nextest-junit-summary.py "Integration tests" junit/tier1.xml junit/tier2.xml junit/incus.xml >> "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/ci/nextest-junit-summary.py "Integration tests" junit/*.xml >> "$GITHUB_STEP_SUMMARY"
+
+      - *stop-sccache
 
       - name: Upload integration test JUnit reports
         if: always()
@@ -1862,6 +1917,7 @@ jobs:
       # The lib-test rustc peaks near the hosted VM's 15 GiB, as in the unit
       # legs; see the note on their swap step.
       - name: Add swap
+        if: runner.environment == 'github-hosted'
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
              && sudo chmod 600 /ak-ci-swapfile \
@@ -1914,52 +1970,38 @@ jobs:
   # The `rust`/`bump_only` conditions are the legs' own, so it is skipped
   # exactly when they are (docs-only and version-bump-only PRs).
   #
-  # The integration job may be SKIPPED BY DESIGN on a pull request that
-  # changes none of its inputs and has no `ci:full` label. INTEGRATION_WANTED
-  # is that job's own condition, evaluated the same way (and failing open
-  # the same way), so a skip passes here only when that job was not meant
-  # to run; any other skip, and every failure or cancellation, fails.
   test-backend-unit:
     name: 🧪 Backend Unit Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [changes, release-bump, test-backend-unit-shard, test-backend-integration]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
     steps:
-      - name: Require every unit-test shard and the integration suites
+      - name: Require the selected backend suites
         env:
           RESULT_SHARDS: ${{ needs.test-backend-unit-shard.result }}
           RESULT_INTEGRATION: ${{ needs.test-backend-integration.result }}
-          INTEGRATION_WANTED: ${{ github.event_name == 'merge_group' || needs.changes.outputs.tests != 'false' || needs.changes.outputs.ci_full == 'true' }}
+          FOCUSED: ${{ needs.changes.outputs.focused }}
         run: |
-          echo "unit-test shards: ${RESULT_SHARDS:-missing}"
-          echo "integration suites: ${RESULT_INTEGRATION:-missing} (wanted: ${INTEGRATION_WANTED:-missing})"
-          integration_ok=false
-          if [ "$RESULT_INTEGRATION" = "success" ]; then
-            integration_ok=true
-          elif [ "$RESULT_INTEGRATION" = "skipped" ] && [ "$INTEGRATION_WANTED" = "false" ]; then
-            integration_ok=true
-            echo "integration suites skipped by design: no backend/tests, backend/store or ci.yml change and no ci:full label; the merge-group and push runs always run them"
-          fi
-          if [ "$RESULT_SHARDS" != "success" ] || [ "$integration_ok" != "true" ]; then
-            echo "::error title=Backend tests did not pass::unit-test shards: ${RESULT_SHARDS:-missing}, integration suites: ${RESULT_INTEGRATION:-missing}. Open the failed '🧪 Unit Tests (<shard>)' or '🧪 Backend Integration Tests' job for the failure."
-            exit 1
-          fi
+          expected=success
+          if [[ "$FOCUSED" == true ]]; then expected=skipped; fi
+          echo "Unit shards: $RESULT_SHARDS (expected $expected), integration: $RESULT_INTEGRATION"
+          [[ "$RESULT_SHARDS" == "$expected" && "$RESULT_INTEGRATION" == success ]]
 
   shell-tests:
     name: 🐚 Shell Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     needs: changes
     # Skip on docs-only PRs — see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     # Self-contained bash + python3 regression tests for docker/ init scripts.
-    # Runs in seconds and uses only the dependencies pre-installed on the
+    # Uses only the dependencies pre-installed on the
     # ubuntu-24.04 image (bash, python3, jq, curl). Kept off the Rust
     # critical path so it does not gate cargo jobs.
     # Cap wall-clock so a hung mock HTTP server (Python BaseHTTPRequestHandler
     # blocking in serve_forever) cannot pin a Tier 1 required check for the
-    # 6h GitHub default. The whole script runs in well under a minute.
-    timeout-minutes: 5
+    # 6h GitHub default. Allow time for the full suite.
+    timeout-minutes: 30
     steps:
       # `fetch-depth: 0` for the CHANGELOG-placement gate below (#3797): it
       # compares the bullets this branch ADDS against
@@ -2680,7 +2722,7 @@ jobs:
   # no branch-protection change is needed for it to block.
   version-pin-bump:
     name: 🔖 Version Pin Bump
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # PR-only: the question is whether THIS BRANCH moved a component's sources
     # without bumping its VERSION, which needs a base ref to diff against.
     if: ${{ github.event_name == 'pull_request' }}
@@ -2741,7 +2783,7 @@ jobs:
     name: 🐹 Go Floor Agreement
     needs: detect-changes
     if: ${{ !cancelled() && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker == 'true' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2766,7 +2808,7 @@ jobs:
     name: 🐹 Scanner Adapter (Go)
     needs: changes
     if: ${{ needs.changes.outputs.scanner_adapter != 'false' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -2838,7 +2880,7 @@ jobs:
     # version-bump-only PRs). Runs after a FAILED leg too: jscpd needs no
     # coverage data, and the floor/new-code steps then report "error" (no
     # report), which CI Complete turns into a named "not measured" failure.
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.test-backend-unit-shard.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.test-backend-unit-shard.result != 'skipped' }}
     permissions:
       contents: read
       actions: read   # `gh run download` fallback for the lcov artifacts
@@ -2871,6 +2913,10 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           MEASURED_SHA: ${{ github.sha }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mb=$(bash scripts/ci/coverage-merge-base.sh)
           echo "sha=$mb" >> "$GITHUB_OUTPUT"
           echo "Diffing against merge base $mb"
@@ -2995,7 +3041,7 @@ jobs:
       # .github/coverage-gate.json (newcode_percent, newcode_min_lines).
       - name: New code coverage gate (production lines)
         id: newcode
-        if: steps.mb.outputs.rust_changed == 'true'
+        if: github.event_name == 'pull_request' && steps.mb.outputs.rust_changed == 'true'
         continue-on-error: true
         env:
           MERGE_BASE: ${{ steps.mb.outputs.sha }}
@@ -3017,7 +3063,7 @@ jobs:
       # FILES, so a PR touching a file with pre-existing clones fails on code
       # it did not write (#1619). Promote only once it is line-scoped.
       - name: Setup Node.js for jscpd
-        if: ${{ !cancelled() && steps.mb.outcome == 'success' }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.mb.outcome == 'success' }}
         continue-on-error: true
         uses: actions/setup-node@v7.2.0
         with:
@@ -3025,7 +3071,7 @@ jobs:
 
       - name: Code duplication gate
         id: jscpd
-        if: ${{ !cancelled() && steps.mb.outcome == 'success' }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.mb.outcome == 'success' }}
         continue-on-error: true
         env:
           MERGE_BASE: ${{ steps.mb.outputs.sha }}
@@ -3307,6 +3353,10 @@ jobs:
 
   smoke-e2e:
     name: 🔥 Smoke E2E Tests
+    # The scheduled smoke job uses the same fixed container names.
+    concurrency: arsenal-e2e-smoke
+    env:
+      COMPOSE_PROJECT_NAME: arsenal-e2e-smoke
     # GitHub-hosted, like build-backend-image (see there). The stack is small
     # (IndentiaDB, the backend, three client containers and a proxy check),
     # and the image arrives as the backend-image artifact, so nothing here
@@ -3379,18 +3429,14 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
       - name: Download backend image from build job
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: ./.github/actions/load-backend-test-image
         with:
-          name: backend-image
-          path: /tmp
-
-      - name: Load backend image
-        run: |
-          gunzip -c /tmp/backend-image.tar.gz | docker load
-          docker tag arsenal-backend:pr-test arsenal-backend:test
+          artifact: backend-image
 
       - name: Start smoke E2E stack
-        run: docker compose -f docker-compose.test.yml --profile smoke up -d
+        env:
+          ARSENAL_TEST_BACKEND_IMAGE: arsenal-backend:pr-test
+        run: docker compose -f docker-compose.test.yml --profile smoke up -d --no-build
 
       - name: Wait for tests to complete
         run: |
@@ -3457,7 +3503,7 @@ jobs:
   # queue should spend its slots on the checks it waits for.
   detect-changes:
     name: 🔍 Detect Changes
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     if: ${{ github.event_name != 'merge_group' }}
     permissions:
@@ -3544,6 +3590,7 @@ jobs:
       # Rust jobs. Best effort: a failure here is a ::warning::, never a
       # red job.
       - name: Add swap
+        if: runner.environment == 'github-hosted'
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
              && sudo chmod 600 /ak-ci-swapfile \
@@ -3566,8 +3613,8 @@ jobs:
       # docker-publish.yml, which this fork does not run, so every build
       # cooked the Rust dependency graph cold and ran into the 90-minute
       # ceiling. That runner has no swap file to stretch 12 GiB either, so
-      # its builder gets 24 GiB. Hosted runners keep a throwaway builder.
-      # One per runner: two builds in one 24 GiB builder do not fit.
+      # its builder gets 32 GiB. Hosted runners keep a throwaway builder.
+      # Keep one builder per runner so concurrent jobs have separate limits.
       #
       # The build step names its builder. Runners on one machine share
       # buildx's "current builder", and setup-buildx does not select a named
@@ -3582,8 +3629,15 @@ jobs:
           keep-state: ${{ runner.environment == 'self-hosted' }}
           cleanup: ${{ runner.environment != 'self-hosted' }}
           driver-opts: |
-            memory=${{ runner.environment == 'self-hosted' && '24g' || '12g' }}
-            memory-swap=${{ runner.environment == 'self-hosted' && '28g' || '27g' }}
+            memory=${{ runner.environment == 'self-hosted' && '32g' || '12g' }}
+            memory-swap=${{ runner.environment == 'self-hosted' && '36g' || '27g' }}
+
+      # Buildx setup only applies driver options when creating a builder.
+      - name: Apply memory limit to the retained builder
+        if: ${{ runner.environment == 'self-hosted' }}
+        env:
+          BUILDKIT_NODE: ${{ fromJSON(steps.buildx.outputs.nodes)[0].name }}
+        run: docker update --memory 32g --memory-swap 36g "buildx_buildkit_${BUILDKIT_NODE}"
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -3622,20 +3676,21 @@ jobs:
           # defaults to 8 for the self-hosted pools (see
           # docker/Dockerfile.backend).
           #
-          # CARGO_PROFILE=ci: release without LTO, 16 codegen units,
-          # opt-level 2 (root Cargo.toml). This image only feeds the smoke
-          # job (via the backend-image artifact) and is never pushed, so it
-          # does not need the shipped binary's size optimisation; measured at
-          # -j8 the compile is 317 s vs 601 s, at the same peak memory. This
-          # is the ONLY build of the Dockerfile that passes it:
-          # docker-publish.yml (whose output release.yml certifies) and
-          # e2e.yml keep the default `release`. `buildcache-amd64` is warmed
-          # with `release`, so this profile's cook only hits
-          # `buildcache-ci-amd64` (#6133); before that tag existed it was
-          # always cold here (cook ~13.5 min on 2026-11-16, run 43852119667).
+          # The smoke-test image uses the ci profile with cached dependencies
+          # and lower optimization for the backend crate (see Dockerfile.backend).
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
+
+      # For a retained builder the peak and OOM counters span its lifetime.
+      - name: Report backend builder memory
+        if: ${{ always() && runner.environment == 'self-hosted' && steps.buildx.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          BUILDKIT_NODE: ${{ fromJSON(steps.buildx.outputs.nodes)[0].name }}
+        run: >-
+          docker exec "buildx_buildkit_${BUILDKIT_NODE}" grep -H .
+          /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
 
       - name: Verify backend image contains the server
         run: docker run --rm arsenal-backend:pr-test arsenal --version
@@ -3651,14 +3706,15 @@ jobs:
 
       - name: Save image for smoke tests
         run: |
-          docker save arsenal-backend:pr-test | gzip > /tmp/backend-image.tar.gz
-          ls -lh /tmp/backend-image.tar.gz
+          set -o pipefail
+          docker save arsenal-backend:pr-test | gzip --fast > "$RUNNER_TEMP/backend-image.tar.gz"
+          ls -lh "$RUNNER_TEMP/backend-image.tar.gz"
 
       - name: Upload image artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: backend-image
-          path: /tmp/backend-image.tar.gz
+          path: ${{ runner.temp }}/backend-image.tar.gz
           retention-days: 1
 
   # Warms the registry cache for the `ci`-profile dependency cook (#6133).
@@ -3804,7 +3860,7 @@ jobs:
 
   ci-complete:
     name: ✅ CI Complete
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a
@@ -3833,6 +3889,7 @@ jobs:
         # directly into the script body so a job result string can never alter
         # the shell control flow.
         env:
+          FOCUSED: ${{ needs.changes.outputs.focused }}
           RESULT_CHECK_RUST: ${{ needs.check-rust.result }}
           RESULT_WINDOWS_CHECK: ${{ needs.windows-cross-check.result }}
           RESULT_UNIT: ${{ needs.test-backend-unit.result }}
@@ -3967,7 +4024,11 @@ jobs:
           # The Windows cross-check (#6022) has check-rust's condition, so it
           # may skip exactly where check-rust may. Advisory from #6243 until
           # its mingw install stopped hanging (#6242).
-          require_success "windows-cross-check" "$RESULT_WINDOWS_CHECK"
+          if [[ "${FOCUSED:-}" == true && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            allow_skip "windows-cross-check" "$RESULT_WINDOWS_CHECK"
+          else
+            require_success "windows-cross-check" "$RESULT_WINDOWS_CHECK"
+          fi
           require_success "test-backend-unit" "$RESULT_UNIT"
           require_success "shell-tests" "$RESULT_SHELL"
 
@@ -4084,6 +4145,8 @@ jobs:
             coverage_skip_reason="version-bump-only"
           elif [[ "$rust_skipped" == "true" ]]; then
             coverage_skip_reason="no Rust-job inputs${RUST_SKIP_REASON:+: $RUST_SKIP_REASON}"
+          elif [[ "${FOCUSED:-}" == true && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            coverage_skip_reason="focused PR, coverage runs nightly and on full CI"
           fi
           if [[ -f scripts/ci/coverage-gate-decision.sh ]]; then
             # The coverage comes from the unit-test legs alone, so the

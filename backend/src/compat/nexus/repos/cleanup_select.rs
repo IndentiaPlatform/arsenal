@@ -570,6 +570,7 @@ pub async fn formats_handler(
     Json(criteria_formats()).into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

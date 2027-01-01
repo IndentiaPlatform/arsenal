@@ -177,6 +177,7 @@ async fn vault_configs(CompatUser(user): CompatUser) -> Result<Json<Value>, Acce
     Ok(Json(json!([])))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

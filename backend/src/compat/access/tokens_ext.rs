@@ -211,6 +211,7 @@ async fn project_roles_ceiling(
     Ok(group_ceiling(&role_rows(&repos, &defs)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -43,7 +43,28 @@ mod tests {
         .await
         .unwrap();
         let insert = "INSERT INTO groups(name) VALUES ($1)";
-        assert!(query(insert).bind("bad").execute(&a).await.is_err());
+        // A failed autocommit must release its transaction lease before the
+        // next attempt, even if the caller immediately retries on another node.
+        let lease = "SELECT registry_try_tx_lease($1)";
+        let mut conn = a.acquire().await.unwrap();
+        assert!(
+            query_scalar::<_, bool>(lease)
+                .bind(17)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap()
+        );
+        assert!(query(insert).bind("bad").execute(&mut *conn).await.is_err());
+        let mut retry = b.begin().await.unwrap();
+        assert!(
+            query_scalar::<_, bool>(lease)
+                .bind(17)
+                .fetch_one(&mut *retry)
+                .await
+                .unwrap()
+        );
+        retry.rollback().await.unwrap();
+        drop(conn);
         let mut tx = a.begin().await.unwrap();
         query(insert).bind("late").execute(&mut *tx).await.unwrap();
         assert!(tx.commit().await.is_err());

@@ -267,6 +267,7 @@ async fn to_path(State(state): State<SharedState>, raw: Bytes) -> NexusResult<Re
     Ok(json::pretty(&path_body(&path, &name, size)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

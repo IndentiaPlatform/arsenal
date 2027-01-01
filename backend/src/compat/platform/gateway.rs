@@ -189,6 +189,7 @@ fn with_cookies_of(native: &Response, mut out: Response) -> Response {
     out
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

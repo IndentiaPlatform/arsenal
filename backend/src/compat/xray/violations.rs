@@ -559,5 +559,6 @@ async fn v2_disabled(CompatUser(_auth): CompatUser) -> Response {
     XrayError::new(StatusCode::NOT_FOUND, V2_DISABLED).into_response()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests;

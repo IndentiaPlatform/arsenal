@@ -169,6 +169,7 @@ pub async fn on_created(state: &SharedState, key: &str, rclass: &str, package_ty
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -529,6 +529,7 @@ async fn refuse_write(_a: CompatAdmin) -> ArtifactoryError {
     ArtifactoryError::new(StatusCode::NOT_IMPLEMENTED, NOT_SERVED)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

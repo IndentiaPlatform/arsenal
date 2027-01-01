@@ -316,6 +316,7 @@ async fn rewrite_body(response: Response, edit: impl FnOnce(&[u8]) -> Option<Vec
     Response::from_parts(parts, Body::from(edited))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

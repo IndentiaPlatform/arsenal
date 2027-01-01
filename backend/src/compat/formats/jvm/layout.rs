@@ -216,6 +216,7 @@ fn pad_for<'x, 'a>(other: &Item<'_>, zero: &'x Item<'a>, release: &'x Item<'a>) 
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

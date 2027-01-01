@@ -440,6 +440,7 @@ fn visible_builds(viewer: &BuildViewer, rows: Vec<BuildChecksum>) -> Vec<Build> 
     by_build.into_values().collect()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

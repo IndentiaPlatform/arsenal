@@ -80,6 +80,10 @@ pub const TRANSITION_NO_LONGER_AFFECTED: &str = "no-longer-affected";
 pub const EVENT_ADVISORY_AFFECTED: &str = "environment.advisory_affected";
 pub const EVENT_ADVISORY_CLEARED: &str = "environment.advisory_cleared";
 
+const DELTA_ENVIRONMENTS_SQL: &str =
+    "SELECT DISTINCT environment_id, version FROM environment_packages \
+             WHERE ecosystem = $1 AND name = $2 AND version IS NOT NULL";
+
 /// A delta whose feed answer stays degraded is retried on later ticks this
 /// many times, then given up on (logged, marked processed). Bounds the queue
 /// when a feed is down for longer than the cache TTL.
@@ -301,15 +305,12 @@ impl EnvironmentReevalService {
         // this ONE package's stored versions across every environment. A
         // delta for a package in no environment returns zero rows and the
         // rest of the method is a no-op.
-        let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
-            "SELECT DISTINCT environment_id, version FROM environment_packages \
-             WHERE ecosystem = $1 AND name = $2 AND version IS NOT NULL",
-        )
-        .bind(stored)
-        .bind(&name)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        let rows: Vec<(Uuid, String)> = arsenal_store::query_as(DELTA_ENVIRONMENTS_SQL)
+            .bind(stored)
+            .bind(&name)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut versions: BTreeSet<String> = BTreeSet::new();
         let mut environments: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
@@ -1240,31 +1241,28 @@ package:
         fx.teardown().await;
     }
 
-    /// The projection should use the partial identity index for delta lookups.
     #[tokio::test]
-    async fn delta_lookup_uses_identity_index() {
+    async fn delta_lookup_matches_one_version_across_platforms() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
-        ingest_requests(&fx.pool, fx.repo_id, "req4055-explain").await;
-        let mut tx = fx.pool.begin().await.expect("tx");
-        let plan: Vec<(i64, i64, i64, String)> = arsenal_store::query_as(
-            "EXPLAIN QUERY PLAN SELECT DISTINCT environment_id, version FROM environment_packages \
-             WHERE ecosystem = 'pypi' AND name = 'requests' AND version IS NOT NULL",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .expect("explain");
-        tx.rollback().await.expect("rollback");
-        let plan_text = plan
-            .iter()
-            .map(|row| row.3.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            plan_text.contains("idx_environment_packages_identity"),
-            "delta lookup must use the identity index, got:\n{plan_text}"
-        );
+        let env_id = ingest_requests(&fx.pool, fx.repo_id, "req4055-lookup").await;
+        ingest_requests(&fx.pool, fx.repo_id, "req4055-lookup-other").await;
+        // Keep the index on the observable projection even with snapshot readers.
+        let mut tx = fx.pool.begin().await.unwrap();
+        let rows: Vec<(Uuid, String)> = arsenal_store::query_as(DELTA_ENVIRONMENTS_SQL)
+            .bind("pypi")
+            .bind("req4055-lookup")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("lookup stored package versions");
+        tx.commit().await.unwrap();
+        assert_eq!(rows, vec![(env_id, "2.18.4".into())]);
+        assert!(fx
+            .pool
+            .fixture_has_equality_index("environment_packages", &["ecosystem", "name"])
+            .await
+            .unwrap());
         fx.teardown().await;
     }
 

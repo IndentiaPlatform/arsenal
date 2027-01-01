@@ -458,6 +458,7 @@ impl Policy {
 /// The `400 Failed to parse request` text, re-exported for the handlers.
 pub const UNBOUND: &str = PARSE_REQUEST;
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

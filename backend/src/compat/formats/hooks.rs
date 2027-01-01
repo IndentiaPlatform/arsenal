@@ -414,6 +414,7 @@ pub(crate) async fn build(state: &SharedState, repo_id: Uuid, scope: &str) -> Re
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

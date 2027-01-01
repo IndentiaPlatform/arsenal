@@ -967,6 +967,7 @@ async fn list_activity(State(state): State<SharedState>) -> Result<Json<Vec<Gove
     Ok(Json(rows))
 }
 
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod tests {
     use super::*;

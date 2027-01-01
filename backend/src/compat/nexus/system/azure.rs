@@ -27,6 +27,7 @@ async fn test_connection(_user: NexusUser) -> NexusResult<Response> {
     outcome()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

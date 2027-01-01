@@ -95,6 +95,7 @@ pub async fn virtual_push_layer(
     next.run(request).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

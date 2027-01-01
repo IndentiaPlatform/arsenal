@@ -203,6 +203,7 @@ pub async fn record(state: &SharedState, parts: &mut Parts, artifact_id: Uuid) {
     crate::services::artifact_service::record_download(&state.db, artifact_id, &ctx).await;
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -784,19 +784,13 @@ mod tests {
                 .await;
         }
 
-        #[tokio::test]
-        async fn test_other_database_error_maps_to_database() {
-            let Some(pool) = tdh::try_pool().await else {
-                return;
-            };
-            // A syntactically invalid statement yields a database error whose
-            // SQLSTATE is neither 23503 nor the self-link CHECK, exercising the
-            // generic fall-through to AppError::Database (500).
-            let err =
-                arsenal_store::query("SELECT * FROM peer_connections WHERE no_such_column = 1")
-                    .execute(&pool)
-                    .await
-                    .expect_err("query was expected to fail");
+        #[test]
+        fn test_other_database_error_maps_to_database() {
+            let err = arsenal_store::Error::Database(Box::new(arsenal_store::error::Fault {
+                state: "42703",
+                message: "unknown column".into(),
+                constraint: None,
+            }));
 
             match map_peer_connection_error(err) {
                 AppError::Database(_) => {}

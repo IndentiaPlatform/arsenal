@@ -81,6 +81,7 @@ async fn unified_event_not_found() -> ArtifactoryError {
     ArtifactoryError::not_found("Not Found")
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

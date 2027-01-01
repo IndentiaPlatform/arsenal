@@ -352,6 +352,19 @@ jobs:
             exit "$rc"
           fi
 
+  full-ci:
+    needs: [release-preflight, preflight-evidence, candidate-certified]
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      packages: write  # Upper bound for the main-only cache job, skipped on tags.
+    secrets:
+      INDENTIADB_PULL_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN }}
+
   # ════════════════════════════════════════════════════════════════════════════
   # RESOLVE CANDIDATE IMAGE DIGEST  (issues #2696, #2711)
   #
@@ -385,7 +398,7 @@ jobs:
 
   resolve-candidate-digest:
     name: Resolve candidate image digest
-    needs: [release-preflight, preflight-evidence, candidate-certified]
+    needs: [release-preflight, preflight-evidence, candidate-certified, full-ci]
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # docker-publish's wall time is dominated by the amd64 backend image build
     # on the self-hosted runners: with a cold buildx cache it legitimately
@@ -1551,7 +1564,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           # Pin the release to the commit this run tested. The tag already

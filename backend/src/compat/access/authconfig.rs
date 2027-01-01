@@ -89,6 +89,7 @@ pub fn routes() -> Router<SharedState> {
         .route(SAML_GENERAL_PATH, get(saml_general))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

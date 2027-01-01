@@ -143,6 +143,7 @@ async fn tokens(
     Ok(Json(json!({ "tokens": page, "cursor": cursor })))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

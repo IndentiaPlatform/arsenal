@@ -460,6 +460,11 @@ impl StorePool {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn fixture_has_equality_index(&self, table: &str, columns: &[&str]) -> Result<bool> {
+        Ok(self.snapshot().await?.db.has_equality_index(table, columns))
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn fixture_sql(&self, sql: &str) -> Result<()> {
         self.snapshot().await?.db.fixture(sql)
     }
@@ -662,6 +667,17 @@ impl StoreConnection {
             self.writer = None;
         }
     }
+    // Do not return an error while the previous attempt's transaction
+    // leases can still make an immediate retry look like a competing writer.
+    async fn abort_and_release(&mut self) {
+        let locks = (self.depth == 1).then(|| std::mem::take(&mut self.txlocks));
+        self.abort();
+        if let Some(locks) = locks {
+            for (_, lease) in locks {
+                lease.release().await;
+            }
+        }
+    }
     async fn finish(&mut self) -> Result<()> {
         if self.depth > 1 {
             self.view.as_mut().unwrap().db.release()?;
@@ -700,7 +716,9 @@ impl StoreConnection {
         } else {
             &mut self.locks
         };
-        let ok = if unlock {
+        let ok = if query.starts_with("SELECT registry_lease_held(") {
+            self.pool.remote()?.held(&key).await?
+        } else if unlock {
             if let Some(lock) = locks.remove(&key) {
                 lock.release().await;
                 true
@@ -827,13 +845,13 @@ impl StoreConnection {
             view.last_statement = Some(crate::graph::hash(trimmed)[..12].to_owned());
             let result = view.statement(&query, args.clone()).await;
             if result.is_err() {
-                self.abort();
+                self.abort_and_release().await;
                 return result;
             }
             match self.finish().await {
                 Ok(()) => return result,
                 Err(e) => {
-                    self.abort();
+                    self.abort_and_release().await;
                     let wait = conflict_backoff(attempt, uuid::Uuid::new_v4().as_u128());
                     if e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
                         || started.elapsed() + wait > CONFLICT_RETRY_BUDGET
@@ -922,14 +940,8 @@ impl<D> Transaction<'_, D> {
         Ok(())
     }
     pub async fn rollback(mut self) -> Result<()> {
-        let locks = (self.depth == 1).then(|| std::mem::take(&mut self.txlocks));
-        self.abort();
         self.done = true;
-        if let Some(locks) = locks {
-            for (_, lease) in locks {
-                lease.release().await;
-            }
-        }
+        self.abort_and_release().await;
         Ok(())
     }
 }

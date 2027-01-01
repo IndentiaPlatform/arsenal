@@ -3028,8 +3028,16 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
             .await;
         assert_eq!(r.status, StatusCode::OK, "set {pw}: {}", r.body);
     }
-    // Each change is audited (the fire-and-forget write has landed by now).
-    assert_eq!(audits(fx.pool.clone(), user.id).await, 2);
+    // Both audit writes run in background tasks and may outlive the responses.
+    let mut count = audits(fx.pool.clone(), user.id).await;
+    for _ in 0..100 {
+        if count >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        count = audits(fx.pool.clone(), user.id).await;
+    }
+    assert_eq!(count, 2);
 
     // Resending the current password is a no-op, not a history violation.
     let r = fx

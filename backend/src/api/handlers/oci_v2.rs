@@ -14037,7 +14037,9 @@ pub async fn replicate_oci_blob(
     let reuse = headers.contains_key(BLOB_CACHE_HEADER);
     let received = if reuse {
         if headers.contains_key(axum::http::header::CONTENT_RANGE)
-            || axum::body::to_bytes(body, 0).await.is_err()
+            || collect_request_body_with_exact_limit(body, 0)
+                .await
+                .is_err()
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -54154,6 +54156,11 @@ mod oci_push_replication_4790_tests {
             }
         };
         pull().await;
+        tdh::wait_for_cache_commit(&tmp, layer.len() as u64).await;
+        for digest in [&good, &bad] {
+            let path = upstream_blob_path(&format!("{}/myimage", src.repo_key), digest);
+            tdh::await_proxy_sidecar(&tdh::proxy_sidecar_path(&tmp, &remote, &path)).await;
+        }
         server.abort();
         let writer = || tdh::make_auth(dst.user_id, &dst.username);
         let head = |auth| {
@@ -54172,19 +54179,17 @@ mod oci_push_replication_4790_tests {
         let hidden = head(restricted).await;
         assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
         assert!(!hidden.headers().contains_key(BLOB_CACHE_HEADER));
+        let reuse = replication_headers(&[
+            ("x-oci-image", "myimage"),
+            (BLOB_CACHE_HEADER, &layer.len().to_string()),
+        ]);
+        assert_eq!(
+            replicate_blob_as(&dst, writer(), reuse.clone(), &good, b"x").await,
+            StatusCode::BAD_REQUEST
+        );
         let mut write_only = writer();
         write_only.scopes = Some(vec!["write:artifacts".into()]);
-        let denied = replicate_blob_as(
-            &dst,
-            write_only,
-            replication_headers(&[
-                ("x-oci-image", "myimage"),
-                (BLOB_CACHE_HEADER, &layer.len().to_string()),
-            ]),
-            &good,
-            b"",
-        )
-        .await;
+        let denied = replicate_blob_as(&dst, write_only, reuse, &good, b"").await;
         assert_eq!(denied, StatusCode::NOT_FOUND);
         assert_eq!(head(writer()).await.status(), StatusCode::NOT_FOUND);
         let path = |d: &str| upstream_blob_path(&format!("{}/myimage", src.repo_key), d);
@@ -54226,7 +54231,9 @@ mod oci_push_replication_4790_tests {
                     let counter = counter.clone();
                     async move {
                         let (parts, body) = req.into_parts();
-                        let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                        let bytes = collect_request_body_with_exact_limit(body, 2 * 1024 * 1024)
+                            .await
+                            .unwrap();
                         counter.fetch_add(bytes.len(), Ordering::Relaxed);
                         next.run(Request::from_parts(parts, Body::from(bytes)))
                             .await

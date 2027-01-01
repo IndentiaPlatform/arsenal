@@ -734,6 +734,7 @@ pub fn component_group(path: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -216,6 +216,7 @@ pub fn entry(event_type: &str, outcomes: &[Outcome]) -> Value {
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -685,6 +685,7 @@ pub async fn insert_version(db: &StorePool, v: &NewVersion) -> Result<Inserted> 
     Ok(Inserted::Created)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

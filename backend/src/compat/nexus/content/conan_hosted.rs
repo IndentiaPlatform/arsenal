@@ -580,6 +580,7 @@ async fn digest(ctx: &Ctx<'_>, _path: &str, r: &Recipe, pid: Option<&str>, head:
     json_answer(&digest_doc(&repo_url, r, pid), head)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

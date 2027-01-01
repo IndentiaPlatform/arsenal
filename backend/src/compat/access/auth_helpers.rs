@@ -78,6 +78,7 @@ pub fn routes() -> Router<SharedState> {
         .route(EXTERNAL_STATUS_PATH, get(status_of))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

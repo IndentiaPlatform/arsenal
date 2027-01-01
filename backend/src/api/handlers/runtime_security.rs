@@ -486,6 +486,7 @@ async fn list_workloads(
     Ok(Json(rows))
 }
 
+#[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

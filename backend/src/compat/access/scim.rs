@@ -180,6 +180,7 @@ async fn schemas(user: CompatUser) -> Result<Json<Value>, Response> {
     Ok(Json(schemas_doc()))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

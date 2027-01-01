@@ -423,7 +423,7 @@ fn clipped(text: &str) -> &str {
     &text[..end]
 }
 
-#[cfg(ak_test_shard = "services-1")]
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

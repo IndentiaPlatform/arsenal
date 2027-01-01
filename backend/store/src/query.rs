@@ -94,12 +94,16 @@ impl<D, O, A> Query<'_, D, O, A> {
             .transpose()
     }
     pub async fn fetch_all<'e>(self, e: impl Executor<'e, Database = D>) -> Result<Vec<O>> {
-        e.run(self.sql, self.params)
-            .await?
-            .rows
-            .iter()
-            .map(self.map)
-            .collect()
+        self.fetch_iter(e).await?.collect()
+    }
+    /// Release the executor before decoding the materialized rows in batches.
+    pub async fn fetch_iter<'e>(
+        self,
+        e: impl Executor<'e, Database = D>,
+    ) -> Result<impl ExactSizeIterator<Item = Result<O>>> {
+        let rows = e.run(self.sql, self.params).await?.rows;
+        let map = self.map;
+        Ok(rows.into_iter().map(move |row| map(&row)))
     }
     pub fn fetch<'e>(
         self,

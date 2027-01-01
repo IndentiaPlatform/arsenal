@@ -29,6 +29,7 @@ pub fn of(format: &RepositoryFormat) -> &'static str {
     from_handler_key(format.handler_key())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

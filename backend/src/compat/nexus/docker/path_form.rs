@@ -161,6 +161,7 @@ async fn forward(app: Router, repo: &str, target: &str, mut request: Request) ->
     resp
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

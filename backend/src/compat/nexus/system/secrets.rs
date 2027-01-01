@@ -60,6 +60,7 @@ async fn re_encrypt(NexusJson(input): NexusJson<ReEncryptionRequest>) -> NexusRe
     Err(NexusError::siesta(StatusCode::BAD_REQUEST))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

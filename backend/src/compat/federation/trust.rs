@@ -318,6 +318,7 @@ async fn access_exchange(_u: CompatUser) -> AccessError {
     AccessError::new(StatusCode::FORBIDDEN, "Forbidden")
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

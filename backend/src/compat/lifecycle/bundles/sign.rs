@@ -134,6 +134,7 @@ pub async fn sign_statement(db: &StorePool, secret: &str, statement: &Value) -> 
     envelope(&payload, DEFAULT_KEY, |pae| svc.sign_with_key(&key, pae))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

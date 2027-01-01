@@ -36,7 +36,7 @@ if (depth < roles.length) {
 const MIB = 1024 * 1024;
 const REPLICATION = 'x-artifact-keeper-replication';
 const arsenal = resolve(process.env.ARSENAL_TEST_BIN || 'target/debug/arsenal');
-const work = await mkdtemp(join(tmpdir(), 'arsenal-peers-'));
+const work = await mkdtemp(join(process.env.ARSENAL_TEST_STATE_DIR || tmpdir(), 'arsenal-peers-'));
 const secret = () => randomBytes(32).toString('base64url');
 const digestOf = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const children = [];
@@ -76,6 +76,7 @@ async function startArsenal(role) {
   const child = spawn(arsenal, [], {
     cwd: dir, stdio: ['ignore', log.fd, log.fd],
     env: {
+      RUNNER_TRACKING_ID: process.env.RUNNER_TRACKING_ID,
       HOME: dir, TMPDIR: dir, LANG: 'en_US.UTF-8', PATH: process.env.PATH,
       ...Object.fromEntries(engineKeys.map(key => [key, process.env[role + '_' + key]])),
       ADMIN_PASSWORD: password, JWT_SECRET: secret() + secret(), AK_ENV_FILE: '/dev/null',
@@ -122,15 +123,16 @@ async function startRelay(target) {
   const seen = { layers: [], cutNext: null };
   const server = http.createServer((request, response) => {
     const layer = request.method === 'PUT' && decodeURIComponent(request.url).match(/\/oci\/blobs\/(sha256:[0-9a-f]{64})/)?.[1];
-    const entry = layer && { digest: layer, bytes: 0, started: Date.now(), ended: null };
+    const entry = layer && { digest: layer, bytes: 0, started: performance.now(), ended: null };
     if (entry) {
       assert.equal(request.headers[REPLICATION], 'true');
+      // Measure the upload through the relay, excluding the replica's commit and response.
+      request.once('end', () => { entry.ended = performance.now(); });
       seen.layers.push(entry);
     }
     const upstream = http.request({
       host: '127.0.0.1', port: target.port, method: request.method, path: request.url, headers: request.headers,
     }, answer => {
-      if (entry) entry.ended = Date.now();
       response.writeHead(answer.statusCode, answer.headers);
       answer.pipe(response);
     });
@@ -277,6 +279,7 @@ try {
   await until('the paced image on the replica', async () =>
     await tagDigest(replica, 'images', 'app', 'v3') === third, 120);
   const [paced] = sent(large[0]);
+  assert.equal(paced.bytes, large[0].length, 'expected a complete paced layer');
   const seconds = (paced.ended - paced.started) / 1000;
   assert(seconds > 2.5 && seconds < 15, 'a 16 MiB layer at 4 MiB/s took ' + seconds + ' s');
   console.log('Verified the bandwidth limit: 16 MiB in', seconds.toFixed(1), 's');

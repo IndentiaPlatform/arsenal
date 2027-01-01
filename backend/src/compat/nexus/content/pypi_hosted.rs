@@ -768,6 +768,7 @@ async fn xmlrpc(ctx: &Ctx<'_>, request: Request) -> Response {
     xml_response(search_response(&hits))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

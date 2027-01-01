@@ -5,16 +5,19 @@ use arsenal_store::{PoolOptions, StorePool};
 use rand::RngExt;
 use std::time::Duration;
 
-pub async fn create_pool(config: &Config) -> Result<StorePool> {
+pub(crate) fn server_pool_options() -> PoolOptions {
     // Keep the explicit switch as a rollback option. Only the server opts in
     // by default, so direct store users can still request serialized reads.
     let options = PoolOptions::new();
-    let options = if std::env::var_os("ARSENAL_STORE_SNAPSHOT_READS").is_none() {
+    if std::env::var_os("ARSENAL_STORE_SNAPSHOT_READS").is_none() {
         options.snapshot_reads(true)
     } else {
         options
-    };
-    Ok(options
+    }
+}
+
+pub async fn create_pool(config: &Config) -> Result<StorePool> {
+    Ok(server_pool_options()
         .max_connections(config.database_max_connections)
         .acquire_timeout(Duration::from_secs(config.database_acquire_timeout_secs))
         .connect(&config.database_url)

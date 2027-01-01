@@ -67,6 +67,7 @@ async fn supergraph(_: BearerOnly) -> Response {
     text(schema::sdl())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use axum::http::Method;

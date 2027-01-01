@@ -25,6 +25,7 @@ pub async fn refuse(CompatUser(_): CompatUser) -> impl IntoResponse {
     ArtifactoryError::bad_request(API_KEYS_DISABLED)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

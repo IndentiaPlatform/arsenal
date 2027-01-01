@@ -306,6 +306,7 @@ pub async fn list_v3(
     Ok(Json(Value::Array(entries)))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

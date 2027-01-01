@@ -68,6 +68,7 @@ async fn run(Path(name): Path<String>) -> Response {
     gone(Value::String(name), RUN_DISABLED)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

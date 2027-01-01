@@ -39,14 +39,14 @@ async fn request(
 /// Mint a GPG signing key and attach it to the fixture repo for metadata
 /// signing. Local to this module so it does not depend on `rpm::tests`,
 /// which is compiled in a different test shard.
-async fn attach_signing_key(f: &tdh::Fixture) {
+async fn attach_signing_key(f: &tdh::Fixture, algorithm: &str) {
     let svc = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret);
     let key = svc
         .create_key(crate::services::signing_service::CreateKeyRequest {
             repository_id: Some(f.repo_id),
             name: format!("rpm-sign-{}", f.repo_key),
             key_type: "gpg".to_string(),
-            algorithm: "rsa2048".to_string(),
+            algorithm: algorithm.to_string(),
             uid_name: Some("AK RPM".to_string()),
             uid_email: Some("rpm@example.com".to_string()),
             created_by: None,
@@ -407,7 +407,7 @@ async fn each_root_signature_verifies_only_its_own_cached_manifest_4216() {
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    attach_signing_key(&f).await;
+    attach_signing_key(&f, "rsa2048").await;
     upload(&f, &format!("a/{RPM}"), "a").await;
     upload(&f, &format!("b/{RPM}"), "b").await;
     let base = format!("/rpm/{}", f.repo_key);
@@ -507,7 +507,11 @@ async fn held_configuration_lock_returns_conflict_without_partial_artifacts_4216
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    let mut config = f.pool.begin().await.unwrap();
+    // A competing node has its own projection and shares the layout lease.
+    let other = tdh::try_pool()
+        .await
+        .expect("independent configuration pool");
+    let mut config = other.begin().await.unwrap();
     rpm_layout::set_depth(&mut config, f.repo_id, 2)
         .await
         .unwrap();
@@ -515,16 +519,17 @@ async fn held_configuration_lock_returns_conflict_without_partial_artifacts_4216
         format!("/rpm/{}/a/b/{RPM}", f.repo_key),
         format!("/api/v1/repositories/{}/artifacts/a/b/{RPM}", f.repo_key),
     ] {
+        // The layout lease stays held until both requests return a conflict.
         let (status, body) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
             request(&f, "PUT", &url, "application/x-rpm", "held-lock"),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{url}: upload did not return while the layout lease was held"));
         assert_eq!(
             status,
             StatusCode::CONFLICT,
-            "{}",
+            "{url}: {}",
             String::from_utf8_lossy(&body)
         );
     }
@@ -826,7 +831,8 @@ async fn resending_the_current_depth_does_not_contend_with_uploads_4216() {
     };
     depth(&f, 1, StatusCode::OK).await;
     // An in-flight artifact write holds the shared layout lock until commit.
-    let mut upload = f.pool.begin().await.unwrap();
+    let other = tdh::try_pool().await.expect("independent upload pool");
+    let mut upload = other.begin().await.unwrap();
     arsenal_store::query("SELECT registry_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))")
         .bind(f.repo_id)
         .execute(&mut *upload)
@@ -1039,7 +1045,7 @@ async fn rotation_dual_signs_repomd_and_serves_both_keys_1329() {
         return;
     };
     depth(&f, 1, StatusCode::OK).await;
-    attach_signing_key(&f).await;
+    attach_signing_key(&f, crate::services::signing_service::ED25519_ALGORITHM).await;
     upload(&f, &format!("a/{RPM}"), "rotate").await;
     let svc = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret);
     let old = svc

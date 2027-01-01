@@ -54,6 +54,7 @@ pub fn decode_param(token: &str) -> NexusResult<(String, Uuid)> {
     }))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

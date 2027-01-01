@@ -189,6 +189,7 @@ pub async fn set_indexed(state: &SharedState, view: &RepoView, on: bool) -> Resu
     sync_native(state, repo_id, view.rclass, on).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

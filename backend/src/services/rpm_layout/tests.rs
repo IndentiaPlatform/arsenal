@@ -127,6 +127,24 @@ async fn persistence_guards_configuration_layout_and_dependencies_4216() {
     f.teardown().await;
 }
 
+// Native transactions serialize on the projection. Prove the competing write
+// queues, then check its result against the committed (or rolled-back) layout.
+async fn serialized<T>(
+    pool: &StorePool,
+    write: impl std::future::Future<Output = T>,
+    finish: impl std::future::Future<Output = arsenal_store::Result<()>>,
+) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::pin!(write);
+        tokio::select! {
+            _ = &mut write => panic!("write crossed an open layout transaction"),
+            _ = async { while pool.projection_waiters() == 0 { tokio::task::yield_now().await; } } => {}
+        }
+        finish.await.unwrap();
+        write.await
+    }).await.expect("layout writers deadlocked")
+}
+
 #[tokio::test]
 async fn member_attachment_and_layout_edits_are_serialized_both_ways_4216() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
@@ -136,18 +154,19 @@ async fn member_attachment_and_layout_edits_are_serialized_both_ways_4216() {
     let attach = "INSERT INTO virtual_repo_members(virtual_repo_id,member_repo_id,priority) VALUES ($1,$2,0)";
     let mut edit = f.pool.begin().await.unwrap();
     set_depth(&mut edit, f.repo_id, 1).await.unwrap();
-    let denied = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let denied = serialized(
+        &f.pool,
         arsenal_store::query(attach)
             .bind(virtual_id)
             .bind(f.repo_id)
             .execute(&f.pool),
+        edit.commit(),
     )
     .await
-    .unwrap()
     .unwrap_err();
-    assert!(denied.to_string().contains("AK_RPM_DEPTH_BUSY"));
-    edit.rollback().await.unwrap();
+    assert!(denied.to_string().contains("AK_RPM_DEPTH_UNSUPPORTED"));
+    let mut config = f.pool.acquire().await.unwrap();
+    set_depth(&mut config, f.repo_id, 0).await.unwrap();
     let mut membership = f.pool.begin().await.unwrap();
     arsenal_store::query(attach)
         .bind(virtual_id)
@@ -155,18 +174,14 @@ async fn member_attachment_and_layout_edits_are_serialized_both_ways_4216() {
         .execute(&mut *membership)
         .await
         .unwrap();
-    let mut config = f.pool.acquire().await.unwrap();
-    assert!(set_depth(&mut config, f.repo_id, 1)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("AK_RPM_DEPTH_BUSY"));
-    membership.commit().await.unwrap();
-    assert!(set_depth(&mut config, f.repo_id, 1)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("AK_RPM_DEPTH_UNSUPPORTED"));
+    let denied = serialized(
+        &f.pool,
+        set_depth(&mut config, f.repo_id, 1),
+        membership.commit(),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.to_string().contains("AK_RPM_DEPTH_UNSUPPORTED"));
     drop(config);
     arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(virtual_id)
@@ -233,28 +248,24 @@ async fn upload_and_depth_edit_cannot_cross_layout_boundary_4216() {
     let mut upload = f.pool.begin().await.unwrap();
     insert(&mut upload, f.repo_id, "pkg.rpm").await.unwrap();
     let mut config = f.pool.acquire().await.unwrap();
-    let conflict = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    serialized(
+        &f.pool,
         set_depth(&mut config, f.repo_id, 1),
+        upload.rollback(),
     )
     .await
-    .unwrap()
-    .unwrap_err();
-    assert!(conflict.to_string().contains("AK_RPM_DEPTH_BUSY"));
-    upload.rollback().await.unwrap();
-    set_depth(&mut config, f.repo_id, 1).await.unwrap();
+    .unwrap();
     drop(config);
     let mut edit = f.pool.begin().await.unwrap();
     set_depth(&mut edit, f.repo_id, 2).await.unwrap();
     let mut write = f.pool.acquire().await.unwrap();
-    let conflict = insert(&mut write, f.repo_id, "a/pkg.rpm")
-        .await
-        .unwrap_err();
-    assert!(conflict.to_string().contains("AK_RPM_DEPTH_BUSY"));
-    edit.commit().await.unwrap();
-    let conflict = insert(&mut write, f.repo_id, "a/pkg.rpm")
-        .await
-        .unwrap_err();
+    let conflict = serialized(
+        &f.pool,
+        insert(&mut write, f.repo_id, "a/pkg.rpm"),
+        edit.commit(),
+    )
+    .await
+    .unwrap_err();
     assert!(conflict.to_string().contains("AK_RPM_DEPTH_PATH"));
     insert(&mut write, f.repo_id, "a/b/pkg.rpm").await.unwrap();
     drop(write);
@@ -341,24 +352,16 @@ async fn cross_repository_moves_preserve_layout_or_roll_back_4216() {
         .unwrap();
     let mut config = f.pool.begin().await.unwrap();
     set_depth(&mut config, target, 1).await.unwrap();
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    serialized(
+        &f.pool,
         arsenal_store::query(move_sql)
             .bind(target)
             .bind(f.repo_id)
             .execute(&mut *conn),
+        config.rollback(),
     )
     .await
-    .unwrap()
-    .unwrap_err();
-    assert!(error.to_string().contains("AK_RPM_DEPTH_BUSY"));
-    config.rollback().await.unwrap();
-    arsenal_store::query(move_sql)
-        .bind(target)
-        .bind(f.repo_id)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    .unwrap();
     assert_eq!(
         settings(&f.pool, &[f.repo_id, target]).await.unwrap()[&target],
         (2, false)

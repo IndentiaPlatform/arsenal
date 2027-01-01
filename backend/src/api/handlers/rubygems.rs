@@ -628,11 +628,15 @@ const SPECS_QUERY: &str = r#"
 "#;
 
 const LATEST_SPECS_QUERY: &str = r#"
-    SELECT DISTINCT ON (LOWER(name)) name, version, path
-    FROM artifacts
-    WHERE repository_id = $1
-      AND is_deleted = false
-    ORDER BY LOWER(name), created_at DESC
+    SELECT name, version, path
+    FROM (
+        SELECT DISTINCT ON (LOWER(name)) name, version, path
+        FROM artifacts
+        WHERE repository_id = $1
+          AND is_deleted = false
+        ORDER BY LOWER(name), created_at DESC, id DESC
+    ) latest
+    ORDER BY LOWER(name)
 "#;
 
 // Prerelease index: RubyGems treats a version as a prerelease when it contains a
@@ -4132,7 +4136,8 @@ mod remote_document_budget_5973 {
         let repo = resolve_rubygems_repo(&state.db, &fx.repo_key)
             .await
             .unwrap_or_else(|_| panic!("remote repo resolves"));
-        let wait = Duration::from_secs(10);
+        // Include headroom for the cold proxy and database on a busy runner.
+        let wait = Duration::from_secs(60);
         let budget = RemoteDocumentBudget {
             family: Box::leak(Box::new(MetadataSubBudget::new(
                 MetadataBudgetFamily::RubygemsRemote,

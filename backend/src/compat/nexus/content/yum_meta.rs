@@ -390,6 +390,7 @@ pub fn reserialize(upstream: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

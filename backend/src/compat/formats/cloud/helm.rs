@@ -562,6 +562,7 @@ async fn record(state: &SharedState, repo: &FmtRepo, path: &str) -> Result<(), S
     props::set(state, &repo.key, path, &chart_properties(&chart)).await
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

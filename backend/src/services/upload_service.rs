@@ -493,29 +493,13 @@ impl UploadService {
             return Err(UploadError::LegacySession);
         }
 
-        // C6/#2316: Serialize concurrent uploads of the SAME chunk with a
-        // row-level lock that is held for the whole write. The browser's
-        // parallel chunk uploader can issue two PATCHes for one chunk_index;
-        // previously the loser hit a terminal 400 (`InvalidChunk`) which made
-        // the UI abort the entire upload. Now the claim, the file write, and
-        // the completion bookkeeping all run inside one transaction that holds
-        // `SELECT ... FOR UPDATE` on the chunk row:
-        //
-        //   * A second concurrent request BLOCKS on the lock, then re-reads the
-        //     committed state and returns an idempotent success once the winner
-        //     commits 'completed'.
-        //   * If the winner fails mid-write, its transaction rolls back and the
-        //     claim reverts to its prior state automatically — no chunk is ever
-        //     left permanently stuck 'uploading' (self-healing; the old code
-        //     had no such release, so a failed write 400'd every retry forever).
-        //   * A committed 'uploading' row observed *while holding the lock* can
-        //     only be an abandoned claim (a live writer would hold this lock),
-        //     e.g. from a crashed request or a pre-#2316 backend. It is
-        //     reclaimed once its lease has expired; otherwise a retriable 409
-        //     (`ChunkInProgress`) is returned.
-        const CHUNK_CLAIM_LEASE_SECS: i64 = 300; // 5 minutes
-
-        let mut tx = db.begin().await?;
+        // Serialize only writers of this chunk. Holding the registry projection
+        // during storage I/O would block cancellation and unrelated requests.
+        let lease = db
+            .try_lease(&format!("upload-chunk/{session_id}/{chunk_index}"))
+            .await?
+            .ok_or(UploadError::ChunkInProgress(chunk_index))?;
+        const CHUNK_CLAIM_LEASE_SECS: i64 = 300; // Legacy uploading rows.
 
         type ChunkRow = (String, Option<chrono::DateTime<chrono::Utc>>, i64, i32);
         let existing = arsenal_store::query_as::<_, ChunkRow>(
@@ -523,18 +507,16 @@ impl UploadService {
             SELECT status, claimed_at, byte_offset, byte_length
             FROM upload_chunks
             WHERE session_id = $1 AND chunk_index = $2
-            FOR UPDATE
             "#,
         )
         .bind(session_id)
         .bind(chunk_index)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(db)
         .await?;
         let placeholder_range = existing.as_ref().map(|row| (row.2, row.3));
 
         match existing {
             None => {
-                let _ = tx.rollback().await;
                 return Err(UploadError::InvalidChunk(format!(
                     "chunk_index {} out of range (0..{})",
                     chunk_index, session.total_chunks
@@ -542,7 +524,7 @@ impl UploadService {
             }
             Some((ref status, ..)) if status == "completed" => {
                 // Idempotent: the winning request already uploaded this chunk.
-                let _ = tx.rollback().await;
+                lease.release().await;
                 let completed = session.completed_chunks;
                 return Ok(ChunkResult {
                     chunk_index,
@@ -556,7 +538,6 @@ impl UploadService {
                     .map(|t| (chrono::Utc::now() - t).num_seconds() > CHUNK_CLAIM_LEASE_SECS)
                     .unwrap_or(true);
                 if !stale {
-                    let _ = tx.rollback().await;
                     return Err(UploadError::ChunkInProgress(chunk_index));
                 }
                 // Lease expired: fall through and re-claim the abandoned chunk.
@@ -565,7 +546,6 @@ impl UploadService {
                 // Fall through and claim.
             }
             Some((status, ..)) => {
-                let _ = tx.rollback().await;
                 return Err(UploadError::InvalidChunk(format!(
                     "chunk {} is in an unexpected state ({})",
                     chunk_index, status
@@ -579,7 +559,6 @@ impl UploadService {
         // with holes or overlaps. Reject it rather than stage it.
         if let Some((row_offset, row_length)) = placeholder_range {
             if byte_offset != row_offset || data.len() as i64 != row_length as i64 {
-                let _ = tx.rollback().await;
                 return Err(UploadError::InvalidChunk(format!(
                     "chunk {chunk_index} must cover bytes {row_offset}..{} ({row_length} bytes); \
                      got offset {byte_offset} with {} bytes",
@@ -589,36 +568,19 @@ impl UploadService {
             }
         }
 
-        // Claim the chunk under the held row lock.
-        arsenal_store::query(
-            r#"
-            UPDATE upload_chunks
-            SET status = 'uploading', claimed_at = NOW()
-            WHERE session_id = $1 AND chunk_index = $2
-            "#,
-        )
-        .bind(session_id)
-        .bind(chunk_index)
-        .execute(&mut *tx)
-        .await?;
-
         // Compute SHA256 of the chunk data
         let mut hasher = Sha256::new();
         hasher.update(&data);
         let chunk_checksum = format!("{:x}", hasher.finalize());
 
-        // Stage the chunk in shared storage while holding the chunk-row lock.
-        // Any failure below returns before `tx.commit()`, so the transaction
-        // is dropped and the 'uploading' claim rolls back to its prior state.
-        // A put that succeeded under a rolled-back claim leaves an object the
-        // retry overwrites, or the purge deletes.
         let data_len = data.len() as i64;
         storage
             .put(&staged_chunk_key(session_id, chunk_index), data)
             .await
             .map_err(storage_err)?;
 
-        // Mark chunk as completed within the same transaction.
+        // Publish the chunk and session counters together after storage succeeds.
+        let mut tx = db.begin().await?;
         arsenal_store::query(
             r#"
             UPDATE upload_chunks
@@ -632,19 +594,8 @@ impl UploadService {
         .execute(&mut *tx)
         .await?;
 
-        // Increment the session counters atomically with the chunk completion.
-        // Because the chunk-row lock is held for the whole claim→complete
-        // window, exactly one request completes each chunk, so `+ 1` counts
-        // every completed chunk once.
-        //
-        // The status guard is the fence against a concurrent cancel or reaper
-        // (#3922 review S1): the status check at the top ran without a lock,
-        // so the session may have been cancelled — and its staged chunks
-        // purged — while this chunk was being stored. This UPDATE takes the
-        // session row lock: if it wins, a later cancel waits for this commit
-        // and its purge covers the new chunk; if the cancel won, the guard
-        // matches nothing and the chunk just stored is deleted here, since no
-        // purge will ever look for it again.
+        // If a cancellation won during the put, its purge may already have
+        // run. Roll back completion and remove the staged object below.
         let updated = arsenal_store::query_as::<_, (i32, i64)>(
             r#"
             UPDATE upload_sessions
@@ -702,6 +653,7 @@ impl UploadService {
         };
 
         tx.commit().await?;
+        lease.release().await;
 
         Ok(ChunkResult {
             chunk_index,
@@ -2806,7 +2758,7 @@ mod tests {
     // PATCHes for the SAME chunk_index. The old code claimed the chunk with a
     // bare `UPDATE ... WHERE status='pending'` and returned a terminal
     // `InvalidChunk` (HTTP 400) to the loser, which aborted the whole upload.
-    // The fix serializes duplicate requests on a row lock held for the whole
+    // The fix serializes duplicate requests with a chunk lease held for the whole
     // write, so the loser resolves to an idempotent success (or a retriable
     // 409) instead — and the completed-chunk counter is still incremented
     // exactly once.
@@ -4125,6 +4077,7 @@ mod tests {
 ///   AK_STREAMED_ASSEMBLY_LIVE=s3 S3_BUCKET=ak-test S3_REGION=us-east-1 \
 ///   S3_ENDPOINT=http://127.0.0.1:39000 S3_ACCESS_KEY_ID=... \
 ///   S3_SECRET_ACCESS_KEY=... cargo test streamed_assembly_live -- --ignored
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod streamed_assembly_live {
     use super::*;

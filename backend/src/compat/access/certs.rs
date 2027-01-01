@@ -200,6 +200,7 @@ async fn delete_trusted(
     Err(AccessError::new(StatusCode::NOT_FOUND, CANNOT_FIND))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

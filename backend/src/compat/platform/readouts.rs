@@ -378,6 +378,7 @@ async fn invalid_properties(_a: CompatAdmin) -> Json<Value> {
     Json(json!({ "properties": {} }))
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

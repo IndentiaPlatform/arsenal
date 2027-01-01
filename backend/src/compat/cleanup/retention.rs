@@ -320,6 +320,7 @@ pub async fn repo_status(
     Ok(Json(status_doc(row, &pols, &to_runs(rows))).into_response())
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

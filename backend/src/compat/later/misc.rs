@@ -420,6 +420,7 @@ pub async fn pypi_simple_title(rest: &str, response: Response) -> Response {
     }
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

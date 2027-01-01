@@ -704,6 +704,7 @@ pub fn port_clash(field: &str, other: &str) -> NexusError {
     )])
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::super::formats::by_path;

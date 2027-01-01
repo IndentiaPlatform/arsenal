@@ -356,6 +356,7 @@ pub fn add_version_id(doc: &mut Value, name: &str) -> bool {
     true
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

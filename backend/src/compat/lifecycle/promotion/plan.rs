@@ -162,6 +162,7 @@ pub fn environments_json(plan: &Plan) -> Value {
     })
 }
 
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

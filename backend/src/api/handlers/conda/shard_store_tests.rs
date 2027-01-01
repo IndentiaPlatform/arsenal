@@ -707,8 +707,8 @@ async fn reject(
 /// #4978 item 2: two concurrent writers that mark the same package names in
 /// opposite orders through different rows (each withdraws one build of `dl-a`
 /// and one of `dl-b`) used to wait on each other's dirty-mark row until
-/// Postgres aborted one with `40P01`. Marks are append-only now: neither
-/// waits, both commit, and the next read rebuilds both shards from every mark.
+/// Postgres aborted one with `40P01`. IndentiaDB serializes writers at begin;
+/// both must commit and leave every mark for the next read.
 #[tokio::test]
 async fn opposite_order_writers_do_not_deadlock_on_dirty_marks_4978() {
     let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
@@ -727,23 +727,20 @@ async fn opposite_order_writers_do_not_deadlock_on_dirty_marks_4978() {
     assert_eq!(dirty_count(&fx).await, 0);
 
     let mut first = fx.pool.begin().await.unwrap();
-    let mut second = fx.pool.begin().await.unwrap();
     reject(&mut first, a1).await.unwrap();
-    reject(&mut second, b1).await.unwrap();
+    let second_done = async {
+        let mut second = fx.pool.begin().await?;
+        reject(&mut second, b1).await?;
+        reject(&mut second, a2).await?;
+        second.commit().await
+    };
     let first_done = async {
         reject(&mut first, b2).await?;
         first.commit().await
     };
-    let second_done = async {
-        // Let the first writer reach its second mark first, so on the old
-        // layout it is already waiting on the second writer's `dl-b` mark.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        reject(&mut second, a2).await?;
-        second.commit().await
-    };
-    let (first_done, second_done) = tokio::time::timeout(
+    let (second_done, first_done) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        futures::future::join(first_done, second_done),
+        futures::future::join(second_done, first_done),
     )
     .await
     .expect("the writers finish");
