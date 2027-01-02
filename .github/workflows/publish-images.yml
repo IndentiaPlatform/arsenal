@@ -240,6 +240,12 @@ jobs:
   manifest:
     name: ${{ matrix.image }} manifest
     needs: build
+    # validate-runners only runs on a manual run with runner labels, and a
+    # skipped job anywhere in the `needs` chain skips this job too unless it
+    # has its own condition. Without this `if`, push and plain manual runs
+    # built every image and then skipped the manifest, so no tag moved
+    # (run 53265107271). Publish when every build leg succeeded.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
