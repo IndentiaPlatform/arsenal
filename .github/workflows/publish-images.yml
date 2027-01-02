@@ -206,7 +206,12 @@ jobs:
             GIT_SHA=${{ github.sha }}
             CARGO_BUILD_JOBS=${{ vars.PUBLISH_CARGO_BUILD_JOBS || 4 }}
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          # The backend exports no build cache. With mode=max its Rust builder
+          # stage went to the Actions cache after the image was pushed, and that
+          # upload ran for an hour into the step limit (run 53199185997), so the
+          # digest was never recorded and no tag moved. It never completed, so
+          # the backend had no cache to reuse either.
+          cache-to: ${{ matrix.image != 'backend' && format('type=gha,mode=max,scope={0}-{1}', matrix.image, matrix.arch) || '' }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Report backend builder memory
