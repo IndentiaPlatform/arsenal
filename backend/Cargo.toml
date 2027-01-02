@@ -227,7 +227,7 @@ zxcvbn = "3"
 lettre.workspace = true
 
 # Allocators
-mimalloc = { version = "0.1", optional = true }
+mimalloc = { version = "3.7", optional = true }
 
 # Unicode confusable (UTS #39 skeleton) + mixed-script detection for
 # typo-squat curation rules (#2956)
